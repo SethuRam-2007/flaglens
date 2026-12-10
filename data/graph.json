@@ -1,0 +1,449 @@
+{
+  "nodes": [
+    {
+      "id": "file:checkout.py",
+      "kind": "file",
+      "label": "checkout.py"
+    },
+    {
+      "id": "file:discount.py",
+      "kind": "file",
+      "label": "discount.py"
+    },
+    {
+      "id": "file:flags.py",
+      "kind": "file",
+      "label": "flags.py"
+    },
+    {
+      "id": "file:inventory.py",
+      "kind": "file",
+      "label": "inventory.py"
+    },
+    {
+      "id": "file:manual_test.py",
+      "kind": "file",
+      "label": "manual_test.py"
+    },
+    {
+      "id": "file:orders.py",
+      "kind": "file",
+      "label": "orders.py"
+    },
+    {
+      "id": "file:payment.py",
+      "kind": "file",
+      "label": "payment.py"
+    },
+    {
+      "id": "flag:DISCOUNT_ENGINE",
+      "kind": "flag",
+      "label": "DISCOUNT_ENGINE"
+    },
+    {
+      "id": "flag:INVENTORY_SYNC",
+      "kind": "flag",
+      "label": "INVENTORY_SYNC"
+    },
+    {
+      "id": "flag:NEW_ORDER_FLOW",
+      "kind": "flag",
+      "label": "NEW_ORDER_FLOW"
+    },
+    {
+      "id": "flag:NEW_PAYMENT",
+      "kind": "flag",
+      "label": "NEW_PAYMENT"
+    },
+    {
+      "id": "function:manual_test.py:_prepare",
+      "kind": "function",
+      "label": "_prepare",
+      "file": "manual_test.py"
+    },
+    {
+      "id": "function:discount.py:apply_discount",
+      "kind": "function",
+      "label": "apply_discount",
+      "file": "discount.py"
+    },
+    {
+      "id": "function:payment.py:charge",
+      "kind": "function",
+      "label": "charge",
+      "file": "payment.py"
+    },
+    {
+      "id": "function:checkout.py:checkout",
+      "kind": "function",
+      "label": "checkout",
+      "file": "checkout.py"
+    },
+    {
+      "id": "function:flags.py:enable",
+      "kind": "function",
+      "label": "enable",
+      "file": "flags.py"
+    },
+    {
+      "id": "function:manual_test.py:expect_pass",
+      "kind": "function",
+      "label": "expect_pass",
+      "file": "manual_test.py"
+    },
+    {
+      "id": "function:manual_test.py:expect_payment_token_missing",
+      "kind": "function",
+      "label": "expect_payment_token_missing",
+      "file": "manual_test.py"
+    },
+    {
+      "id": "function:flags.py:is_enabled",
+      "kind": "function",
+      "label": "is_enabled",
+      "file": "flags.py"
+    },
+    {
+      "id": "function:manual_test.py:main",
+      "kind": "function",
+      "label": "main",
+      "file": "manual_test.py"
+    },
+    {
+      "id": "function:orders.py:place_order",
+      "kind": "function",
+      "label": "place_order",
+      "file": "orders.py"
+    },
+    {
+      "id": "function:flags.py:reset",
+      "kind": "function",
+      "label": "reset",
+      "file": "flags.py"
+    },
+    {
+      "id": "function:inventory.py:reset_inventory",
+      "kind": "function",
+      "label": "reset_inventory",
+      "file": "inventory.py"
+    },
+    {
+      "id": "function:inventory.py:sync_inventory",
+      "kind": "function",
+      "label": "sync_inventory",
+      "file": "inventory.py"
+    }
+  ],
+  "edges": [
+    {
+      "source": "function:checkout.py:checkout",
+      "target": "function:discount.py:apply_discount",
+      "relation": "calls"
+    },
+    {
+      "source": "function:checkout.py:checkout",
+      "target": "function:inventory.py:sync_inventory",
+      "relation": "calls"
+    },
+    {
+      "source": "function:checkout.py:checkout",
+      "target": "function:orders.py:place_order",
+      "relation": "calls"
+    },
+    {
+      "source": "function:checkout.py:checkout",
+      "target": "function:payment.py:charge",
+      "relation": "calls"
+    },
+    {
+      "source": "function:discount.py:apply_discount",
+      "target": "function:flags.py:is_enabled",
+      "relation": "calls"
+    },
+    {
+      "source": "function:inventory.py:sync_inventory",
+      "target": "function:flags.py:is_enabled",
+      "relation": "calls"
+    },
+    {
+      "source": "function:manual_test.py:_prepare",
+      "target": "function:flags.py:enable",
+      "relation": "calls"
+    },
+    {
+      "source": "function:manual_test.py:_prepare",
+      "target": "function:flags.py:reset",
+      "relation": "calls"
+    },
+    {
+      "source": "function:manual_test.py:_prepare",
+      "target": "function:inventory.py:reset_inventory",
+      "relation": "calls"
+    },
+    {
+      "source": "function:manual_test.py:expect_pass",
+      "target": "function:checkout.py:checkout",
+      "relation": "calls"
+    },
+    {
+      "source": "function:manual_test.py:expect_pass",
+      "target": "function:manual_test.py:_prepare",
+      "relation": "calls"
+    },
+    {
+      "source": "function:manual_test.py:expect_payment_token_missing",
+      "target": "function:checkout.py:checkout",
+      "relation": "calls"
+    },
+    {
+      "source": "function:manual_test.py:expect_payment_token_missing",
+      "target": "function:manual_test.py:_prepare",
+      "relation": "calls"
+    },
+    {
+      "source": "function:manual_test.py:main",
+      "target": "function:manual_test.py:expect_pass",
+      "relation": "calls"
+    },
+    {
+      "source": "function:manual_test.py:main",
+      "target": "function:manual_test.py:expect_payment_token_missing",
+      "relation": "calls"
+    },
+    {
+      "source": "function:orders.py:place_order",
+      "target": "function:flags.py:is_enabled",
+      "relation": "calls"
+    },
+    {
+      "source": "function:payment.py:charge",
+      "target": "function:flags.py:is_enabled",
+      "relation": "calls"
+    },
+    {
+      "source": "flag:DISCOUNT_ENGINE",
+      "target": "function:discount.py:apply_discount",
+      "relation": "checks"
+    },
+    {
+      "source": "flag:INVENTORY_SYNC",
+      "target": "function:inventory.py:sync_inventory",
+      "relation": "checks"
+    },
+    {
+      "source": "flag:NEW_ORDER_FLOW",
+      "target": "function:orders.py:place_order",
+      "relation": "checks"
+    },
+    {
+      "source": "flag:NEW_PAYMENT",
+      "target": "function:payment.py:charge",
+      "relation": "checks"
+    },
+    {
+      "source": "function:checkout.py:checkout",
+      "target": "file:checkout.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:discount.py:apply_discount",
+      "target": "file:discount.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:flags.py:enable",
+      "target": "file:flags.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:flags.py:is_enabled",
+      "target": "file:flags.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:flags.py:reset",
+      "target": "file:flags.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:inventory.py:reset_inventory",
+      "target": "file:inventory.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:inventory.py:sync_inventory",
+      "target": "file:inventory.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:manual_test.py:_prepare",
+      "target": "file:manual_test.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:manual_test.py:expect_pass",
+      "target": "file:manual_test.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:manual_test.py:expect_payment_token_missing",
+      "target": "file:manual_test.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:manual_test.py:main",
+      "target": "file:manual_test.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:orders.py:place_order",
+      "target": "file:orders.py",
+      "relation": "defined_in"
+    },
+    {
+      "source": "function:payment.py:charge",
+      "target": "file:payment.py",
+      "relation": "defined_in"
+    }
+  ],
+  "shared_variables": [
+    {
+      "name": "CART",
+      "functions": [
+        {
+          "name": "expect_pass",
+          "file": "manual_test.py"
+        },
+        {
+          "name": "expect_payment_token_missing",
+          "file": "manual_test.py"
+        }
+      ]
+    },
+    {
+      "name": "EMAIL",
+      "functions": [
+        {
+          "name": "expect_pass",
+          "file": "manual_test.py"
+        },
+        {
+          "name": "expect_payment_token_missing",
+          "file": "manual_test.py"
+        }
+      ]
+    },
+    {
+      "name": "_enabled",
+      "functions": [
+        {
+          "name": "enable",
+          "file": "flags.py"
+        },
+        {
+          "name": "is_enabled",
+          "file": "flags.py"
+        },
+        {
+          "name": "reset",
+          "file": "flags.py"
+        }
+      ]
+    },
+    {
+      "name": "_stock",
+      "functions": [
+        {
+          "name": "reset_inventory",
+          "file": "inventory.py"
+        },
+        {
+          "name": "sync_inventory",
+          "file": "inventory.py"
+        }
+      ]
+    },
+    {
+      "name": "discount",
+      "functions": [
+        {
+          "name": "apply_discount",
+          "file": "discount.py"
+        },
+        {
+          "name": "place_order",
+          "file": "orders.py"
+        }
+      ]
+    },
+    {
+      "name": "items",
+      "functions": [
+        {
+          "name": "sync_inventory",
+          "file": "inventory.py"
+        },
+        {
+          "name": "place_order",
+          "file": "orders.py"
+        }
+      ]
+    },
+    {
+      "name": "payment_token",
+      "functions": [
+        {
+          "name": "place_order",
+          "file": "orders.py"
+        },
+        {
+          "name": "charge",
+          "file": "payment.py"
+        }
+      ]
+    },
+    {
+      "name": "qty",
+      "functions": [
+        {
+          "name": "sync_inventory",
+          "file": "inventory.py"
+        },
+        {
+          "name": "place_order",
+          "file": "orders.py"
+        }
+      ]
+    },
+    {
+      "name": "status",
+      "functions": [
+        {
+          "name": "checkout",
+          "file": "checkout.py"
+        },
+        {
+          "name": "place_order",
+          "file": "orders.py"
+        }
+      ]
+    },
+    {
+      "name": "total",
+      "functions": [
+        {
+          "name": "apply_discount",
+          "file": "discount.py"
+        },
+        {
+          "name": "place_order",
+          "file": "orders.py"
+        },
+        {
+          "name": "charge",
+          "file": "payment.py"
+        }
+      ]
+    }
+  ]
+}
