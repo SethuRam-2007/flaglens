@@ -1,0 +1,110 @@
+{
+  "schema_version": "1.0",
+  "executed_at": "2026-12-15T21:42:17+05:30",
+  "source_metadata": "data/generated_tests.json",
+  "summary": {
+    "total": 5,
+    "passed": 4,
+    "failed": 1,
+    "confirmed_failures": 1
+  },
+  "results": [
+    {
+      "kind": "interaction",
+      "pair": [
+        "NEW_PAYMENT",
+        "NEW_ORDER_FLOW"
+      ],
+      "flags": [
+        "NEW_PAYMENT",
+        "NEW_ORDER_FLOW"
+      ],
+      "test_name": "test_new_payment_new_order_flow",
+      "test_file": "generated_tests/test_new_payment_new_order_flow.py",
+      "entry_point": "checkout.py::checkout",
+      "status": "FAIL",
+      "pytest_status": "PASSED",
+      "verification_status": "CONFIRMED_FAILURE",
+      "exception_type": "RuntimeError",
+      "exception_message": "Payment token missing",
+      "traceback": "Traceback (most recent call last):\n  File \"<string>\", line 32, in <module>\n    fn(cart, email)\n    ~~^^^^^^^^^^^^^\n  File \"C:\\Users\\aseth\\OneDrive\\Desktop\\flaglens\\sample_app\\checkout.py\", line 17, in checkout\n    payment = charge(order)\n  File \"C:\\Users\\aseth\\OneDrive\\Desktop\\flaglens\\sample_app\\payment.py\", line 17, in charge\n    raise RuntimeError(\"Payment token missing\")\nRuntimeError: Payment token missing\n",
+      "duration": 0.000798
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "NEW_PAYMENT"
+      ],
+      "flags": [
+        "NEW_PAYMENT"
+      ],
+      "test_name": "test_baseline_new_payment",
+      "test_file": "generated_tests/test_baseline_new_payment.py",
+      "entry_point": "checkout.py::checkout",
+      "status": "PASS",
+      "pytest_status": "PASSED",
+      "verification_status": "BASELINE_PASS",
+      "exception_type": null,
+      "exception_message": null,
+      "traceback": null,
+      "duration": 0.000433
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "NEW_ORDER_FLOW"
+      ],
+      "flags": [
+        "NEW_ORDER_FLOW"
+      ],
+      "test_name": "test_baseline_new_order_flow",
+      "test_file": "generated_tests/test_baseline_new_order_flow.py",
+      "entry_point": "checkout.py::checkout",
+      "status": "PASS",
+      "pytest_status": "PASSED",
+      "verification_status": "BASELINE_PASS",
+      "exception_type": null,
+      "exception_message": null,
+      "traceback": null,
+      "duration": 0.000279
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "DISCOUNT_ENGINE"
+      ],
+      "flags": [
+        "DISCOUNT_ENGINE"
+      ],
+      "test_name": "test_baseline_discount_engine",
+      "test_file": "generated_tests/test_baseline_discount_engine.py",
+      "entry_point": "checkout.py::checkout",
+      "status": "PASS",
+      "pytest_status": "PASSED",
+      "verification_status": "BASELINE_PASS",
+      "exception_type": null,
+      "exception_message": null,
+      "traceback": null,
+      "duration": 0.000201
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "INVENTORY_SYNC"
+      ],
+      "flags": [
+        "INVENTORY_SYNC"
+      ],
+      "test_name": "test_baseline_inventory_sync",
+      "test_file": "generated_tests/test_baseline_inventory_sync.py",
+      "entry_point": "checkout.py::checkout",
+      "status": "PASS",
+      "pytest_status": "PASSED",
+      "verification_status": "BASELINE_PASS",
+      "exception_type": null,
+      "exception_message": null,
+      "traceback": null,
+      "duration": 0.000479
+    }
+  ]
+}

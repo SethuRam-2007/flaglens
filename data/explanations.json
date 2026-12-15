@@ -1,0 +1,174 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-15T21:43:10+05:30",
+  "source_risks": "data/risks.json",
+  "source_results": "data/test_results.json",
+  "total_explanations": 6,
+  "explanations": [
+    {
+      "pair_id": "NEW_ORDER_FLOW+NEW_PAYMENT",
+      "flags": [
+        "NEW_PAYMENT",
+        "NEW_ORDER_FLOW"
+      ],
+      "risk_level": "HIGH",
+      "risk_score": 90,
+      "verification_status": "CONFIRMED_FAILURE",
+      "test_status": "FAIL",
+      "exception": {
+        "type": "RuntimeError",
+        "message": "Payment token missing"
+      },
+      "shared_symbols": [
+        "payment_token"
+      ],
+      "affected_modules": [
+        "checkout.py",
+        "orders.py",
+        "payment.py"
+      ],
+      "affected_functions": [
+        "charge",
+        "checkout",
+        "place_order"
+      ],
+      "explanation": "NEW_PAYMENT and NEW_ORDER_FLOW were classified as HIGH risk (score 90/100) because they interact through the shared variable payment_token.\n\nWhen NEW_ORDER_FLOW is enabled, setting 'payment_token' is skipped (only populated when NEW_ORDER_FLOW is off), while NEW_PAYMENT's path reads it.\n\nWhen NEW_PAYMENT is enabled, payment_token becomes mandatory (RuntimeError: Payment token missing).\n\nExecuting the generated test confirmed the prediction and produced RuntimeError: Payment token missing.",
+      "evidence_highlights": [
+        "[SHARED_FUNCTION] checkout.py:checkout:14 \u2014 Ordered pipeline in 'checkout.py:checkout' connects NEW_ORDER_FLOW upstream to NEW_PAYMENT downstream.",
+        "[SHARED_STATE] orders.py:place_order:36 \u2014 When NEW_ORDER_FLOW is enabled, setting 'payment_token' is skipped (only populated when NEW_ORDER_FLOW is off), while NEW_PAYMENT's path reads it.",
+        "[CONDITIONAL_PATH] orders.py:place_order \u2014 Enabling NEW_PAYMENT and NEW_ORDER_FLOW simultaneously activates interacting conditional branches over shared state (payment_token).",
+        "[EXCEPTION_PATH] payment.py:charge:17 \u2014 Reachable RuntimeError: Payment token missing is directly guarded by shared symbol 'payment_token'."
+      ]
+    },
+    {
+      "pair_id": "DISCOUNT_ENGINE+NEW_PAYMENT",
+      "flags": [
+        "NEW_PAYMENT",
+        "DISCOUNT_ENGINE"
+      ],
+      "risk_level": "LOW",
+      "risk_score": 20,
+      "verification_status": "SKIPPED_LOW_RISK",
+      "test_status": null,
+      "exception": null,
+      "shared_symbols": [
+        "total"
+      ],
+      "affected_modules": [
+        "checkout.py",
+        "discount.py",
+        "payment.py"
+      ],
+      "affected_functions": [
+        "apply_discount",
+        "charge",
+        "checkout"
+      ],
+      "explanation": "NEW_PAYMENT and DISCOUNT_ENGINE were classified as LOW risk (score 20/100) because they interact through the shared variable total.\n\nDISCOUNT_ENGINE mutates 'total', which is read unconditionally in NEW_PAYMENT's function.\n\nTargeted interaction testing was skipped because the pair scored below the risk threshold.",
+      "evidence_highlights": [
+        "[SHARED_FUNCTION] checkout.py:checkout:14 \u2014 Both flags execute inside the 'checkout.py:checkout' call pipeline.",
+        "[SHARED_STATE] discount.py:apply_discount:18 \u2014 DISCOUNT_ENGINE mutates 'total', which is read unconditionally in NEW_PAYMENT's function."
+      ]
+    },
+    {
+      "pair_id": "DISCOUNT_ENGINE+INVENTORY_SYNC",
+      "flags": [
+        "DISCOUNT_ENGINE",
+        "INVENTORY_SYNC"
+      ],
+      "risk_level": "LOW",
+      "risk_score": 10,
+      "verification_status": "SKIPPED_LOW_RISK",
+      "test_status": null,
+      "exception": null,
+      "shared_symbols": [],
+      "affected_modules": [
+        "checkout.py",
+        "discount.py",
+        "inventory.py"
+      ],
+      "affected_functions": [
+        "checkout"
+      ],
+      "explanation": "DISCOUNT_ENGINE and INVENTORY_SYNC were classified as LOW risk (score 10/100) with no conflicting shared state detected.\n\nTargeted interaction testing was skipped because the pair scored below the risk threshold.",
+      "evidence_highlights": [
+        "[SHARED_FUNCTION] checkout.py:checkout:14 \u2014 Both flags execute inside the 'checkout.py:checkout' call pipeline."
+      ]
+    },
+    {
+      "pair_id": "DISCOUNT_ENGINE+NEW_ORDER_FLOW",
+      "flags": [
+        "NEW_ORDER_FLOW",
+        "DISCOUNT_ENGINE"
+      ],
+      "risk_level": "LOW",
+      "risk_score": 10,
+      "verification_status": "SKIPPED_LOW_RISK",
+      "test_status": null,
+      "exception": null,
+      "shared_symbols": [],
+      "affected_modules": [
+        "checkout.py",
+        "discount.py",
+        "orders.py"
+      ],
+      "affected_functions": [
+        "checkout"
+      ],
+      "explanation": "NEW_ORDER_FLOW and DISCOUNT_ENGINE were classified as LOW risk (score 10/100) with no conflicting shared state detected.\n\nTargeted interaction testing was skipped because the pair scored below the risk threshold.",
+      "evidence_highlights": [
+        "[SHARED_FUNCTION] checkout.py:checkout:14 \u2014 Both flags execute inside the 'checkout.py:checkout' call pipeline."
+      ]
+    },
+    {
+      "pair_id": "INVENTORY_SYNC+NEW_ORDER_FLOW",
+      "flags": [
+        "NEW_ORDER_FLOW",
+        "INVENTORY_SYNC"
+      ],
+      "risk_level": "LOW",
+      "risk_score": 10,
+      "verification_status": "SKIPPED_LOW_RISK",
+      "test_status": null,
+      "exception": null,
+      "shared_symbols": [],
+      "affected_modules": [
+        "checkout.py",
+        "inventory.py",
+        "orders.py"
+      ],
+      "affected_functions": [
+        "checkout"
+      ],
+      "explanation": "NEW_ORDER_FLOW and INVENTORY_SYNC were classified as LOW risk (score 10/100) with no conflicting shared state detected.\n\nTargeted interaction testing was skipped because the pair scored below the risk threshold.",
+      "evidence_highlights": [
+        "[SHARED_FUNCTION] checkout.py:checkout:14 \u2014 Both flags execute inside the 'checkout.py:checkout' call pipeline."
+      ]
+    },
+    {
+      "pair_id": "INVENTORY_SYNC+NEW_PAYMENT",
+      "flags": [
+        "NEW_PAYMENT",
+        "INVENTORY_SYNC"
+      ],
+      "risk_level": "LOW",
+      "risk_score": 10,
+      "verification_status": "SKIPPED_LOW_RISK",
+      "test_status": null,
+      "exception": null,
+      "shared_symbols": [],
+      "affected_modules": [
+        "checkout.py",
+        "inventory.py",
+        "payment.py"
+      ],
+      "affected_functions": [
+        "checkout"
+      ],
+      "explanation": "NEW_PAYMENT and INVENTORY_SYNC were classified as LOW risk (score 10/100) with no conflicting shared state detected.\n\nTargeted interaction testing was skipped because the pair scored below the risk threshold.",
+      "evidence_highlights": [
+        "[SHARED_FUNCTION] checkout.py:checkout:14 \u2014 Both flags execute inside the 'checkout.py:checkout' call pipeline."
+      ]
+    }
+  ]
+}

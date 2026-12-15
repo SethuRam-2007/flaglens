@@ -1,0 +1,225 @@
+"""Generate human-readable risk explanations from Module 3 and Module 5 outputs."""
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from typing import Any
+
+
+SCHEMA_VERSION = "1.0"
+
+
+@dataclass(frozen=True)
+class ExplanationItem:
+    """Human-readable explanation and supporting evidence for one flag pair."""
+
+    pair_id: str
+    flags: list[str]
+    risk_level: str
+    risk_score: int
+    verification_status: str
+    test_status: str | None
+    exception: dict[str, str | None] | None
+    shared_symbols: list[str]
+    affected_modules: list[str]
+    affected_functions: list[str]
+    explanation: str
+    evidence_highlights: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ExplanationReport:
+    """Top-level report written to data/explanations.json."""
+
+    schema_version: str
+    generated_at: str
+    source_risks: str
+    source_results: str | None
+    total_explanations: int
+    explanations: list[ExplanationItem]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "generated_at": self.generated_at,
+            "source_risks": self.source_risks,
+            "source_results": self.source_results,
+            "total_explanations": self.total_explanations,
+            "explanations": [item.to_dict() for item in self.explanations],
+        }
+
+
+def generate_explanations(
+    risks_path: str | Path,
+    results_path: str | Path | None = None,
+    project_root: str | Path | None = None,
+) -> ExplanationReport:
+    """Combine data/risks.json and data/test_results.json into explanations."""
+    risks_file = Path(risks_path)
+    if not risks_file.is_file():
+        raise FileNotFoundError(f"Risk report not found: {risks_file}")
+
+    root_dir = Path(project_root) if project_root is not None else risks_file.resolve().parents[1]
+    risks_payload = json.loads(risks_file.read_text(encoding="utf-8"))
+
+    results_by_pair: dict[tuple[str, ...], dict[str, Any]] = {}
+    results_rel: str | None = None
+    if results_path is not None:
+        results_file = Path(results_path)
+        if results_file.is_file():
+            results_rel = _relative_posix(results_file, root_dir)
+            results_payload = json.loads(results_file.read_text(encoding="utf-8"))
+            for item in results_payload.get("results", []):
+                key = tuple(sorted(item.get("flags", [])))
+                results_by_pair[key] = item
+
+    explanations: list[ExplanationItem] = []
+    for risk in risks_payload.get("risks", []):
+        flags = list(risk.get("flags", []))
+        pair_key = tuple(sorted(flags))
+        test_result = results_by_pair.get(pair_key)
+        explanations.append(_build_explanation_item(risk, test_result))
+
+    return ExplanationReport(
+        schema_version=SCHEMA_VERSION,
+        generated_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        source_risks=_relative_posix(risks_file, root_dir),
+        source_results=results_rel,
+        total_explanations=len(explanations),
+        explanations=explanations,
+    )
+
+
+def save_explanations(report: ExplanationReport, output_path: str | Path) -> Path:
+    """Write ExplanationReport to data/explanations.json."""
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(report.to_dict(), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return target
+
+
+def format_report(report: ExplanationReport) -> str:
+    """Format explanations for terminal display."""
+    blocks = []
+    for item in report.explanations:
+        header = f"{' + '.join(item.flags)} [{item.risk_level} {item.risk_score}/100 | {item.verification_status}]"
+        blocks.append(f"{header}\n{item.explanation}")
+    return "\n\n".join(blocks)
+
+
+def _build_explanation_item(
+    risk: dict[str, Any],
+    test_result: dict[str, Any] | None,
+) -> ExplanationItem:
+    flags = list(risk.get("flags", []))
+    flag_a = flags[0] if len(flags) > 0 else "FLAG_A"
+    flag_b = flags[1] if len(flags) > 1 else "FLAG_B"
+    risk_level = risk.get("risk_level", "LOW")
+    risk_score = int(risk.get("risk_score", 0))
+    shared_symbols = list(risk.get("shared_symbols", []))
+    evidence_list = list(risk.get("evidence", []))
+
+    sentences: list[str] = []
+    if shared_symbols:
+        sym_text = ", ".join(shared_symbols)
+        sentences.append(
+            f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+            f"(score {risk_score}/100) because they interact through the shared variable "
+            f"{sym_text}."
+        )
+    else:
+        sentences.append(
+            f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+            f"(score {risk_score}/100) with no conflicting shared state detected."
+        )
+
+    highlights: list[str] = []
+    for ev in evidence_list:
+        loc = f"{ev.get('file_path')}:{ev.get('function_name')}"
+        if ev.get("line_number") is not None:
+            loc = f"{loc}:{ev['line_number']}"
+        highlights.append(f"[{ev.get('signal_type')}] {loc} — {ev.get('summary')}")
+
+    # Add clear cause-and-effect details from evidence
+    for ev in evidence_list:
+        sig = ev.get("signal_type")
+        details = ev.get("details") or {}
+        if sig == "SHARED_STATE" and details.get("access_pattern") == "CONDITIONAL_OMIT -> READ_REQUIRED":
+            sym = details.get("symbol") or ev.get("symbol")
+            sentences.append(ev.get("summary", ""))
+            # Add consumer requirement sentence if exception evidence exists
+            exc_evs = [item for item in evidence_list if item.get("signal_type") == "EXCEPTION_PATH"]
+            for exc_ev in exc_evs:
+                exc_details = exc_ev.get("details") or {}
+                owner = ", ".join(exc_ev.get("involved_flags", []))
+                exc_label = _format_exception(
+                    exc_details.get("exception_type"),
+                    exc_details.get("exception_message"),
+                )
+                sentences.append(
+                    f"When {owner} is enabled, {sym} becomes mandatory ({exc_label})."
+                )
+        elif sig == "SHARED_STATE":
+            sentences.append(ev.get("summary", ""))
+
+    verification_status = "NOT_EXECUTED"
+    test_status: str | None = None
+    exception_info: dict[str, str | None] | None = None
+
+    if test_result is not None:
+        verification_status = test_result.get("verification_status", "EXECUTED")
+        test_status = test_result.get("status")
+        exc_type = test_result.get("exception_type")
+        exc_msg = test_result.get("exception_message")
+        if exc_type:
+            exception_info = {"type": exc_type, "message": exc_msg}
+            exc_label = _format_exception(exc_type, exc_msg)
+            sentences.append(
+                f"Executing the generated test confirmed the prediction and produced {exc_label}."
+            )
+        else:
+            sentences.append(
+                f"Executing the generated test completed with status {test_status}."
+            )
+    elif not risk.get("should_generate_tests"):
+        verification_status = "SKIPPED_LOW_RISK"
+        sentences.append(
+            "Targeted interaction testing was skipped because the pair scored below the risk threshold."
+        )
+
+    explanation_text = "\n\n".join(part for part in sentences if part)
+
+    return ExplanationItem(
+        pair_id=risk.get("pair_id", "+".join(sorted(flags))),
+        flags=flags,
+        risk_level=risk_level,
+        risk_score=risk_score,
+        verification_status=verification_status,
+        test_status=test_status,
+        exception=exception_info,
+        shared_symbols=shared_symbols,
+        affected_modules=list(risk.get("affected_modules", [])),
+        affected_functions=list(risk.get("affected_functions", [])),
+        explanation=explanation_text,
+        evidence_highlights=highlights,
+    )
+
+
+def _format_exception(exc_type: str | None, exc_message: str | None) -> str:
+    if exc_type and exc_message:
+        return f"{exc_type}: {exc_message}"
+    return exc_type or "Exception"
+
+
+def _relative_posix(path: Path, root_dir: Path) -> str:
+    try:
+        return path.resolve().relative_to(root_dir.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()

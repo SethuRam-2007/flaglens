@@ -1,0 +1,169 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-15T21:37:16+05:30",
+  "source_risks": "data/risks.json",
+  "output_dir": "generated_tests",
+  "total_tests": 5,
+  "high_risk_tests": 1,
+  "baseline_tests_count": 4,
+  "tests": [
+    {
+      "kind": "interaction",
+      "pair": [
+        "NEW_PAYMENT",
+        "NEW_ORDER_FLOW"
+      ],
+      "flags": [
+        "NEW_PAYMENT",
+        "NEW_ORDER_FLOW"
+      ],
+      "risk_level": "HIGH",
+      "risk_score": 90,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": "RuntimeError: Payment token missing",
+      "test_name": "test_new_payment_new_order_flow",
+      "test_file": "generated_tests/test_new_payment_new_order_flow.py"
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "NEW_PAYMENT"
+      ],
+      "flags": [
+        "NEW_PAYMENT"
+      ],
+      "risk_level": "BASELINE",
+      "risk_score": null,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": null,
+      "test_name": "test_baseline_new_payment",
+      "test_file": "generated_tests/test_baseline_new_payment.py"
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "NEW_ORDER_FLOW"
+      ],
+      "flags": [
+        "NEW_ORDER_FLOW"
+      ],
+      "risk_level": "BASELINE",
+      "risk_score": null,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": null,
+      "test_name": "test_baseline_new_order_flow",
+      "test_file": "generated_tests/test_baseline_new_order_flow.py"
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "DISCOUNT_ENGINE"
+      ],
+      "flags": [
+        "DISCOUNT_ENGINE"
+      ],
+      "risk_level": "BASELINE",
+      "risk_score": null,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": null,
+      "test_name": "test_baseline_discount_engine",
+      "test_file": "generated_tests/test_baseline_discount_engine.py"
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "INVENTORY_SYNC"
+      ],
+      "flags": [
+        "INVENTORY_SYNC"
+      ],
+      "risk_level": "BASELINE",
+      "risk_score": null,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": null,
+      "test_name": "test_baseline_inventory_sync",
+      "test_file": "generated_tests/test_baseline_inventory_sync.py"
+    }
+  ],
+  "interaction_tests": [
+    {
+      "kind": "interaction",
+      "pair": [
+        "NEW_PAYMENT",
+        "NEW_ORDER_FLOW"
+      ],
+      "flags": [
+        "NEW_PAYMENT",
+        "NEW_ORDER_FLOW"
+      ],
+      "risk_level": "HIGH",
+      "risk_score": 90,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": "RuntimeError: Payment token missing",
+      "test_name": "test_new_payment_new_order_flow",
+      "test_file": "generated_tests/test_new_payment_new_order_flow.py"
+    }
+  ],
+  "baseline_tests": [
+    {
+      "kind": "baseline",
+      "pair": [
+        "NEW_PAYMENT"
+      ],
+      "flags": [
+        "NEW_PAYMENT"
+      ],
+      "risk_level": "BASELINE",
+      "risk_score": null,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": null,
+      "test_name": "test_baseline_new_payment",
+      "test_file": "generated_tests/test_baseline_new_payment.py"
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "NEW_ORDER_FLOW"
+      ],
+      "flags": [
+        "NEW_ORDER_FLOW"
+      ],
+      "risk_level": "BASELINE",
+      "risk_score": null,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": null,
+      "test_name": "test_baseline_new_order_flow",
+      "test_file": "generated_tests/test_baseline_new_order_flow.py"
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "DISCOUNT_ENGINE"
+      ],
+      "flags": [
+        "DISCOUNT_ENGINE"
+      ],
+      "risk_level": "BASELINE",
+      "risk_score": null,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": null,
+      "test_name": "test_baseline_discount_engine",
+      "test_file": "generated_tests/test_baseline_discount_engine.py"
+    },
+    {
+      "kind": "baseline",
+      "pair": [
+        "INVENTORY_SYNC"
+      ],
+      "flags": [
+        "INVENTORY_SYNC"
+      ],
+      "risk_level": "BASELINE",
+      "risk_score": null,
+      "entry_point": "checkout.py::checkout",
+      "expected_exception": null,
+      "test_name": "test_baseline_inventory_sync",
+      "test_file": "generated_tests/test_baseline_inventory_sync.py"
+    }
+  ]
+}
