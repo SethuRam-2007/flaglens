@@ -1,0 +1,492 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-15T21:26:50+05:30",
+  "source_graph": "C:/Users/aseth/OneDrive/Desktop/flaglens/data/graph.json",
+  "total_flags": 4,
+  "total_pairs_analyzed": 6,
+  "summary": {
+    "high": 1,
+    "medium": 0,
+    "low": 5,
+    "test_candidates": 1
+  },
+  "risks": [
+    {
+      "pair_id": "NEW_ORDER_FLOW+NEW_PAYMENT",
+      "flags": [
+        "NEW_PAYMENT",
+        "NEW_ORDER_FLOW"
+      ],
+      "risk_score": 90,
+      "risk_level": "HIGH",
+      "should_generate_tests": true,
+      "priority": 1,
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 30,
+        "conditional_path": 15,
+        "exception_path": 25
+      },
+      "affected_modules": [
+        "checkout.py",
+        "orders.py",
+        "payment.py"
+      ],
+      "affected_functions": [
+        "charge",
+        "checkout",
+        "place_order"
+      ],
+      "shared_symbols": [
+        "payment_token"
+      ],
+      "reachable_exceptions": [
+        "RuntimeError: Payment token missing"
+      ],
+      "evidence": [
+        {
+          "evidence_id": "ev_001",
+          "signal_type": "SHARED_FUNCTION",
+          "severity": "MEDIUM",
+          "points": 20,
+          "file_path": "checkout.py",
+          "function_name": "checkout",
+          "line_number": 14,
+          "symbol": "checkout",
+          "involved_flags": [
+            "NEW_PAYMENT",
+            "NEW_ORDER_FLOW"
+          ],
+          "graph_path": [
+            "flag:NEW_PAYMENT",
+            "function:payment.py:charge",
+            "function:checkout.py:checkout",
+            "function:orders.py:place_order",
+            "flag:NEW_ORDER_FLOW"
+          ],
+          "summary": "Ordered pipeline in 'checkout.py:checkout' connects NEW_ORDER_FLOW upstream to NEW_PAYMENT downstream.",
+          "details": {
+            "relationship": "shared_orchestrator",
+            "ordered_flags": [
+              "NEW_ORDER_FLOW",
+              "NEW_PAYMENT"
+            ],
+            "pipeline_coupling": true
+          }
+        },
+        {
+          "evidence_id": "ev_002",
+          "signal_type": "SHARED_STATE",
+          "severity": "HIGH",
+          "points": 30,
+          "file_path": "orders.py",
+          "function_name": "place_order",
+          "line_number": 36,
+          "symbol": "payment_token",
+          "involved_flags": [
+            "NEW_PAYMENT",
+            "NEW_ORDER_FLOW"
+          ],
+          "graph_path": [
+            "flag:NEW_PAYMENT",
+            "function:payment.py:charge",
+            "function:orders.py:place_order",
+            "flag:NEW_ORDER_FLOW"
+          ],
+          "summary": "When NEW_ORDER_FLOW is enabled, setting 'payment_token' is skipped (only populated when NEW_ORDER_FLOW is off), while NEW_PAYMENT's path reads it.",
+          "details": {
+            "access_pattern": "CONDITIONAL_OMIT -> READ_REQUIRED",
+            "symbol": "payment_token"
+          }
+        },
+        {
+          "evidence_id": "ev_003",
+          "signal_type": "CONDITIONAL_PATH",
+          "severity": "MEDIUM",
+          "points": 15,
+          "file_path": "orders.py",
+          "function_name": "place_order",
+          "line_number": null,
+          "symbol": "payment_token",
+          "involved_flags": [
+            "NEW_PAYMENT",
+            "NEW_ORDER_FLOW"
+          ],
+          "graph_path": [
+            "flag:NEW_PAYMENT",
+            "function:payment.py:charge",
+            "function:checkout.py:checkout",
+            "function:orders.py:place_order",
+            "flag:NEW_ORDER_FLOW"
+          ],
+          "summary": "Enabling NEW_PAYMENT and NEW_ORDER_FLOW simultaneously activates interacting conditional branches over shared state (payment_token).",
+          "details": {
+            "branch_polarity": {
+              "NEW_PAYMENT": true,
+              "NEW_ORDER_FLOW": true
+            }
+          }
+        },
+        {
+          "evidence_id": "ev_004",
+          "signal_type": "EXCEPTION_PATH",
+          "severity": "HIGH",
+          "points": 25,
+          "file_path": "payment.py",
+          "function_name": "charge",
+          "line_number": 17,
+          "symbol": "RuntimeError",
+          "involved_flags": [
+            "NEW_PAYMENT"
+          ],
+          "graph_path": [
+            "flag:NEW_PAYMENT",
+            "function:payment.py:charge"
+          ],
+          "summary": "Reachable RuntimeError: Payment token missing is directly guarded by shared symbol 'payment_token'.",
+          "details": {
+            "exception_type": "RuntimeError",
+            "exception_message": "Payment token missing",
+            "guard_symbols": [
+              "payment_token"
+            ]
+          }
+        }
+      ],
+      "recommended_test_focus": {
+        "entry_point": "checkout.py::checkout",
+        "flag_assignments": {
+          "NEW_PAYMENT": true,
+          "NEW_ORDER_FLOW": true
+        },
+        "expected_failure_signals": [
+          "RuntimeError: Payment token missing"
+        ]
+      }
+    },
+    {
+      "pair_id": "DISCOUNT_ENGINE+NEW_PAYMENT",
+      "flags": [
+        "NEW_PAYMENT",
+        "DISCOUNT_ENGINE"
+      ],
+      "risk_score": 20,
+      "risk_level": "LOW",
+      "should_generate_tests": false,
+      "priority": null,
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 10,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "checkout.py",
+        "discount.py",
+        "payment.py"
+      ],
+      "affected_functions": [
+        "apply_discount",
+        "charge",
+        "checkout"
+      ],
+      "shared_symbols": [
+        "total"
+      ],
+      "reachable_exceptions": [],
+      "evidence": [
+        {
+          "evidence_id": "ev_005",
+          "signal_type": "SHARED_FUNCTION",
+          "severity": "LOW",
+          "points": 10,
+          "file_path": "checkout.py",
+          "function_name": "checkout",
+          "line_number": 14,
+          "symbol": "checkout",
+          "involved_flags": [
+            "NEW_PAYMENT",
+            "DISCOUNT_ENGINE"
+          ],
+          "graph_path": [
+            "flag:NEW_PAYMENT",
+            "function:payment.py:charge",
+            "function:checkout.py:checkout",
+            "function:discount.py:apply_discount",
+            "flag:DISCOUNT_ENGINE"
+          ],
+          "summary": "Both flags execute inside the 'checkout.py:checkout' call pipeline.",
+          "details": {
+            "relationship": "shared_orchestrator",
+            "ordered_flags": [
+              "DISCOUNT_ENGINE",
+              "NEW_PAYMENT"
+            ]
+          }
+        },
+        {
+          "evidence_id": "ev_006",
+          "signal_type": "SHARED_STATE",
+          "severity": "LOW",
+          "points": 10,
+          "file_path": "discount.py",
+          "function_name": "apply_discount",
+          "line_number": 18,
+          "symbol": "total",
+          "involved_flags": [
+            "NEW_PAYMENT",
+            "DISCOUNT_ENGINE"
+          ],
+          "graph_path": [
+            "flag:NEW_PAYMENT",
+            "function:payment.py:charge",
+            "function:discount.py:apply_discount",
+            "flag:DISCOUNT_ENGINE"
+          ],
+          "summary": "DISCOUNT_ENGINE mutates 'total', which is read unconditionally in NEW_PAYMENT's function.",
+          "details": {
+            "access_pattern": "WRITE_READ_UNCONDITIONAL",
+            "symbol": "total"
+          }
+        }
+      ],
+      "recommended_test_focus": null
+    },
+    {
+      "pair_id": "DISCOUNT_ENGINE+INVENTORY_SYNC",
+      "flags": [
+        "DISCOUNT_ENGINE",
+        "INVENTORY_SYNC"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "should_generate_tests": false,
+      "priority": null,
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "checkout.py",
+        "discount.py",
+        "inventory.py"
+      ],
+      "affected_functions": [
+        "checkout"
+      ],
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "evidence": [
+        {
+          "evidence_id": "ev_010",
+          "signal_type": "SHARED_FUNCTION",
+          "severity": "LOW",
+          "points": 10,
+          "file_path": "checkout.py",
+          "function_name": "checkout",
+          "line_number": 14,
+          "symbol": "checkout",
+          "involved_flags": [
+            "DISCOUNT_ENGINE",
+            "INVENTORY_SYNC"
+          ],
+          "graph_path": [
+            "flag:DISCOUNT_ENGINE",
+            "function:discount.py:apply_discount",
+            "function:checkout.py:checkout",
+            "function:inventory.py:sync_inventory",
+            "flag:INVENTORY_SYNC"
+          ],
+          "summary": "Both flags execute inside the 'checkout.py:checkout' call pipeline.",
+          "details": {
+            "relationship": "shared_orchestrator",
+            "ordered_flags": [
+              "DISCOUNT_ENGINE",
+              "INVENTORY_SYNC"
+            ]
+          }
+        }
+      ],
+      "recommended_test_focus": null
+    },
+    {
+      "pair_id": "DISCOUNT_ENGINE+NEW_ORDER_FLOW",
+      "flags": [
+        "NEW_ORDER_FLOW",
+        "DISCOUNT_ENGINE"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "should_generate_tests": false,
+      "priority": null,
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "checkout.py",
+        "discount.py",
+        "orders.py"
+      ],
+      "affected_functions": [
+        "checkout"
+      ],
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "evidence": [
+        {
+          "evidence_id": "ev_008",
+          "signal_type": "SHARED_FUNCTION",
+          "severity": "LOW",
+          "points": 10,
+          "file_path": "checkout.py",
+          "function_name": "checkout",
+          "line_number": 14,
+          "symbol": "checkout",
+          "involved_flags": [
+            "NEW_ORDER_FLOW",
+            "DISCOUNT_ENGINE"
+          ],
+          "graph_path": [
+            "flag:NEW_ORDER_FLOW",
+            "function:orders.py:place_order",
+            "function:checkout.py:checkout",
+            "function:discount.py:apply_discount",
+            "flag:DISCOUNT_ENGINE"
+          ],
+          "summary": "Both flags execute inside the 'checkout.py:checkout' call pipeline.",
+          "details": {
+            "relationship": "shared_orchestrator",
+            "ordered_flags": [
+              "NEW_ORDER_FLOW",
+              "DISCOUNT_ENGINE"
+            ]
+          }
+        }
+      ],
+      "recommended_test_focus": null
+    },
+    {
+      "pair_id": "INVENTORY_SYNC+NEW_ORDER_FLOW",
+      "flags": [
+        "NEW_ORDER_FLOW",
+        "INVENTORY_SYNC"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "should_generate_tests": false,
+      "priority": null,
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "checkout.py",
+        "inventory.py",
+        "orders.py"
+      ],
+      "affected_functions": [
+        "checkout"
+      ],
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "evidence": [
+        {
+          "evidence_id": "ev_009",
+          "signal_type": "SHARED_FUNCTION",
+          "severity": "LOW",
+          "points": 10,
+          "file_path": "checkout.py",
+          "function_name": "checkout",
+          "line_number": 14,
+          "symbol": "checkout",
+          "involved_flags": [
+            "NEW_ORDER_FLOW",
+            "INVENTORY_SYNC"
+          ],
+          "graph_path": [
+            "flag:NEW_ORDER_FLOW",
+            "function:orders.py:place_order",
+            "function:checkout.py:checkout",
+            "function:inventory.py:sync_inventory",
+            "flag:INVENTORY_SYNC"
+          ],
+          "summary": "Both flags execute inside the 'checkout.py:checkout' call pipeline.",
+          "details": {
+            "relationship": "shared_orchestrator",
+            "ordered_flags": [
+              "NEW_ORDER_FLOW",
+              "INVENTORY_SYNC"
+            ]
+          }
+        }
+      ],
+      "recommended_test_focus": null
+    },
+    {
+      "pair_id": "INVENTORY_SYNC+NEW_PAYMENT",
+      "flags": [
+        "NEW_PAYMENT",
+        "INVENTORY_SYNC"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "should_generate_tests": false,
+      "priority": null,
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "checkout.py",
+        "inventory.py",
+        "payment.py"
+      ],
+      "affected_functions": [
+        "checkout"
+      ],
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "evidence": [
+        {
+          "evidence_id": "ev_007",
+          "signal_type": "SHARED_FUNCTION",
+          "severity": "LOW",
+          "points": 10,
+          "file_path": "checkout.py",
+          "function_name": "checkout",
+          "line_number": 14,
+          "symbol": "checkout",
+          "involved_flags": [
+            "NEW_PAYMENT",
+            "INVENTORY_SYNC"
+          ],
+          "graph_path": [
+            "flag:NEW_PAYMENT",
+            "function:payment.py:charge",
+            "function:checkout.py:checkout",
+            "function:inventory.py:sync_inventory",
+            "flag:INVENTORY_SYNC"
+          ],
+          "summary": "Both flags execute inside the 'checkout.py:checkout' call pipeline.",
+          "details": {
+            "relationship": "shared_orchestrator",
+            "ordered_flags": [
+              "INVENTORY_SYNC",
+              "NEW_PAYMENT"
+            ]
+          }
+        }
+      ],
+      "recommended_test_focus": null
+    }
+  ]
+}
