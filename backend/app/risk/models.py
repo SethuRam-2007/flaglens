@@ -60,6 +60,8 @@ class RiskReport:
     total_pairs_analyzed: int
     summary: dict[str, int]
     risks: list[RiskInteraction]
+    warnings: list[str] = field(default_factory=list)
+    limitations: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,4 +72,6 @@ class RiskReport:
             "total_pairs_analyzed": self.total_pairs_analyzed,
             "summary": dict(self.summary),
             "risks": [item.to_dict() for item in self.risks],
+            "warnings": list(self.warnings),
+            "limitations": list(self.limitations),
         }

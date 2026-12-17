@@ -16,6 +16,7 @@ not a check, so it is ignored.
 import ast
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,74 @@ class FlagUsage:
     flag_name: str
     file_name: str
     function_name: str
+    line_number: int | None = None
+
+
+@dataclass(frozen=True)
+class DiscoveryDiagnostics:
+    """Warnings, syntax errors, and unsupported flag patterns found during scanning."""
+
+    warnings: list[str]
+    syntax_errors: list[dict[str, str]]
+    unsupported_patterns: list[dict[str, Any]]
+    files_scanned: int
+    total_lines: int
+
+
+def discover_flags_with_diagnostics(source_dir):
+    """Scan Python files under source_dir and return (usages, DiscoveryDiagnostics).
+
+    Files with SyntaxError are recorded in diagnostics instead of aborting discovery.
+    """
+    source_dir = Path(source_dir)
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"Folder not found: {source_dir}")
+
+    parsed_files, syntax_errors, total_lines = _parse_python_files_safe(source_dir)
+    known_flags = _collect_flag_names(tree for _, tree in parsed_files)
+
+    usages = []
+    unsupported_patterns = []
+    for file_name, tree in parsed_files:
+        scanner = _FlagCheckVisitor(file_name, known_flags)
+        scanner.visit(tree)
+        usages.extend(scanner.usages)
+        unsupported_patterns.extend(_detect_unsupported_patterns(file_name, tree))
+
+    definition_order = {name: index for index, name in enumerate(known_flags)}
+    usages.sort(
+        key=lambda usage: (
+            definition_order.get(usage.flag_name, len(definition_order)),
+            usage.file_name,
+            usage.function_name,
+            usage.line_number or 0,
+        )
+    )
+
+    warnings = []
+    if syntax_errors:
+        warnings.append(
+            f"Skipped {len(syntax_errors)} file(s) with Python syntax errors: "
+            + ", ".join(item["file_name"] for item in syntax_errors[:5])
+        )
+    if unsupported_patterns:
+        warnings.append(
+            f"Detected {len(unsupported_patterns)} potential unsupported feature-flag check(s) "
+            "(FlagLens statically tracks is_enabled(...) checks)."
+        )
+    if not usages:
+        warnings.append(
+            "No supported is_enabled(...) feature-flag checks were found in the analyzed Python files."
+        )
+
+    diagnostics = DiscoveryDiagnostics(
+        warnings=warnings,
+        syntax_errors=syntax_errors,
+        unsupported_patterns=unsupported_patterns,
+        files_scanned=len(parsed_files),
+        total_lines=total_lines,
+    )
+    return usages, diagnostics
 
 
 def discover_flags(source_dir):
@@ -76,6 +145,31 @@ def format_report(usages):
     if lines:
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
+
+
+def _parse_python_files_safe(source_dir):
+    """Return (parsed_files, syntax_errors, total_lines) without crashing on SyntaxError."""
+    parsed = []
+    syntax_errors = []
+    total_lines = 0
+    for path in sorted(source_dir.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        file_name = path.relative_to(source_dir).as_posix()
+        source = path.read_text(encoding="utf-8")
+        total_lines += len(source.splitlines())
+        try:
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError as exc:
+            syntax_errors.append(
+                {
+                    "file_name": file_name,
+                    "message": f"SyntaxError at line {exc.lineno}: {exc.msg}",
+                }
+            )
+            continue
+        parsed.append((file_name, tree))
+    return parsed, syntax_errors, total_lines
 
 
 def _parse_python_files(source_dir):
@@ -197,7 +291,7 @@ class _FlagCheckVisitor(ast.NodeVisitor):
         if _is_flag_check_call(node):
             flag_name = self._flag_name_from_argument(_flag_argument(node))
             if flag_name:
-                self._record(flag_name)
+                self._record(flag_name, getattr(node, "lineno", None))
         self.generic_visit(node)
 
     def _resolve(self, name):
@@ -212,12 +306,14 @@ class _FlagCheckVisitor(ast.NodeVisitor):
             return None
         if isinstance(argument, ast.Name):
             return self._resolve(argument.id)
+        if isinstance(argument, ast.Attribute) and argument.attr in self.known_flags:
+            return argument.attr
         if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
             if argument.value in self.known_flags:
                 return argument.value
         return None
 
-    def _record(self, flag_name):
+    def _record(self, flag_name, line_number=None):
         function_name = self._functions[-1] if self._functions else "<module>"
         key = (flag_name, self.file_name, function_name)
         if key in self._seen:
@@ -228,5 +324,46 @@ class _FlagCheckVisitor(ast.NodeVisitor):
                 flag_name=flag_name,
                 file_name=self.file_name,
                 function_name=function_name,
+                line_number=line_number,
             )
         )
+
+
+_UNSUPPORTED_CALL_NAMES = {
+    "getenv",
+    "is_feature_enabled",
+    "feature_enabled",
+    "flag_enabled",
+    "has_flag",
+    "get_flag",
+}
+
+
+def _detect_unsupported_patterns(file_name, tree):
+    """Identify common non-is_enabled flag checks for reporting limitations."""
+    findings = []
+    seen = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = None
+        if isinstance(node.func, ast.Name):
+            name = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            name = node.func.attr
+        if name not in _UNSUPPORTED_CALL_NAMES:
+            continue
+        lineno = getattr(node, "lineno", None)
+        key = (file_name, lineno, name)
+        if key in seen:
+            continue
+        seen.add(key)
+        findings.append(
+            {
+                "file_name": file_name,
+                "line_number": lineno,
+                "pattern": f"{name}(...)",
+                "summary": f"Call to '{name}(...)' at {file_name}:{lineno} is not a tracked is_enabled(...) pattern.",
+            }
+        )
+    return findings

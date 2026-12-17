@@ -4,25 +4,34 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from app.dependencies.analyzer import build_graph, graph_to_dict, save_graph
-from app.discovery.scanner import discover_flags
 from app.explainability.explainer import generate_explanations, save_explanations
+from app.projects.archive import ArchiveValidationError
+from app.projects.manager import (
+    ProjectExecutionForbiddenError,
+    ProjectManager,
+    ProjectNotFoundError,
+    SAMPLE_PROJECT_ID,
+)
 from app.risk.detector import detect_risks, save_risks
 from app.testgen.generator import generate_tests, save_metadata
 from app.verification.verifier import run_verification, save_results
 
 
 class AnalyzeRequest(BaseModel):
-    """Optional request payload to override source directory."""
+    """Optional request payload to override source directory or project ID."""
 
     source_dir: str | None = None
+    project_id: str | None = None
 
 
-def create_app(project_root: str | Path | None = None) -> FastAPI:
+def create_app(
+    project_root: str | Path | None = None,
+    workspaces_root: str | Path | None = None,
+) -> FastAPI:
     """Create and configure the FlagLens FastAPI application."""
     root = (
         Path(project_root).resolve()
@@ -32,11 +41,12 @@ def create_app(project_root: str | Path | None = None) -> FastAPI:
     data_dir = root / "data"
     default_source_dir = root / "sample_app"
     generated_tests_dir = root / "generated_tests"
+    manager = ProjectManager(project_root=root, workspaces_root=workspaces_root)
 
     app = FastAPI(
         title="FlagLens API",
-        description="Feature flag discovery, dependency mapping, risk detection, targeted test generation, verification, and explainability.",
-        version="1.0.0",
+        description="Feature flag discovery, dependency mapping, risk detection, targeted test generation, verification, explainability, and secure project upload analysis.",
+        version="2.0.0",
     )
     app.add_middleware(
         CORSMiddleware,
@@ -63,84 +73,113 @@ def create_app(project_root: str | Path | None = None) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.post("/analyze")
-    def analyze(request: AnalyzeRequest | None = None) -> dict[str, Any]:
-        source_dir = _resolve_source_dir(request.source_dir if request else None)
-        if not source_dir.is_dir():
-            raise HTTPException(status_code=400, detail=f"Source directory not found: {source_dir}")
+    @app.post("/projects/upload")
+    async def upload_project(
+        file: UploadFile = File(...),
+        project_name: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        archive_bytes = await file.read()
+        try:
+            metadata = manager.create_uploaded_project(
+                archive_bytes=archive_bytes,
+                filename=file.filename,
+                project_name=project_name,
+            )
+        except ArchiveValidationError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": str(exc),
+                    "validation_errors": exc.errors,
+                },
+            ) from exc
 
-        usages = discover_flags(source_dir)
-        graph = build_graph(source_dir)
-        graph_path = save_graph(graph, data_dir / "graph.json")
-
-        risk_report = detect_risks(source_dir, graph_path=graph_path)
-        risks_path = save_risks(risk_report, data_dir / "risks.json")
-
-        results_path = data_dir / "test_results.json"
-        explanations_report = generate_explanations(
-            risks_path=risks_path,
-            results_path=results_path if results_path.is_file() else None,
-            project_root=root,
-        )
-        save_explanations(explanations_report, data_dir / "explanations.json")
-
-        flag_names = list(dict.fromkeys(usage.flag_name for usage in usages))
         return {
-            "status": "analyzed",
-            "source_dir": str(source_dir),
-            "flags_discovered": len(flag_names),
-            "flags": flag_names,
-            "graph": {
-                "nodes": graph.number_of_nodes(),
-                "edges": graph.number_of_edges(),
-                "shared_variables": len(graph.graph.get("shared_variables", [])),
-            },
-            "risks": risk_report.summary,
+            "project_id": metadata["project_id"],
+            "project_name": metadata["project_name"],
+            "archive_filename": metadata["archive_filename"],
+            "source_type": metadata["source_type"],
+            "upload_status": metadata["upload_status"],
+            "accepted_python_files": metadata["accepted_python_files"],
+            "accepted_files": metadata["accepted_files"],
+            "skipped_files": metadata["skipped_files"],
+            "warnings": metadata["warnings"],
+            "validation_errors": metadata["validation_errors"],
+            "analysis_status": metadata["analysis_status"],
         }
+
+    @app.get("/projects")
+    def list_projects() -> dict[str, Any]:
+        projects = manager.list_projects()
+        return {
+            "total": len(projects),
+            "projects": projects,
+        }
+
+    @app.get("/projects/{project_id}")
+    def get_project(project_id: str) -> dict[str, Any]:
+        try:
+            return manager.get_project(project_id)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/analyze")
+    def analyze(
+        request: AnalyzeRequest | None = None,
+        project_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        target_project = project_id or (request.project_id if request else None)
+        override_dir = (
+            _resolve_source_dir(request.source_dir)
+            if (request and request.source_dir and not target_project)
+            else None
+        )
+        if override_dir is not None and not override_dir.is_dir():
+            raise HTTPException(status_code=400, detail=f"Source directory not found: {override_dir}")
+        try:
+            return manager.analyze_project(
+                project_id=target_project,
+                source_dir_override=override_dir,
+            )
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/flags")
-    def get_flags() -> dict[str, Any]:
-        if not default_source_dir.is_dir():
-            raise HTTPException(status_code=404, detail="sample_app directory not found.")
-        usages = discover_flags(default_source_dir)
-        flag_names = list(dict.fromkeys(usage.flag_name for usage in usages))
-        return {
-            "total": len(flag_names),
-            "flags": flag_names,
-            "usages": [
-                {
-                    "flag_name": usage.flag_name,
-                    "file_name": usage.file_name,
-                    "function_name": usage.function_name,
-                }
-                for usage in usages
-            ],
-        }
+    def get_flags(project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        try:
+            return manager.get_flags_payload(project_id)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/graph")
-    def get_graph() -> dict[str, Any]:
-        graph_path = data_dir / "graph.json"
-        if graph_path.is_file():
-            return json.loads(graph_path.read_text(encoding="utf-8"))
-        graph = build_graph(default_source_dir)
-        save_graph(graph, graph_path)
-        return graph_to_dict(graph)
+    def get_graph(project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        try:
+            return manager.get_graph_payload(project_id)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/risks")
-    def get_risks() -> dict[str, Any]:
-        risks_path = data_dir / "risks.json"
-        if risks_path.is_file():
-            return json.loads(risks_path.read_text(encoding="utf-8"))
-        graph_path = data_dir / "graph.json"
-        report = detect_risks(
-            default_source_dir,
-            graph_path=graph_path if graph_path.is_file() else None,
-        )
-        save_risks(report, risks_path)
-        return report.to_dict()
+    def get_risks(project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        try:
+            return manager.get_risks_payload(project_id)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/generate-tests")
-    def api_generate_tests() -> dict[str, Any]:
+    def api_generate_tests(project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        try:
+            manager.ensure_execution_allowed(project_id)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ProjectExecutionForbiddenError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         risks_path = data_dir / "risks.json"
         if not risks_path.is_file():
             graph_path = data_dir / "graph.json"
@@ -160,7 +199,14 @@ def create_app(project_root: str | Path | None = None) -> FastAPI:
         return result.to_metadata_dict()
 
     @app.post("/run-tests")
-    def api_run_tests() -> dict[str, Any]:
+    def api_run_tests(project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        try:
+            manager.ensure_execution_allowed(project_id)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ProjectExecutionForbiddenError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         metadata_path = data_dir / "generated_tests.json"
         if not metadata_path.is_file():
             raise HTTPException(
@@ -187,32 +233,41 @@ def create_app(project_root: str | Path | None = None) -> FastAPI:
         return verification_report.to_dict()
 
     @app.get("/results")
-    def get_results() -> dict[str, Any]:
+    def get_results(project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        pid = project_id or SAMPLE_PROJECT_ID
+        if pid != SAMPLE_PROJECT_ID:
+            try:
+                meta = manager.get_project(pid)
+            except ProjectNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            return {
+                "project_id": meta["project_id"],
+                "project_name": meta["project_name"],
+                "source_type": "uploaded",
+                "static_analysis_status": meta.get("static_analysis_status", "Pending"),
+                "runtime_verification_status": "Not Executed",
+                "execution_allowed": False,
+                "reason": (
+                    "Runtime verification is disabled for uploaded projects. Uploaded Python code "
+                    "is never executed; only static AST and dependency analysis are performed."
+                ),
+                "summary": None,
+                "results": [],
+            }
+
         return _read_json_or_404(
             data_dir / "test_results.json",
             "Run POST /run-tests first.",
         )
 
     @app.get("/explanations")
-    def get_explanations() -> dict[str, Any]:
-        explanations_path = data_dir / "explanations.json"
-        if explanations_path.is_file():
-            return json.loads(explanations_path.read_text(encoding="utf-8"))
-
-        risks_path = data_dir / "risks.json"
-        if not risks_path.is_file():
-            raise HTTPException(
-                status_code=404,
-                detail="explanations.json and risks.json not found. Run POST /analyze first.",
-            )
-        results_path = data_dir / "test_results.json"
-        report = generate_explanations(
-            risks_path=risks_path,
-            results_path=results_path if results_path.is_file() else None,
-            project_root=root,
-        )
-        save_explanations(report, explanations_path)
-        return report.to_dict()
+    def get_explanations(project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        try:
+            return manager.get_explanations_payload(project_id)
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app
 

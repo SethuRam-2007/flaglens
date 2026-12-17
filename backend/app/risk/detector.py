@@ -59,18 +59,32 @@ class _FunctionFacts:
     exception_events: list[_ExceptionEvent]
 
 
+DEFAULT_RISK_LIMITATIONS = [
+    "Risk scores (0-100) are static heuristic rankings, not proven probabilities of runtime failure.",
+    "A LOW risk score does not guarantee that enabling a flag combination is safe at runtime.",
+    "Only explicit is_enabled(...) checks and top-level Python functions are modeled statically.",
+]
+
+
 def detect_risks(
     source_dir: str | Path,
     graph_path: str | Path | None = None,
+    skip_syntax_errors: bool = False,
+    warnings: list[str] | None = None,
+    limitations: list[str] | None = None,
 ) -> RiskReport:
     """Analyze all feature-flag pairs and return a structured RiskReport."""
     source_dir = Path(source_dir)
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Folder not found: {source_dir}")
 
-    graph, source_graph_label = _load_or_build_graph(source_dir, graph_path)
-    parsed_files = _parse_python_files(source_dir)
-    known_flags, flag_order = _extract_flags(source_dir, graph)
+    graph, source_graph_label = _load_or_build_graph(
+        source_dir, graph_path, skip_syntax_errors=skip_syntax_errors
+    )
+    parsed_files = _parse_python_files(source_dir, skip_syntax_errors=skip_syntax_errors)
+    known_flags, flag_order = _extract_flags(
+        source_dir, graph, skip_syntax_errors=skip_syntax_errors
+    )
     flag_aliases_by_file = _collect_flag_aliases(parsed_files, known_flags)
     function_facts = _analyze_functions(
         parsed_files, graph, known_flags, flag_aliases_by_file
@@ -131,6 +145,13 @@ def detect_risks(
     low_count = sum(1 for item in assigned_interactions if item.risk_level == "LOW")
     test_candidates = sum(1 for item in assigned_interactions if item.should_generate_tests)
 
+    report_warnings = list(warnings or [])
+    if len(flag_order) < 2 and not report_warnings:
+        report_warnings.append(
+            f"Discovered {len(flag_order)} flag(s); at least 2 flags are needed for pairwise interaction analysis."
+        )
+    report_limitations = list(limitations) if limitations is not None else list(DEFAULT_RISK_LIMITATIONS)
+
     return RiskReport(
         schema_version=SCHEMA_VERSION,
         generated_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
@@ -144,6 +165,8 @@ def detect_risks(
             "test_candidates": test_candidates,
         },
         risks=assigned_interactions,
+        warnings=report_warnings,
+        limitations=report_limitations,
     )
 
 
@@ -194,13 +217,14 @@ def format_report(report: RiskReport) -> str:
 def _load_or_build_graph(
     source_dir: Path,
     graph_path: str | Path | None,
+    skip_syntax_errors: bool = False,
 ) -> tuple[nx.DiGraph, str]:
     if graph_path is not None:
         resolved = Path(graph_path)
         if resolved.is_file():
             payload = json.loads(resolved.read_text(encoding="utf-8"))
             return _graph_from_dict(payload), resolved.as_posix()
-    graph = build_graph(source_dir)
+    graph = build_graph(source_dir, skip_syntax_errors=skip_syntax_errors)
     return graph, "in-memory"
 
 
@@ -215,7 +239,9 @@ def _graph_from_dict(payload: dict[str, Any]) -> nx.DiGraph:
     return graph
 
 
-def _parse_python_files(source_dir: Path) -> list[tuple[str, ast.Module]]:
+def _parse_python_files(
+    source_dir: Path, skip_syntax_errors: bool = False
+) -> list[tuple[str, ast.Module]]:
     parsed: list[tuple[str, ast.Module]] = []
     for path in sorted(source_dir.rglob("*.py")):
         if "__pycache__" in path.parts:
@@ -224,17 +250,25 @@ def _parse_python_files(source_dir: Path) -> list[tuple[str, ast.Module]]:
         try:
             tree = ast.parse(source, filename=str(path))
         except SyntaxError as exc:
+            if skip_syntax_errors:
+                continue
             raise SyntaxError(f"Could not read {path}: {exc.msg}") from exc
         parsed.append((path.relative_to(source_dir).as_posix(), tree))
     return parsed
 
 
 def _extract_flags(
-    source_dir: Path, graph: nx.DiGraph
+    source_dir: Path, graph: nx.DiGraph, skip_syntax_errors: bool = False
 ) -> tuple[set[str], list[str]]:
     order: list[str] = []
     seen: set[str] = set()
-    for usage in discover_flags(source_dir):
+    if skip_syntax_errors:
+        from app.discovery.scanner import discover_flags_with_diagnostics
+
+        usages, _diag = discover_flags_with_diagnostics(source_dir)
+    else:
+        usages = discover_flags(source_dir)
+    for usage in usages:
         if usage.flag_name not in seen:
             seen.add(usage.flag_name)
             order.append(usage.flag_name)
@@ -306,7 +340,7 @@ def _compute_flag_reachability(
 def _is_infrastructure_function(graph: nx.DiGraph, fn_id: str) -> bool:
     attrs = graph.nodes.get(fn_id, {})
     return (
-        attrs.get("file") in _INFRASTRUCTURE_FILES
+        Path(attrs.get("file", "")).name in _INFRASTRUCTURE_FILES
         or attrs.get("label") in _INFRASTRUCTURE_FUNCTIONS
     )
 
@@ -661,6 +695,8 @@ class _FunctionBodyAnalyzer:
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
             if arg.value in self.known_flags:
                 return arg.value, True
+        if isinstance(arg, ast.Attribute) and arg.attr in self.known_flags:
+            return arg.attr, True
         if isinstance(arg, ast.Name):
             resolved = self.flag_aliases.get(arg.id) or (
                 arg.id if arg.id in self.known_flags else None

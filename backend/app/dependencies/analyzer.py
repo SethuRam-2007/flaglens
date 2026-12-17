@@ -27,19 +27,19 @@ import networkx as nx
 from app.discovery.scanner import discover_flags
 
 
-def build_graph(source_dir):
+def build_graph(source_dir, skip_syntax_errors=False):
     """Read a Python folder and return a NetworkX directed graph."""
     source_dir = Path(source_dir)
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Folder not found: {source_dir}")
 
-    parsed_files = _parse_python_files(source_dir)
+    parsed_files = _parse_python_files(source_dir, skip_syntax_errors=skip_syntax_errors)
     files = [file_name for file_name, _tree in parsed_files]
     functions = _index_functions(parsed_files)
 
     graph = nx.DiGraph()
     _add_files_and_functions(graph, parsed_files)
-    _add_flag_edges(graph, source_dir)
+    _add_flag_edges(graph, source_dir, skip_syntax_errors=skip_syntax_errors)
     _add_call_edges(graph, parsed_files, files, functions)
     graph.graph["shared_variables"] = _find_shared_variables(parsed_files)
     return graph
@@ -105,7 +105,7 @@ def format_report(graph):
     return "\n\n".join(blocks)
 
 
-def _parse_python_files(source_dir):
+def _parse_python_files(source_dir, skip_syntax_errors=False):
     parsed = []
     for path in sorted(source_dir.rglob("*.py")):
         if "__pycache__" in path.parts:
@@ -114,6 +114,8 @@ def _parse_python_files(source_dir):
         try:
             tree = ast.parse(source, filename=str(path))
         except SyntaxError as exc:
+            if skip_syntax_errors:
+                continue
             raise SyntaxError(f"Could not read {path}: {exc.msg}") from exc
         parsed.append((path.relative_to(source_dir).as_posix(), tree))
     return parsed
@@ -147,11 +149,17 @@ def _add_files_and_functions(graph, parsed_files):
             graph.add_edge(function_id, _file_id(file_name), relation="defined_in")
 
 
-def _add_flag_edges(graph, source_dir):
+def _add_flag_edges(graph, source_dir, skip_syntax_errors=False):
     """Connect each flag to the function that checks it."""
     seen = set()
     order = []
-    for usage in discover_flags(source_dir):
+    if skip_syntax_errors:
+        from app.discovery.scanner import discover_flags_with_diagnostics
+
+        usages, _diag = discover_flags_with_diagnostics(source_dir)
+    else:
+        usages = discover_flags(source_dir)
+    for usage in usages:
         if usage.flag_name not in seen:
             seen.add(usage.flag_name)
             order.append(usage.flag_name)
@@ -185,7 +193,7 @@ def _add_call_edges(graph, parsed_files, files, functions):
     }
     for file_name, tree in parsed_files:
         aliases = _function_aliases(tree, file_name, known_files, functions_by_file)
-        modules = _module_aliases(tree, known_files)
+        modules = _module_aliases(tree, file_name, known_files)
         for node in tree.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -234,9 +242,9 @@ def _function_aliases(tree, file_name, known_files, functions_by_file):
     """Map a local name to the project function it refers to."""
     aliases = {}
     for node in tree.body:
-        if not isinstance(node, ast.ImportFrom) or not node.module:
+        if not isinstance(node, ast.ImportFrom):
             continue
-        module_file = _module_to_file(node.module, known_files)
+        module_file = _resolve_import_from(file_name, node.module, node.level, known_files)
         if module_file is None:
             continue
         for alias in node.names:
@@ -249,24 +257,84 @@ def _function_aliases(tree, file_name, known_files, functions_by_file):
     return aliases
 
 
-def _module_aliases(tree, known_files):
-    """Map `import orders` to orders.py so orders.place_order can be resolved."""
+def _module_aliases(tree, file_name, known_files):
+    """Map `import orders` or `from pkg import orders` so orders.place_order resolves."""
     modules = {}
     for node in tree.body:
-        if not isinstance(node, ast.Import):
-            continue
-        for alias in node.names:
-            module_file = _module_to_file(alias.name, known_files)
-            if module_file is not None:
-                modules[alias.asname or alias.name] = module_file
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                module_file = _module_to_file(alias.name, known_files)
+                if module_file is not None:
+                    modules[alias.asname or alias.name] = module_file
+        elif isinstance(node, ast.ImportFrom):
+            base_parts = _resolve_base_parts(file_name, node.module, node.level)
+            if base_parts is None:
+                continue
+            for alias in node.names:
+                candidate_parts = [*base_parts, *alias.name.split(".")]
+                module_file = _parts_to_file(candidate_parts, known_files)
+                if module_file is not None:
+                    modules[alias.asname or alias.name] = module_file
     return modules
 
 
-def _module_to_file(module_name, known_files):
-    candidate = module_name.replace(".", "/") + ".py"
-    if candidate in known_files:
-        return candidate
+def _resolve_import_from(file_name, module_name, level, known_files):
+    parts = _resolve_base_parts(file_name, module_name, level)
+    if parts is None or not parts:
+        return None
+    return _parts_to_file(parts, known_files)
+
+
+def _resolve_base_parts(file_name, module_name, level):
+    if level and level > 0:
+        file_parts = file_name.split("/")[:-1]
+        up = level - 1
+        if up > len(file_parts):
+            return None
+        prefix = file_parts[: len(file_parts) - up] if up > 0 else file_parts
+        mod_parts = module_name.split(".") if module_name else []
+        return [*prefix, *mod_parts]
+    if not module_name:
+        return None
+    return module_name.split(".")
+
+
+def _parts_to_file(parts, known_files):
+    joined = "/".join(parts)
+    for candidate in (f"{joined}.py", f"{joined}/__init__.py"):
+        if candidate in known_files:
+            return candidate
     return None
+
+
+def _module_to_file(module_name, known_files):
+    return _parts_to_file(module_name.split("."), known_files)
+
+
+def collect_unsupported_constructs(source_dir):
+    """Report Python constructs not modeled by top-level AST function dependency analysis."""
+    source_dir = Path(source_dir)
+    parsed = _parse_python_files(source_dir, skip_syntax_errors=True)
+    constructs = []
+    for file_name, tree in parsed:
+        class_names = [
+            node.name for node in tree.body if isinstance(node, ast.ClassDef)
+        ]
+        if class_names:
+            constructs.append(
+                f"{file_name}: class definitions ({', '.join(class_names[:4])}) — method calls inside classes are not indexed as top-level graph functions."
+            )
+        has_dynamic = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"getattr", "eval", "exec", "__import__"}
+            for node in ast.walk(tree)
+        )
+        if has_dynamic:
+            constructs.append(
+                f"{file_name}: dynamic dispatch/evaluation calls (getattr/eval/exec) cannot be resolved statically."
+            )
+    return constructs
 
 
 def _module_level_names(tree):

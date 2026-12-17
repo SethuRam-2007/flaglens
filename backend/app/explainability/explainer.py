@@ -193,6 +193,11 @@ def _build_explanation_item(
         sentences.append(
             "Targeted interaction testing was skipped because the pair scored below the risk threshold."
         )
+    else:
+        verification_status = "NOT_EXECUTED"
+        sentences.append(
+            "Runtime verification was not executed (static-analysis-only mode). Risk score and evidence reflect AST and dependency graph signals rather than confirmed execution."
+        )
 
     explanation_text = "\n\n".join(part for part in sentences if part)
 
