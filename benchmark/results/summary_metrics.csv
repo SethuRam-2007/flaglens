@@ -1,0 +1,10 @@
+split,model,total_pairs,tp,fp,tn,fn,precision,recall,f1_score,false_positive_rate,accuracy,avg_latency_ms
+dev,FlagLens (MEDIUM+ >=35),28,4,0,24,0,1.0,1.0,1.0,0.0,1.0,22.78
+dev,FlagLens (HIGH >=70),28,4,0,24,0,1.0,1.0,1.0,0.0,1.0,22.78
+dev,Function-Overlap Baseline,28,4,24,0,0,0.1429,1.0,0.25,1.0,0.1429,22.78
+held_out,FlagLens (MEDIUM+ >=35),58,6,5,46,1,0.5455,0.8571,0.6667,0.098,0.8966,30.7
+held_out,FlagLens (HIGH >=70),58,5,3,48,2,0.625,0.7143,0.6667,0.0588,0.9138,30.7
+held_out,Function-Overlap Baseline,58,7,51,0,0,0.1207,1.0,0.2154,1.0,0.1207,30.7
+combined,FlagLens (MEDIUM+ >=35),86,10,5,70,1,0.6667,0.9091,0.7692,0.0667,0.9302,26.74
+combined,FlagLens (HIGH >=70),86,9,3,72,2,0.75,0.8182,0.7826,0.04,0.9419,26.74
+combined,Function-Overlap Baseline,86,11,75,0,0,0.1279,1.0,0.2268,1.0,0.1279,26.74

@@ -1,0 +1,87 @@
+split,project_id,pair_id,ground_truth,flaglens_score,flaglens_level,flaglens_pred,flaglens_high_pred,baseline_pred,shared_symbols,affected_functions,flaglens_outcome,baseline_outcome,rationale
+dev,sample_app,DISCOUNT_ENGINE+INVENTORY_SYNC,0,10,LOW,0,0,1,,checkout,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,sample_app,DISCOUNT_ENGINE+NEW_ORDER_FLOW,0,10,LOW,0,0,1,,checkout,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,sample_app,DISCOUNT_ENGINE+NEW_PAYMENT,0,20,LOW,0,0,1,total,apply_discount;charge;checkout,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,sample_app,INVENTORY_SYNC+NEW_ORDER_FLOW,0,10,LOW,0,0,1,,checkout,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,sample_app,INVENTORY_SYNC+NEW_PAYMENT,0,10,LOW,0,0,1,,checkout,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,sample_app,NEW_ORDER_FLOW+NEW_PAYMENT,1,90,HIGH,1,1,1,payment_token,charge;checkout;place_order,TP,TP,NEW_ORDER_FLOW skips payment_token generation required by NEW_PAYMENT (RuntimeError).
+dev,doc_processor,COMPRESS_ARCHIVE+ENABLE_WATERMARK,0,10,LOW,0,0,1,,process_document,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,doc_processor,COMPRESS_ARCHIVE+OCR_FAST_PATH,0,10,LOW,0,0,1,,process_document,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,doc_processor,COMPRESS_ARCHIVE+STRICT_PII_REDACTION,0,30,LOW,0,0,1,,export_document;process_document,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,doc_processor,ENABLE_WATERMARK+OCR_FAST_PATH,0,10,LOW,0,0,1,,process_document,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,doc_processor,ENABLE_WATERMARK+STRICT_PII_REDACTION,0,10,LOW,0,0,1,,process_document,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,doc_processor,OCR_FAST_PATH+STRICT_PII_REDACTION,1,90,HIGH,1,1,1,extracted_text,export_document;extract_text;process_document,TP,TP,OCR_FAST_PATH skips extracted_text required by STRICT_PII_REDACTION (ValueError).
+dev,booking_service,DYNAMIC_PRICING+INSTANT_HOLD_RELEASE,0,10,LOW,0,0,1,,create_booking,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,booking_service,DYNAMIC_PRICING+REQUIRE_HOLD_TOKEN,0,20,LOW,0,0,1,rate,calculate_rate;confirm_booking;create_booking,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,booking_service,DYNAMIC_PRICING+SEND_SMS_RECEIPT,0,10,LOW,0,0,1,,create_booking,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,booking_service,INSTANT_HOLD_RELEASE+REQUIRE_HOLD_TOKEN,1,90,HIGH,1,1,1,hold_id,confirm_booking;create_booking;reserve_slot,TP,TP,INSTANT_HOLD_RELEASE omits hold_id required by REQUIRE_HOLD_TOKEN (RuntimeError).
+dev,booking_service,INSTANT_HOLD_RELEASE+SEND_SMS_RECEIPT,0,10,LOW,0,0,1,,create_booking,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,booking_service,REQUIRE_HOLD_TOKEN+SEND_SMS_RECEIPT,0,10,LOW,0,0,1,,create_booking,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,oop_services,BACKUP_GATEWAY_V2+COMPACT_RECEIPT,0,10,LOW,0,0,1,,run_checkout_flow,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,oop_services,BACKUP_GATEWAY_V2+DEFER_TOKEN_INIT,0,10,LOW,0,0,1,,run_checkout_flow,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,oop_services,BACKUP_GATEWAY_V2+PRIMARY_GATEWAY_V2,0,10,LOW,0,0,1,,run_checkout_flow,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,oop_services,BACKUP_GATEWAY_V2+STRICT_SESSION_CHECK,0,10,LOW,0,0,1,,run_checkout_flow,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,oop_services,COMPACT_RECEIPT+DEFER_TOKEN_INIT,0,10,LOW,0,0,1,,CheckoutService.process,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,oop_services,COMPACT_RECEIPT+PRIMARY_GATEWAY_V2,0,10,LOW,0,0,1,,run_checkout_flow,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,oop_services,COMPACT_RECEIPT+STRICT_SESSION_CHECK,0,10,LOW,0,0,1,,CheckoutService.process,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,oop_services,DEFER_TOKEN_INIT+PRIMARY_GATEWAY_V2,0,10,LOW,0,0,1,,run_checkout_flow,TN,FP,Independent behavior at runtime (no conflict expected).
+dev,oop_services,DEFER_TOKEN_INIT+STRICT_SESSION_CHECK,1,90,HIGH,1,1,1,CheckoutService.session_token,CheckoutService.confirm_payment;CheckoutService.process;CheckoutService.setup_session,TP,TP,CheckoutService.setup_session skips self.session_token needed by CheckoutService.confirm_payment (RuntimeError).
+dev,oop_services,PRIMARY_GATEWAY_V2+STRICT_SESSION_CHECK,0,10,LOW,0,0,1,,run_checkout_flow,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ANNOTATE_HOST+ATTACH_REGION,0,65,MEDIUM,1,0,1,region,process_event;tag_metadata,FP,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ANNOTATE_HOST+CHECKSUM_RAW_BYTES,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ANNOTATE_HOST+COMPRESS_BATCH,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ANNOTATE_HOST+MASK_USER_AGENT,0,30,LOW,0,0,1,,process_event;tag_metadata,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ANNOTATE_HOST+SCHEMA_V2_PARSER,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ANNOTATE_HOST+STRICT_SCHEMA_AUDIT,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ATTACH_REGION+CHECKSUM_RAW_BYTES,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ATTACH_REGION+COMPRESS_BATCH,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ATTACH_REGION+MASK_USER_AGENT,0,30,LOW,0,0,1,,process_event;tag_metadata,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ATTACH_REGION+SCHEMA_V2_PARSER,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,ATTACH_REGION+STRICT_SCHEMA_AUDIT,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,CHECKSUM_RAW_BYTES+COMPRESS_BATCH,1,90,HIGH,1,1,1,raw_bytes,audit_and_hash;prepare_payload;process_event,TP,TP,prepare_payload deletes event['raw_bytes'] on metric events under COMPRESS_BATCH; audit_and_hash raises RuntimeError under CHECKSUM_RAW_BYTES.
+held_out,telemetry_ingest,CHECKSUM_RAW_BYTES+MASK_USER_AGENT,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,CHECKSUM_RAW_BYTES+SCHEMA_V2_PARSER,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,CHECKSUM_RAW_BYTES+STRICT_SCHEMA_AUDIT,0,30,LOW,0,0,1,,audit_and_hash;process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,COMPRESS_BATCH+MASK_USER_AGENT,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,COMPRESS_BATCH+SCHEMA_V2_PARSER,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,COMPRESS_BATCH+STRICT_SCHEMA_AUDIT,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,MASK_USER_AGENT+SCHEMA_V2_PARSER,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,MASK_USER_AGENT+STRICT_SCHEMA_AUDIT,0,10,LOW,0,0,1,,process_event,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,telemetry_ingest,SCHEMA_V2_PARSER+STRICT_SCHEMA_AUDIT,1,90,HIGH,1,1,1,trace_id,audit_and_hash;parse_envelope;process_event,TP,TP,parse_envelope sets envelope_id instead of trace_id when SCHEMA_V2_PARSER is enabled; audit_and_hash raises ValueError under STRICT_SCHEMA_AUDIT.
+held_out,loan_underwriting,FAST_SCORE_MODE+FORCE_MANUAL_REVIEW,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,FAST_SCORE_MODE+LOG_SCORE_TRACE,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,FAST_SCORE_MODE+PROMO_APR_CAP,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,FAST_SCORE_MODE+RISK_APR_FLOOR,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,FAST_SCORE_MODE+STRICT_DTI_GATE,1,90,HIGH,1,1,1,CreditScorer.debt_ratio,CreditScorer.check_dti_limit;CreditScorer.evaluate_applicant;underwrite,TP,TP,CreditScorer.evaluate_applicant skips self.debt_ratio when FAST_SCORE_MODE is enabled; CreditScorer.check_dti_limit raises RuntimeError under STRICT_DTI_GATE.
+held_out,loan_underwriting,FAST_SCORE_MODE+USE_CACHE_DECISION,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,FORCE_MANUAL_REVIEW+LOG_SCORE_TRACE,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,FORCE_MANUAL_REVIEW+PROMO_APR_CAP,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,FORCE_MANUAL_REVIEW+RISK_APR_FLOOR,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,FORCE_MANUAL_REVIEW+STRICT_DTI_GATE,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,FORCE_MANUAL_REVIEW+USE_CACHE_DECISION,1,30,LOW,0,0,1,,DecisionRouter.route;underwrite,FN,TP,"DecisionRouter.route checks USE_CACHE_DECISION before elif FORCE_MANUAL_REVIEW, silently suppressing mandatory manual review when both are enabled."
+held_out,loan_underwriting,LOG_SCORE_TRACE+PROMO_APR_CAP,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,LOG_SCORE_TRACE+RISK_APR_FLOOR,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,LOG_SCORE_TRACE+STRICT_DTI_GATE,0,80,HIGH,1,1,1,CreditScorer.last_trace,CreditScorer.check_dti_limit;underwrite,FP,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,LOG_SCORE_TRACE+USE_CACHE_DECISION,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,PROMO_APR_CAP+RISK_APR_FLOOR,1,60,MEDIUM,1,0,1,CreditScorer.apr_cap,CreditScorer.apply_promo_rate;CreditScorer.enforce_risk_floor;underwrite,TP,TP,"CreditScorer.apply_promo_rate sets self.apr_cap=0.08, which is conflictingly overwritten to 0.18 by CreditScorer.enforce_risk_floor."
+held_out,loan_underwriting,PROMO_APR_CAP+STRICT_DTI_GATE,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,PROMO_APR_CAP+USE_CACHE_DECISION,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,RISK_APR_FLOOR+STRICT_DTI_GATE,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,RISK_APR_FLOOR+USE_CACHE_DECISION,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,loan_underwriting,STRICT_DTI_GATE+USE_CACHE_DECISION,0,10,LOW,0,0,1,,underwrite,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,inventory_allocator,BATCH_SMS_ALERTS+INCLUDE_PICK_LIST,0,65,MEDIUM,1,0,1,Notifier.pick_list,Notifier.dispatch;fulfill_order,FP,FP,Independent behavior at runtime (no conflict expected).
+held_out,inventory_allocator,BATCH_SMS_ALERTS+REQUIRE_HARD_LOCK,0,10,LOW,0,0,1,,fulfill_order,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,inventory_allocator,BATCH_SMS_ALERTS+RESERVE_SOFT_LOCK,0,10,LOW,0,0,1,,fulfill_order,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,inventory_allocator,INCLUDE_PICK_LIST+REQUIRE_HARD_LOCK,0,10,LOW,0,0,1,,fulfill_order,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,inventory_allocator,INCLUDE_PICK_LIST+RESERVE_SOFT_LOCK,0,10,LOW,0,0,1,,fulfill_order,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,inventory_allocator,REQUIRE_HARD_LOCK+RESERVE_SOFT_LOCK,1,90,HIGH,1,1,1,StockAllocator.hard_lock_id,StockAllocator.allocate;StockAllocator.commit;fulfill_order,TP,TP,StockAllocator.allocate skips self.hard_lock_id under RESERVE_SOFT_LOCK; StockAllocator.commit raises RuntimeError under REQUIRE_HARD_LOCK.
+held_out,release_orchestrator,AUTO_PROMOTE+CANARY_SPLIT,0,80,HIGH,1,1,1,canary_url,promote_canary;provision_canary;run_release,FP,FP,Independent behavior at runtime (no conflict expected).
+held_out,release_orchestrator,AUTO_PROMOTE+DISABLE_SHADOW_BUCKET,0,10,LOW,0,0,1,,run_release,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,release_orchestrator,AUTO_PROMOTE+REQUIRE_SHADOW_DIFF,0,10,LOW,0,0,1,,run_release,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,release_orchestrator,AUTO_PROMOTE+SKIP_HEALTH_PROBE,0,90,HIGH,1,1,1,health_verified,probe_canary_health;promote_canary;run_release,FP,FP,Independent behavior at runtime (no conflict expected).
+held_out,release_orchestrator,CANARY_SPLIT+DISABLE_SHADOW_BUCKET,0,10,LOW,0,0,1,,run_release,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,release_orchestrator,CANARY_SPLIT+REQUIRE_SHADOW_DIFF,0,10,LOW,0,0,1,,run_release,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,release_orchestrator,CANARY_SPLIT+SKIP_HEALTH_PROBE,0,10,LOW,0,0,1,,run_release,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,release_orchestrator,DISABLE_SHADOW_BUCKET+REQUIRE_SHADOW_DIFF,1,90,HIGH,1,1,1,shadow_bucket,configure_shadow_traffic;run_release;verify_shadow_diff,TP,TP,configure_shadow_traffic skips shadow_bucket under DISABLE_SHADOW_BUCKET; verify_shadow_diff raises ValueError under REQUIRE_SHADOW_DIFF.
+held_out,release_orchestrator,DISABLE_SHADOW_BUCKET+SKIP_HEALTH_PROBE,0,10,LOW,0,0,1,,run_release,TN,FP,Independent behavior at runtime (no conflict expected).
+held_out,release_orchestrator,REQUIRE_SHADOW_DIFF+SKIP_HEALTH_PROBE,0,10,LOW,0,0,1,,run_release,TN,FP,Independent behavior at runtime (no conflict expected).

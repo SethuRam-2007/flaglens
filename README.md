@@ -1,4 +1,4 @@
-# FlagLens v4: Class-Aware Feature Flag Interaction Analyzer
+# FlagLens v5: Feature Flag Interaction Analyzer & Benchmark Suite
 
 FlagLens discovers feature flags from Python source code via static AST parsing, builds a NetworkX dependency graph across flags, functions, files, and shared state, computes explainable heuristic interaction risk scores, and generates evidence-backed explanations.
 
@@ -78,6 +78,10 @@ python backend/test_integration.py
 python backend/test_v3_branch_aware_risks.py
 python backend/test_v4_class_aware.py
 
+# Backend v5 independent benchmark evaluation & tests
+python backend/evaluate_benchmark.py
+python backend/test_v5_benchmark.py
+
 # Backend v2 upload, security, isolation, and independent evaluation tests
 python backend/test_v2_upload_and_isolation.py
 ```
@@ -132,6 +136,23 @@ Evaluated on `test_fixtures/oop_services` (5 files, 123 lines, 3,651 B; 5 flags,
   - Qualified class/instance/static/class method discovery (`ClassName.method_name`).
   - Statically resolvable method calls (`self.method()`, `cls.method()`, `ClassName.method()`, `mod.ClassName.method()`, annotated/locally instantiated `var.method()`).
   - Class-scoped instance and class attribute state tracking (`ClassName.attr`) with branch-aware reads, writes, conditional omission, deferred local reads, and exception guards.
+
+---
+
+## Independent Benchmark Evaluation (v5)
+
+A reproducible evaluation framework separates the 4 development projects (`28` pairs) from 4 held-out Python benchmark projects (`benchmark/held_out/`, `58` pairs + `2` unsupported cases + `2` 3-flag cases), using unmodified v4 risk scoring rules against a function-overlap baseline:
+
+| Split | Model | Pairs | TP | FP | TN | FN | Precision | Recall | F1-Score | FPR | Avg Latency |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dev` | **FlagLens (`MEDIUM+ >=35`)** | 28 | 4 | 0 | 24 | 0 | 1.0000 | 1.0000 | **1.0000** | 0.0000 | 29.83 ms |
+| `dev` | Function-Overlap Baseline | 28 | 4 | 24 | 0 | 0 | 0.1429 | 1.0000 | 0.2500 | 1.0000 | — |
+| `held_out` | **FlagLens (`MEDIUM+ >=35`)** | 58 | 6 | 5 | 46 | 1 | 0.5455 | 0.8571 | **0.6667** | 0.0980 | 16.02 ms |
+| `held_out` | Function-Overlap Baseline | 58 | 7 | 51 | 0 | 0 | 0.1207 | 1.0000 | 0.2154 | 1.0000 | — |
+| `combined` | **FlagLens (`MEDIUM+ >=35`)** | 86 | 10 | 5 | 70 | 1 | 0.6667 | 0.9091 | **0.7692** | 0.0667 | 22.93 ms |
+| `combined` | Function-Overlap Baseline | 86 | 11 | 75 | 0 | 0 | 0.1279 | 1.0000 | 0.2268 | 1.0000 | — |
+
+See [`benchmark/GROUND_TRUTH.md`](benchmark/GROUND_TRUTH.md) and [`benchmark/RESEARCH_REPORT.md`](benchmark/RESEARCH_REPORT.md) for confusion matrices, root-cause error analysis (nested conditional self-conflict, `if/elif` shadowing FN, defensive guards, unsupported SDK patterns, and 3-flag interactions), and threats to validity.
 
 ---
 

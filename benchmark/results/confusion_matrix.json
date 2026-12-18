@@ -1,0 +1,98 @@
+{
+  "dev": {
+    "flaglens_medium_plus": {
+      "actual_positive": {
+        "predicted_positive": 4,
+        "predicted_negative": 0
+      },
+      "actual_negative": {
+        "predicted_positive": 0,
+        "predicted_negative": 24
+      }
+    },
+    "flaglens_high_only": {
+      "actual_positive": {
+        "predicted_positive": 4,
+        "predicted_negative": 0
+      },
+      "actual_negative": {
+        "predicted_positive": 0,
+        "predicted_negative": 24
+      }
+    },
+    "function_overlap_baseline": {
+      "actual_positive": {
+        "predicted_positive": 4,
+        "predicted_negative": 0
+      },
+      "actual_negative": {
+        "predicted_positive": 24,
+        "predicted_negative": 0
+      }
+    }
+  },
+  "held_out": {
+    "flaglens_medium_plus": {
+      "actual_positive": {
+        "predicted_positive": 6,
+        "predicted_negative": 1
+      },
+      "actual_negative": {
+        "predicted_positive": 5,
+        "predicted_negative": 46
+      }
+    },
+    "flaglens_high_only": {
+      "actual_positive": {
+        "predicted_positive": 5,
+        "predicted_negative": 2
+      },
+      "actual_negative": {
+        "predicted_positive": 3,
+        "predicted_negative": 48
+      }
+    },
+    "function_overlap_baseline": {
+      "actual_positive": {
+        "predicted_positive": 7,
+        "predicted_negative": 0
+      },
+      "actual_negative": {
+        "predicted_positive": 51,
+        "predicted_negative": 0
+      }
+    }
+  },
+  "combined": {
+    "flaglens_medium_plus": {
+      "actual_positive": {
+        "predicted_positive": 10,
+        "predicted_negative": 1
+      },
+      "actual_negative": {
+        "predicted_positive": 5,
+        "predicted_negative": 70
+      }
+    },
+    "flaglens_high_only": {
+      "actual_positive": {
+        "predicted_positive": 9,
+        "predicted_negative": 2
+      },
+      "actual_negative": {
+        "predicted_positive": 3,
+        "predicted_negative": 72
+      }
+    },
+    "function_overlap_baseline": {
+      "actual_positive": {
+        "predicted_positive": 11,
+        "predicted_negative": 0
+      },
+      "actual_negative": {
+        "predicted_positive": 75,
+        "predicted_negative": 0
+      }
+    }
+  }
+}

@@ -1,0 +1,2333 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-18T20:26:25+05:30",
+  "methodology": {
+    "flaglens_positive_threshold": "risk_score >= 35 (MEDIUM or HIGH)",
+    "baseline_definition": "Predicts POSITIVE (1) if two flags share a reachable function OR co-execute in a common caller/orchestrator pipeline.",
+    "unsupported_policy": "Unsupported patterns/constructs are tracked and scored separately for diagnostic warning coverage, never credited as risk detections.",
+    "scoring_rules_modified": false
+  },
+  "splits": {
+    "dev": {
+      "projects": 4,
+      "avg_latency_ms": 22.78,
+      "total_latency_ms": 91.12,
+      "flaglens_medium_plus": {
+        "total_pairs": 28,
+        "positives": 4,
+        "negatives": 24,
+        "tp": 4,
+        "fp": 0,
+        "tn": 24,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "false_positive_rate": 0.0,
+        "accuracy": 1.0,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 4,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 0,
+            "predicted_negative": 24
+          }
+        }
+      },
+      "flaglens_high_only": {
+        "total_pairs": 28,
+        "positives": 4,
+        "negatives": 24,
+        "tp": 4,
+        "fp": 0,
+        "tn": 24,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "false_positive_rate": 0.0,
+        "accuracy": 1.0,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 4,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 0,
+            "predicted_negative": 24
+          }
+        }
+      },
+      "function_overlap_baseline": {
+        "total_pairs": 28,
+        "positives": 4,
+        "negatives": 24,
+        "tp": 4,
+        "fp": 24,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1429,
+        "recall": 1.0,
+        "f1_score": 0.25,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1429,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 4,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 24,
+            "predicted_negative": 0
+          }
+        }
+      }
+    },
+    "held_out": {
+      "projects": 4,
+      "avg_latency_ms": 30.7,
+      "total_latency_ms": 122.81,
+      "flaglens_medium_plus": {
+        "total_pairs": 58,
+        "positives": 7,
+        "negatives": 51,
+        "tp": 6,
+        "fp": 5,
+        "tn": 46,
+        "fn": 1,
+        "precision": 0.5455,
+        "recall": 0.8571,
+        "f1_score": 0.6667,
+        "false_positive_rate": 0.098,
+        "accuracy": 0.8966,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 6,
+            "predicted_negative": 1
+          },
+          "actual_negative": {
+            "predicted_positive": 5,
+            "predicted_negative": 46
+          }
+        }
+      },
+      "flaglens_high_only": {
+        "total_pairs": 58,
+        "positives": 7,
+        "negatives": 51,
+        "tp": 5,
+        "fp": 3,
+        "tn": 48,
+        "fn": 2,
+        "precision": 0.625,
+        "recall": 0.7143,
+        "f1_score": 0.6667,
+        "false_positive_rate": 0.0588,
+        "accuracy": 0.9138,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 5,
+            "predicted_negative": 2
+          },
+          "actual_negative": {
+            "predicted_positive": 3,
+            "predicted_negative": 48
+          }
+        }
+      },
+      "function_overlap_baseline": {
+        "total_pairs": 58,
+        "positives": 7,
+        "negatives": 51,
+        "tp": 7,
+        "fp": 51,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1207,
+        "recall": 1.0,
+        "f1_score": 0.2154,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1207,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 7,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 51,
+            "predicted_negative": 0
+          }
+        }
+      }
+    },
+    "combined": {
+      "projects": 8,
+      "avg_latency_ms": 26.74,
+      "total_latency_ms": 213.93,
+      "flaglens_medium_plus": {
+        "total_pairs": 86,
+        "positives": 11,
+        "negatives": 75,
+        "tp": 10,
+        "fp": 5,
+        "tn": 70,
+        "fn": 1,
+        "precision": 0.6667,
+        "recall": 0.9091,
+        "f1_score": 0.7692,
+        "false_positive_rate": 0.0667,
+        "accuracy": 0.9302,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 10,
+            "predicted_negative": 1
+          },
+          "actual_negative": {
+            "predicted_positive": 5,
+            "predicted_negative": 70
+          }
+        }
+      },
+      "flaglens_high_only": {
+        "total_pairs": 86,
+        "positives": 11,
+        "negatives": 75,
+        "tp": 9,
+        "fp": 3,
+        "tn": 72,
+        "fn": 2,
+        "precision": 0.75,
+        "recall": 0.8182,
+        "f1_score": 0.7826,
+        "false_positive_rate": 0.04,
+        "accuracy": 0.9419,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 9,
+            "predicted_negative": 2
+          },
+          "actual_negative": {
+            "predicted_positive": 3,
+            "predicted_negative": 72
+          }
+        }
+      },
+      "function_overlap_baseline": {
+        "total_pairs": 86,
+        "positives": 11,
+        "negatives": 75,
+        "tp": 11,
+        "fp": 75,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1279,
+        "recall": 1.0,
+        "f1_score": 0.2268,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1279,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 11,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 75,
+            "predicted_negative": 0
+          }
+        }
+      }
+    }
+  },
+  "projects": [
+    {
+      "project_id": "sample_app",
+      "split": "dev",
+      "domain": "E-commerce checkout",
+      "python_files": 7,
+      "flags_expected": 4,
+      "flags_discovered": 4,
+      "discovered_flag_names": [
+        "DISCOUNT_ENGINE",
+        "INVENTORY_SYNC",
+        "NEW_ORDER_FLOW",
+        "NEW_PAYMENT"
+      ],
+      "graph_nodes": 24,
+      "graph_edges": 34,
+      "latency_ms": 31.12,
+      "baseline_latency_ms": 14.98,
+      "flaglens_metrics": {
+        "total_pairs": 6,
+        "positives": 1,
+        "negatives": 5,
+        "tp": 1,
+        "fp": 0,
+        "tn": 5,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "false_positive_rate": 0.0,
+        "accuracy": 1.0,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 0,
+            "predicted_negative": 5
+          }
+        }
+      },
+      "baseline_metrics": {
+        "total_pairs": 6,
+        "positives": 1,
+        "negatives": 5,
+        "tp": 1,
+        "fp": 5,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1667,
+        "recall": 1.0,
+        "f1_score": 0.2857,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1667,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 5,
+            "predicted_negative": 0
+          }
+        }
+      },
+      "unsupported_patterns": [],
+      "unsupported_constructs": []
+    },
+    {
+      "project_id": "doc_processor",
+      "split": "dev",
+      "domain": "Document processing pipeline",
+      "python_files": 5,
+      "flags_expected": 4,
+      "flags_discovered": 4,
+      "discovered_flag_names": [
+        "COMPRESS_ARCHIVE",
+        "ENABLE_WATERMARK",
+        "OCR_FAST_PATH",
+        "STRICT_PII_REDACTION"
+      ],
+      "graph_nodes": 14,
+      "graph_edges": 15,
+      "latency_ms": 14.97,
+      "baseline_latency_ms": 7.12,
+      "flaglens_metrics": {
+        "total_pairs": 6,
+        "positives": 1,
+        "negatives": 5,
+        "tp": 1,
+        "fp": 0,
+        "tn": 5,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "false_positive_rate": 0.0,
+        "accuracy": 1.0,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 0,
+            "predicted_negative": 5
+          }
+        }
+      },
+      "baseline_metrics": {
+        "total_pairs": 6,
+        "positives": 1,
+        "negatives": 5,
+        "tp": 1,
+        "fp": 5,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1667,
+        "recall": 1.0,
+        "f1_score": 0.2857,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1667,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 5,
+            "predicted_negative": 0
+          }
+        }
+      },
+      "unsupported_patterns": [],
+      "unsupported_constructs": []
+    },
+    {
+      "project_id": "booking_service",
+      "split": "dev",
+      "domain": "Hotel reservation holds",
+      "python_files": 8,
+      "flags_expected": 4,
+      "flags_discovered": 4,
+      "discovered_flag_names": [
+        "DYNAMIC_PRICING",
+        "INSTANT_HOLD_RELEASE",
+        "REQUIRE_HOLD_TOKEN",
+        "SEND_SMS_RECEIPT"
+      ],
+      "graph_nodes": 20,
+      "graph_edges": 21,
+      "latency_ms": 19.98,
+      "baseline_latency_ms": 9.13,
+      "flaglens_metrics": {
+        "total_pairs": 6,
+        "positives": 1,
+        "negatives": 5,
+        "tp": 1,
+        "fp": 0,
+        "tn": 5,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "false_positive_rate": 0.0,
+        "accuracy": 1.0,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 0,
+            "predicted_negative": 5
+          }
+        }
+      },
+      "baseline_metrics": {
+        "total_pairs": 6,
+        "positives": 1,
+        "negatives": 5,
+        "tp": 1,
+        "fp": 5,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1667,
+        "recall": 1.0,
+        "f1_score": 0.2857,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1667,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 5,
+            "predicted_negative": 0
+          }
+        }
+      },
+      "unsupported_patterns": [
+        {
+          "file_name": "availability.py",
+          "line_number": 10,
+          "pattern": "getenv(...)",
+          "summary": "Call to 'getenv(...)' at availability.py:10 is not a tracked is_enabled(...) pattern."
+        }
+      ],
+      "unsupported_constructs": []
+    },
+    {
+      "project_id": "oop_services",
+      "split": "dev",
+      "domain": "Object-oriented checkout and gateway adapters",
+      "python_files": 5,
+      "flags_expected": 5,
+      "flags_discovered": 5,
+      "discovered_flag_names": [
+        "BACKUP_GATEWAY_V2",
+        "COMPACT_RECEIPT",
+        "DEFER_TOKEN_INIT",
+        "PRIMARY_GATEWAY_V2",
+        "STRICT_SESSION_CHECK"
+      ],
+      "graph_nodes": 28,
+      "graph_edges": 38,
+      "latency_ms": 25.05,
+      "baseline_latency_ms": 12.97,
+      "flaglens_metrics": {
+        "total_pairs": 10,
+        "positives": 1,
+        "negatives": 9,
+        "tp": 1,
+        "fp": 0,
+        "tn": 9,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "false_positive_rate": 0.0,
+        "accuracy": 1.0,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 0,
+            "predicted_negative": 9
+          }
+        }
+      },
+      "baseline_metrics": {
+        "total_pairs": 10,
+        "positives": 1,
+        "negatives": 9,
+        "tp": 1,
+        "fp": 9,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1,
+        "recall": 1.0,
+        "f1_score": 0.1818,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 9,
+            "predicted_negative": 0
+          }
+        }
+      },
+      "unsupported_patterns": [],
+      "unsupported_constructs": [
+        "dispatcher.py: class inheritance (AuditHook) \u2014 inherited base methods are not resolved via MRO.",
+        "dispatcher.py: super() calls are not resolved statically.",
+        "dispatcher.py: dynamic dispatch/evaluation calls (getattr/eval/exec) cannot be resolved statically."
+      ]
+    },
+    {
+      "project_id": "telemetry_ingest",
+      "split": "held_out",
+      "domain": "Streaming telemetry ingestion & audit pipeline",
+      "python_files": 4,
+      "flags_expected": 7,
+      "flags_discovered": 7,
+      "discovered_flag_names": [
+        "ANNOTATE_HOST",
+        "ATTACH_REGION",
+        "CHECKSUM_RAW_BYTES",
+        "COMPRESS_BATCH",
+        "MASK_USER_AGENT",
+        "SCHEMA_V2_PARSER",
+        "STRICT_SCHEMA_AUDIT"
+      ],
+      "graph_nodes": 17,
+      "graph_edges": 21,
+      "latency_ms": 17.14,
+      "baseline_latency_ms": 7.89,
+      "flaglens_metrics": {
+        "total_pairs": 21,
+        "positives": 2,
+        "negatives": 19,
+        "tp": 2,
+        "fp": 1,
+        "tn": 18,
+        "fn": 0,
+        "precision": 0.6667,
+        "recall": 1.0,
+        "f1_score": 0.8,
+        "false_positive_rate": 0.0526,
+        "accuracy": 0.9524,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 2,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 1,
+            "predicted_negative": 18
+          }
+        }
+      },
+      "baseline_metrics": {
+        "total_pairs": 21,
+        "positives": 2,
+        "negatives": 19,
+        "tp": 2,
+        "fp": 19,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.0952,
+        "recall": 1.0,
+        "f1_score": 0.1739,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.0952,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 2,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 19,
+            "predicted_negative": 0
+          }
+        }
+      },
+      "unsupported_patterns": [],
+      "unsupported_constructs": []
+    },
+    {
+      "project_id": "loan_underwriting",
+      "split": "held_out",
+      "domain": "OOP loan scoring, APR policy, and decision routing",
+      "python_files": 4,
+      "flags_expected": 7,
+      "flags_discovered": 7,
+      "discovered_flag_names": [
+        "FAST_SCORE_MODE",
+        "FORCE_MANUAL_REVIEW",
+        "LOG_SCORE_TRACE",
+        "PROMO_APR_CAP",
+        "RISK_APR_FLOOR",
+        "STRICT_DTI_GATE",
+        "USE_CACHE_DECISION"
+      ],
+      "graph_nodes": 20,
+      "graph_edges": 26,
+      "latency_ms": 23.36,
+      "baseline_latency_ms": 7.97,
+      "flaglens_metrics": {
+        "total_pairs": 21,
+        "positives": 3,
+        "negatives": 18,
+        "tp": 2,
+        "fp": 1,
+        "tn": 17,
+        "fn": 1,
+        "precision": 0.6667,
+        "recall": 0.6667,
+        "f1_score": 0.6667,
+        "false_positive_rate": 0.0556,
+        "accuracy": 0.9048,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 2,
+            "predicted_negative": 1
+          },
+          "actual_negative": {
+            "predicted_positive": 1,
+            "predicted_negative": 17
+          }
+        }
+      },
+      "baseline_metrics": {
+        "total_pairs": 21,
+        "positives": 3,
+        "negatives": 18,
+        "tp": 3,
+        "fp": 18,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1429,
+        "recall": 1.0,
+        "f1_score": 0.25,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1429,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 3,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 18,
+            "predicted_negative": 0
+          }
+        }
+      },
+      "unsupported_patterns": [],
+      "unsupported_constructs": []
+    },
+    {
+      "project_id": "inventory_allocator",
+      "split": "held_out",
+      "domain": "Warehouse allocation with unsupported SDK/inheritance/dynamic dispatch",
+      "python_files": 4,
+      "flags_expected": 4,
+      "flags_discovered": 4,
+      "discovered_flag_names": [
+        "BATCH_SMS_ALERTS",
+        "INCLUDE_PICK_LIST",
+        "REQUIRE_HARD_LOCK",
+        "RESERVE_SOFT_LOCK"
+      ],
+      "graph_nodes": 19,
+      "graph_edges": 23,
+      "latency_ms": 40.15,
+      "baseline_latency_ms": 33.11,
+      "flaglens_metrics": {
+        "total_pairs": 6,
+        "positives": 1,
+        "negatives": 5,
+        "tp": 1,
+        "fp": 1,
+        "tn": 4,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "f1_score": 0.6667,
+        "false_positive_rate": 0.2,
+        "accuracy": 0.8333,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 1,
+            "predicted_negative": 4
+          }
+        }
+      },
+      "baseline_metrics": {
+        "total_pairs": 6,
+        "positives": 1,
+        "negatives": 5,
+        "tp": 1,
+        "fp": 5,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1667,
+        "recall": 1.0,
+        "f1_score": 0.2857,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1667,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 5,
+            "predicted_negative": 0
+          }
+        }
+      },
+      "unsupported_patterns": [
+        {
+          "file_name": "dynamic_rules.py",
+          "line_number": 11,
+          "pattern": "getenv(...)",
+          "summary": "Call to 'getenv(...)' at dynamic_rules.py:11 is not a tracked is_enabled(...) pattern."
+        },
+        {
+          "file_name": "flags.py",
+          "line_number": 14,
+          "pattern": "getenv(...)",
+          "summary": "Call to 'getenv(...)' at flags.py:14 is not a tracked is_enabled(...) pattern."
+        }
+      ],
+      "unsupported_constructs": [
+        "dynamic_rules.py: class inheritance (PriorityAllocator) \u2014 inherited base methods are not resolved via MRO.",
+        "dynamic_rules.py: super() calls are not resolved statically.",
+        "dynamic_rules.py: dynamic dispatch/evaluation calls (getattr/eval/exec) cannot be resolved statically."
+      ]
+    },
+    {
+      "project_id": "release_orchestrator",
+      "split": "held_out",
+      "domain": "Canary deployment orchestrator with 3-flag interaction",
+      "python_files": 3,
+      "flags_expected": 5,
+      "flags_discovered": 5,
+      "discovered_flag_names": [
+        "AUTO_PROMOTE",
+        "CANARY_SPLIT",
+        "DISABLE_SHADOW_BUCKET",
+        "REQUIRE_SHADOW_DIFF",
+        "SKIP_HEALTH_PROBE"
+      ],
+      "graph_nodes": 15,
+      "graph_edges": 22,
+      "latency_ms": 42.16,
+      "baseline_latency_ms": 18.68,
+      "flaglens_metrics": {
+        "total_pairs": 10,
+        "positives": 1,
+        "negatives": 9,
+        "tp": 1,
+        "fp": 2,
+        "tn": 7,
+        "fn": 0,
+        "precision": 0.3333,
+        "recall": 1.0,
+        "f1_score": 0.5,
+        "false_positive_rate": 0.2222,
+        "accuracy": 0.8,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 2,
+            "predicted_negative": 7
+          }
+        }
+      },
+      "baseline_metrics": {
+        "total_pairs": 10,
+        "positives": 1,
+        "negatives": 9,
+        "tp": 1,
+        "fp": 9,
+        "tn": 0,
+        "fn": 0,
+        "precision": 0.1,
+        "recall": 1.0,
+        "f1_score": 0.1818,
+        "false_positive_rate": 1.0,
+        "accuracy": 0.1,
+        "confusion_matrix": {
+          "actual_positive": {
+            "predicted_positive": 1,
+            "predicted_negative": 0
+          },
+          "actual_negative": {
+            "predicted_positive": 9,
+            "predicted_negative": 0
+          }
+        }
+      },
+      "unsupported_patterns": [],
+      "unsupported_constructs": []
+    }
+  ],
+  "unsupported_cases": [
+    {
+      "split": "dev",
+      "project_id": "booking_service",
+      "case_id": "booking_service::LEGACY_CALENDAR_SYNC",
+      "pattern": "os.getenv",
+      "file": "booking_service/availability.py",
+      "description": "Environment-variable feature check LEGACY_CALENDAR_SYNC.",
+      "detected_as_risk": false,
+      "diagnostic_warning_emitted": true,
+      "matched_signals": [
+        "discovery:getenv_warning"
+      ]
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "case_id": "oop_services::AuditHook_inheritance_super",
+      "pattern": "inheritance/super",
+      "file": "dispatcher.py",
+      "description": "Inherited base method resolution via super().",
+      "detected_as_risk": false,
+      "diagnostic_warning_emitted": true,
+      "matched_signals": [
+        "analyzer:inheritance_warning",
+        "analyzer:super_warning"
+      ]
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "case_id": "oop_services::DynamicRouter_getattr",
+      "pattern": "getattr",
+      "file": "dispatcher.py",
+      "description": "Dynamic handler resolution via getattr(self, ...).",
+      "detected_as_risk": false,
+      "diagnostic_warning_emitted": true,
+      "matched_signals": [
+        "analyzer:getattr_warning"
+      ]
+    },
+    {
+      "split": "held_out",
+      "project_id": "inventory_allocator",
+      "case_id": "inventory_allocator::DYNAMIC_OVERBOOK_GUARD+REQUIRE_HARD_LOCK",
+      "pattern": "os.getenv + inheritance + super()",
+      "file": "dynamic_rules.py",
+      "description": "PriorityAllocator clears self.hard_lock_id via os.getenv('DYNAMIC_OVERBOOK_GUARD'), causing conflict with REQUIRE_HARD_LOCK.",
+      "detected_as_risk": false,
+      "diagnostic_warning_emitted": true,
+      "matched_signals": [
+        "discovery:getenv_warning",
+        "analyzer:inheritance_warning",
+        "analyzer:super_warning"
+      ]
+    },
+    {
+      "split": "held_out",
+      "project_id": "inventory_allocator",
+      "case_id": "inventory_allocator::DYNAMIC_SPLIT_SHIP",
+      "pattern": "custom_sdk_method (.enabled) + getattr",
+      "file": "dynamic_rules.py",
+      "description": "FeatureClient.enabled('DYNAMIC_SPLIT_SHIP') invokes dynamic dispatch via getattr(self, 'apply_split').",
+      "detected_as_risk": false,
+      "diagnostic_warning_emitted": true,
+      "matched_signals": [
+        "analyzer:getattr_warning"
+      ]
+    }
+  ],
+  "three_flag_cases": [
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "triplet": "AUTO_PROMOTE+CANARY_SPLIT+SKIP_HEALTH_PROBE",
+      "ground_truth": "POSITIVE",
+      "rationale": "All 3 subsets of size 2 succeed independently at runtime, but enabling all 3 creates canary_url (CANARY_SPLIT), omits health_verified (SKIP_HEALTH_PROBE), and raises RuntimeError during AUTO_PROMOTE.",
+      "native_three_way_analysis_supported": false,
+      "sub_pair_predictions": [
+        {
+          "pair_id": "AUTO_PROMOTE+CANARY_SPLIT",
+          "flaglens_score": 80,
+          "flaglens_level": "HIGH",
+          "pairwise_truth": 0
+        },
+        {
+          "pair_id": "AUTO_PROMOTE+SKIP_HEALTH_PROBE",
+          "flaglens_score": 90,
+          "flaglens_level": "HIGH",
+          "pairwise_truth": 0
+        },
+        {
+          "pair_id": "CANARY_SPLIT+SKIP_HEALTH_PROBE",
+          "flaglens_score": 10,
+          "flaglens_level": "LOW",
+          "pairwise_truth": 0
+        }
+      ],
+      "observation": "Pairwise analyzer flagged 2/3 sub-pair(s) (AUTO_PROMOTE+CANARY_SPLIT, AUTO_PROMOTE+SKIP_HEALTH_PROBE; peak AUTO_PROMOTE+SKIP_HEALTH_PROBE=90 HIGH), without modeling the 3-way conjunction required at runtime."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "triplet": "AUTO_PROMOTE+CANARY_SPLIT+DISABLE_SHADOW_BUCKET",
+      "ground_truth": "NEGATIVE",
+      "rationale": "Canary health verification runs and succeeds; DISABLE_SHADOW_BUCKET only affects the independent shadow diff check.",
+      "native_three_way_analysis_supported": false,
+      "sub_pair_predictions": [
+        {
+          "pair_id": "AUTO_PROMOTE+CANARY_SPLIT",
+          "flaglens_score": 80,
+          "flaglens_level": "HIGH",
+          "pairwise_truth": 0
+        },
+        {
+          "pair_id": "AUTO_PROMOTE+DISABLE_SHADOW_BUCKET",
+          "flaglens_score": 10,
+          "flaglens_level": "LOW",
+          "pairwise_truth": 0
+        },
+        {
+          "pair_id": "CANARY_SPLIT+DISABLE_SHADOW_BUCKET",
+          "flaglens_score": 10,
+          "flaglens_level": "LOW",
+          "pairwise_truth": 0
+        }
+      ],
+      "observation": "Pairwise analyzer flagged 1/3 sub-pair(s) (peak AUTO_PROMOTE+CANARY_SPLIT=80 HIGH)."
+    }
+  ],
+  "pair_predictions": [
+    {
+      "split": "dev",
+      "project_id": "sample_app",
+      "pair_id": "DISCOUNT_ENGINE+INVENTORY_SYNC",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "checkout",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "sample_app",
+      "pair_id": "DISCOUNT_ENGINE+NEW_ORDER_FLOW",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "checkout",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "sample_app",
+      "pair_id": "DISCOUNT_ENGINE+NEW_PAYMENT",
+      "ground_truth": 0,
+      "flaglens_score": 20,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "total",
+      "affected_functions": "apply_discount;charge;checkout",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "sample_app",
+      "pair_id": "INVENTORY_SYNC+NEW_ORDER_FLOW",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "checkout",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "sample_app",
+      "pair_id": "INVENTORY_SYNC+NEW_PAYMENT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "checkout",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "sample_app",
+      "pair_id": "NEW_ORDER_FLOW+NEW_PAYMENT",
+      "ground_truth": 1,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "payment_token",
+      "affected_functions": "charge;checkout;place_order",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "NEW_ORDER_FLOW skips payment_token generation required by NEW_PAYMENT (RuntimeError)."
+    },
+    {
+      "split": "dev",
+      "project_id": "doc_processor",
+      "pair_id": "COMPRESS_ARCHIVE+ENABLE_WATERMARK",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_document",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "doc_processor",
+      "pair_id": "COMPRESS_ARCHIVE+OCR_FAST_PATH",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_document",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "doc_processor",
+      "pair_id": "COMPRESS_ARCHIVE+STRICT_PII_REDACTION",
+      "ground_truth": 0,
+      "flaglens_score": 30,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "export_document;process_document",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "doc_processor",
+      "pair_id": "ENABLE_WATERMARK+OCR_FAST_PATH",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_document",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "doc_processor",
+      "pair_id": "ENABLE_WATERMARK+STRICT_PII_REDACTION",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_document",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "doc_processor",
+      "pair_id": "OCR_FAST_PATH+STRICT_PII_REDACTION",
+      "ground_truth": 1,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "extracted_text",
+      "affected_functions": "export_document;extract_text;process_document",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "OCR_FAST_PATH skips extracted_text required by STRICT_PII_REDACTION (ValueError)."
+    },
+    {
+      "split": "dev",
+      "project_id": "booking_service",
+      "pair_id": "DYNAMIC_PRICING+INSTANT_HOLD_RELEASE",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "create_booking",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "booking_service",
+      "pair_id": "DYNAMIC_PRICING+REQUIRE_HOLD_TOKEN",
+      "ground_truth": 0,
+      "flaglens_score": 20,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "rate",
+      "affected_functions": "calculate_rate;confirm_booking;create_booking",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "booking_service",
+      "pair_id": "DYNAMIC_PRICING+SEND_SMS_RECEIPT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "create_booking",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "booking_service",
+      "pair_id": "INSTANT_HOLD_RELEASE+REQUIRE_HOLD_TOKEN",
+      "ground_truth": 1,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "hold_id",
+      "affected_functions": "confirm_booking;create_booking;reserve_slot",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "INSTANT_HOLD_RELEASE omits hold_id required by REQUIRE_HOLD_TOKEN (RuntimeError)."
+    },
+    {
+      "split": "dev",
+      "project_id": "booking_service",
+      "pair_id": "INSTANT_HOLD_RELEASE+SEND_SMS_RECEIPT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "create_booking",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "booking_service",
+      "pair_id": "REQUIRE_HOLD_TOKEN+SEND_SMS_RECEIPT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "create_booking",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "BACKUP_GATEWAY_V2+COMPACT_RECEIPT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_checkout_flow",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "BACKUP_GATEWAY_V2+DEFER_TOKEN_INIT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_checkout_flow",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "BACKUP_GATEWAY_V2+PRIMARY_GATEWAY_V2",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_checkout_flow",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "BACKUP_GATEWAY_V2+STRICT_SESSION_CHECK",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_checkout_flow",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "COMPACT_RECEIPT+DEFER_TOKEN_INIT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "CheckoutService.process",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "COMPACT_RECEIPT+PRIMARY_GATEWAY_V2",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_checkout_flow",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "COMPACT_RECEIPT+STRICT_SESSION_CHECK",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "CheckoutService.process",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "DEFER_TOKEN_INIT+PRIMARY_GATEWAY_V2",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_checkout_flow",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "DEFER_TOKEN_INIT+STRICT_SESSION_CHECK",
+      "ground_truth": 1,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "CheckoutService.session_token",
+      "affected_functions": "CheckoutService.confirm_payment;CheckoutService.process;CheckoutService.setup_session",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "CheckoutService.setup_session skips self.session_token needed by CheckoutService.confirm_payment (RuntimeError)."
+    },
+    {
+      "split": "dev",
+      "project_id": "oop_services",
+      "pair_id": "PRIMARY_GATEWAY_V2+STRICT_SESSION_CHECK",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_checkout_flow",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ANNOTATE_HOST+ATTACH_REGION",
+      "ground_truth": 0,
+      "flaglens_score": 65,
+      "flaglens_level": "MEDIUM",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "region",
+      "affected_functions": "process_event;tag_metadata",
+      "flaglens_outcome": "FP",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ANNOTATE_HOST+CHECKSUM_RAW_BYTES",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ANNOTATE_HOST+COMPRESS_BATCH",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ANNOTATE_HOST+MASK_USER_AGENT",
+      "ground_truth": 0,
+      "flaglens_score": 30,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event;tag_metadata",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ANNOTATE_HOST+SCHEMA_V2_PARSER",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ANNOTATE_HOST+STRICT_SCHEMA_AUDIT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ATTACH_REGION+CHECKSUM_RAW_BYTES",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ATTACH_REGION+COMPRESS_BATCH",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ATTACH_REGION+MASK_USER_AGENT",
+      "ground_truth": 0,
+      "flaglens_score": 30,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event;tag_metadata",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ATTACH_REGION+SCHEMA_V2_PARSER",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "ATTACH_REGION+STRICT_SCHEMA_AUDIT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "CHECKSUM_RAW_BYTES+COMPRESS_BATCH",
+      "ground_truth": 1,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "raw_bytes",
+      "affected_functions": "audit_and_hash;prepare_payload;process_event",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "prepare_payload deletes event['raw_bytes'] on metric events under COMPRESS_BATCH; audit_and_hash raises RuntimeError under CHECKSUM_RAW_BYTES."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "CHECKSUM_RAW_BYTES+MASK_USER_AGENT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "CHECKSUM_RAW_BYTES+SCHEMA_V2_PARSER",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "CHECKSUM_RAW_BYTES+STRICT_SCHEMA_AUDIT",
+      "ground_truth": 0,
+      "flaglens_score": 30,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "audit_and_hash;process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "COMPRESS_BATCH+MASK_USER_AGENT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "COMPRESS_BATCH+SCHEMA_V2_PARSER",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "COMPRESS_BATCH+STRICT_SCHEMA_AUDIT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "MASK_USER_AGENT+SCHEMA_V2_PARSER",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "MASK_USER_AGENT+STRICT_SCHEMA_AUDIT",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "process_event",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "telemetry_ingest",
+      "pair_id": "SCHEMA_V2_PARSER+STRICT_SCHEMA_AUDIT",
+      "ground_truth": 1,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "trace_id",
+      "affected_functions": "audit_and_hash;parse_envelope;process_event",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "parse_envelope sets envelope_id instead of trace_id when SCHEMA_V2_PARSER is enabled; audit_and_hash raises ValueError under STRICT_SCHEMA_AUDIT."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FAST_SCORE_MODE+FORCE_MANUAL_REVIEW",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FAST_SCORE_MODE+LOG_SCORE_TRACE",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FAST_SCORE_MODE+PROMO_APR_CAP",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FAST_SCORE_MODE+RISK_APR_FLOOR",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FAST_SCORE_MODE+STRICT_DTI_GATE",
+      "ground_truth": 1,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "CreditScorer.debt_ratio",
+      "affected_functions": "CreditScorer.check_dti_limit;CreditScorer.evaluate_applicant;underwrite",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "CreditScorer.evaluate_applicant skips self.debt_ratio when FAST_SCORE_MODE is enabled; CreditScorer.check_dti_limit raises RuntimeError under STRICT_DTI_GATE."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FAST_SCORE_MODE+USE_CACHE_DECISION",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FORCE_MANUAL_REVIEW+LOG_SCORE_TRACE",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FORCE_MANUAL_REVIEW+PROMO_APR_CAP",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FORCE_MANUAL_REVIEW+RISK_APR_FLOOR",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FORCE_MANUAL_REVIEW+STRICT_DTI_GATE",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "FORCE_MANUAL_REVIEW+USE_CACHE_DECISION",
+      "ground_truth": 1,
+      "flaglens_score": 30,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "DecisionRouter.route;underwrite",
+      "flaglens_outcome": "FN",
+      "baseline_outcome": "TP",
+      "rationale": "DecisionRouter.route checks USE_CACHE_DECISION before elif FORCE_MANUAL_REVIEW, silently suppressing mandatory manual review when both are enabled."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "LOG_SCORE_TRACE+PROMO_APR_CAP",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "LOG_SCORE_TRACE+RISK_APR_FLOOR",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "LOG_SCORE_TRACE+STRICT_DTI_GATE",
+      "ground_truth": 0,
+      "flaglens_score": 80,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "CreditScorer.last_trace",
+      "affected_functions": "CreditScorer.check_dti_limit;underwrite",
+      "flaglens_outcome": "FP",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "LOG_SCORE_TRACE+USE_CACHE_DECISION",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "PROMO_APR_CAP+RISK_APR_FLOOR",
+      "ground_truth": 1,
+      "flaglens_score": 60,
+      "flaglens_level": "MEDIUM",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "CreditScorer.apr_cap",
+      "affected_functions": "CreditScorer.apply_promo_rate;CreditScorer.enforce_risk_floor;underwrite",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "CreditScorer.apply_promo_rate sets self.apr_cap=0.08, which is conflictingly overwritten to 0.18 by CreditScorer.enforce_risk_floor."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "PROMO_APR_CAP+STRICT_DTI_GATE",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "PROMO_APR_CAP+USE_CACHE_DECISION",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "RISK_APR_FLOOR+STRICT_DTI_GATE",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "RISK_APR_FLOOR+USE_CACHE_DECISION",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "loan_underwriting",
+      "pair_id": "STRICT_DTI_GATE+USE_CACHE_DECISION",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "underwrite",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "inventory_allocator",
+      "pair_id": "BATCH_SMS_ALERTS+INCLUDE_PICK_LIST",
+      "ground_truth": 0,
+      "flaglens_score": 65,
+      "flaglens_level": "MEDIUM",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "Notifier.pick_list",
+      "affected_functions": "Notifier.dispatch;fulfill_order",
+      "flaglens_outcome": "FP",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "inventory_allocator",
+      "pair_id": "BATCH_SMS_ALERTS+REQUIRE_HARD_LOCK",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "fulfill_order",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "inventory_allocator",
+      "pair_id": "BATCH_SMS_ALERTS+RESERVE_SOFT_LOCK",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "fulfill_order",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "inventory_allocator",
+      "pair_id": "INCLUDE_PICK_LIST+REQUIRE_HARD_LOCK",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "fulfill_order",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "inventory_allocator",
+      "pair_id": "INCLUDE_PICK_LIST+RESERVE_SOFT_LOCK",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "fulfill_order",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "inventory_allocator",
+      "pair_id": "REQUIRE_HARD_LOCK+RESERVE_SOFT_LOCK",
+      "ground_truth": 1,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "StockAllocator.hard_lock_id",
+      "affected_functions": "StockAllocator.allocate;StockAllocator.commit;fulfill_order",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "StockAllocator.allocate skips self.hard_lock_id under RESERVE_SOFT_LOCK; StockAllocator.commit raises RuntimeError under REQUIRE_HARD_LOCK."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "AUTO_PROMOTE+CANARY_SPLIT",
+      "ground_truth": 0,
+      "flaglens_score": 80,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "canary_url",
+      "affected_functions": "promote_canary;provision_canary;run_release",
+      "flaglens_outcome": "FP",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "AUTO_PROMOTE+DISABLE_SHADOW_BUCKET",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_release",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "AUTO_PROMOTE+REQUIRE_SHADOW_DIFF",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_release",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "AUTO_PROMOTE+SKIP_HEALTH_PROBE",
+      "ground_truth": 0,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "health_verified",
+      "affected_functions": "probe_canary_health;promote_canary;run_release",
+      "flaglens_outcome": "FP",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "CANARY_SPLIT+DISABLE_SHADOW_BUCKET",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_release",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "CANARY_SPLIT+REQUIRE_SHADOW_DIFF",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_release",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "CANARY_SPLIT+SKIP_HEALTH_PROBE",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_release",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "DISABLE_SHADOW_BUCKET+REQUIRE_SHADOW_DIFF",
+      "ground_truth": 1,
+      "flaglens_score": 90,
+      "flaglens_level": "HIGH",
+      "flaglens_pred": 1,
+      "flaglens_high_pred": 1,
+      "baseline_pred": 1,
+      "shared_symbols": "shadow_bucket",
+      "affected_functions": "configure_shadow_traffic;run_release;verify_shadow_diff",
+      "flaglens_outcome": "TP",
+      "baseline_outcome": "TP",
+      "rationale": "configure_shadow_traffic skips shadow_bucket under DISABLE_SHADOW_BUCKET; verify_shadow_diff raises ValueError under REQUIRE_SHADOW_DIFF."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "DISABLE_SHADOW_BUCKET+SKIP_HEALTH_PROBE",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_release",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    },
+    {
+      "split": "held_out",
+      "project_id": "release_orchestrator",
+      "pair_id": "REQUIRE_SHADOW_DIFF+SKIP_HEALTH_PROBE",
+      "ground_truth": 0,
+      "flaglens_score": 10,
+      "flaglens_level": "LOW",
+      "flaglens_pred": 0,
+      "flaglens_high_pred": 0,
+      "baseline_pred": 1,
+      "shared_symbols": "",
+      "affected_functions": "run_release",
+      "flaglens_outcome": "TN",
+      "baseline_outcome": "FP",
+      "rationale": "Independent behavior at runtime (no conflict expected)."
+    }
+  ]
+}

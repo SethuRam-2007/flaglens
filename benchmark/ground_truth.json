@@ -1,0 +1,170 @@
+{
+  "schema_version": "1.0",
+  "description": "Independent ground-truth labels for FlagLens v5 benchmark (established from behavioral specification prior to running FlagLens on held-out projects).",
+  "positive_definition": "True if enabling both flags simultaneously triggers an exception, missing required state, conflicting state mutation, or control-flow suppression of an enabled feature's guarantee.",
+  "projects": [
+    {
+      "project_id": "sample_app",
+      "split": "dev",
+      "path": "sample_app",
+      "domain": "E-commerce checkout",
+      "flags": ["DISCOUNT_ENGINE", "INVENTORY_SYNC", "NEW_ORDER_FLOW", "NEW_PAYMENT"],
+      "positives": {
+        "NEW_ORDER_FLOW+NEW_PAYMENT": "NEW_ORDER_FLOW skips payment_token generation required by NEW_PAYMENT (RuntimeError)."
+      },
+      "unsupported_patterns_expected": []
+    },
+    {
+      "project_id": "doc_processor",
+      "split": "dev",
+      "path": "test_fixtures/doc_processor",
+      "domain": "Document processing pipeline",
+      "flags": ["COMPRESS_ARCHIVE", "ENABLE_WATERMARK", "OCR_FAST_PATH", "STRICT_PII_REDACTION"],
+      "positives": {
+        "OCR_FAST_PATH+STRICT_PII_REDACTION": "OCR_FAST_PATH skips extracted_text required by STRICT_PII_REDACTION (ValueError)."
+      },
+      "unsupported_patterns_expected": []
+    },
+    {
+      "project_id": "booking_service",
+      "split": "dev",
+      "path": "test_fixtures/booking_service",
+      "domain": "Hotel reservation holds",
+      "flags": ["DYNAMIC_PRICING", "INSTANT_HOLD_RELEASE", "REQUIRE_HOLD_TOKEN", "SEND_SMS_RECEIPT"],
+      "positives": {
+        "INSTANT_HOLD_RELEASE+REQUIRE_HOLD_TOKEN": "INSTANT_HOLD_RELEASE omits hold_id required by REQUIRE_HOLD_TOKEN (RuntimeError)."
+      },
+      "unsupported_patterns_expected": [
+        {
+          "case_id": "booking_service::LEGACY_CALENDAR_SYNC",
+          "pattern": "os.getenv",
+          "file": "booking_service/availability.py",
+          "description": "Environment-variable feature check LEGACY_CALENDAR_SYNC."
+        }
+      ]
+    },
+    {
+      "project_id": "oop_services",
+      "split": "dev",
+      "path": "test_fixtures/oop_services",
+      "domain": "Object-oriented checkout and gateway adapters",
+      "flags": ["BACKUP_GATEWAY_V2", "COMPACT_RECEIPT", "DEFER_TOKEN_INIT", "PRIMARY_GATEWAY_V2", "STRICT_SESSION_CHECK"],
+      "positives": {
+        "DEFER_TOKEN_INIT+STRICT_SESSION_CHECK": "CheckoutService.setup_session skips self.session_token needed by CheckoutService.confirm_payment (RuntimeError)."
+      },
+      "unsupported_patterns_expected": [
+        {
+          "case_id": "oop_services::AuditHook_inheritance_super",
+          "pattern": "inheritance/super",
+          "file": "dispatcher.py",
+          "description": "Inherited base method resolution via super()."
+        },
+        {
+          "case_id": "oop_services::DynamicRouter_getattr",
+          "pattern": "getattr",
+          "file": "dispatcher.py",
+          "description": "Dynamic handler resolution via getattr(self, ...)."
+        }
+      ]
+    },
+    {
+      "project_id": "telemetry_ingest",
+      "split": "held_out",
+      "path": "benchmark/held_out/telemetry_ingest",
+      "domain": "Streaming telemetry ingestion & audit pipeline",
+      "flags": [
+        "ANNOTATE_HOST",
+        "ATTACH_REGION",
+        "CHECKSUM_RAW_BYTES",
+        "COMPRESS_BATCH",
+        "MASK_USER_AGENT",
+        "SCHEMA_V2_PARSER",
+        "STRICT_SCHEMA_AUDIT"
+      ],
+      "positives": {
+        "SCHEMA_V2_PARSER+STRICT_SCHEMA_AUDIT": "parse_envelope sets envelope_id instead of trace_id when SCHEMA_V2_PARSER is enabled; audit_and_hash raises ValueError under STRICT_SCHEMA_AUDIT.",
+        "CHECKSUM_RAW_BYTES+COMPRESS_BATCH": "prepare_payload deletes event['raw_bytes'] on metric events under COMPRESS_BATCH; audit_and_hash raises RuntimeError under CHECKSUM_RAW_BYTES."
+      },
+      "unsupported_patterns_expected": []
+    },
+    {
+      "project_id": "loan_underwriting",
+      "split": "held_out",
+      "path": "benchmark/held_out/loan_underwriting",
+      "domain": "OOP loan scoring, APR policy, and decision routing",
+      "flags": [
+        "FAST_SCORE_MODE",
+        "FORCE_MANUAL_REVIEW",
+        "LOG_SCORE_TRACE",
+        "PROMO_APR_CAP",
+        "RISK_APR_FLOOR",
+        "STRICT_DTI_GATE",
+        "USE_CACHE_DECISION"
+      ],
+      "positives": {
+        "FAST_SCORE_MODE+STRICT_DTI_GATE": "CreditScorer.evaluate_applicant skips self.debt_ratio when FAST_SCORE_MODE is enabled; CreditScorer.check_dti_limit raises RuntimeError under STRICT_DTI_GATE.",
+        "PROMO_APR_CAP+RISK_APR_FLOOR": "CreditScorer.apply_promo_rate sets self.apr_cap=0.08, which is conflictingly overwritten to 0.18 by CreditScorer.enforce_risk_floor.",
+        "FORCE_MANUAL_REVIEW+USE_CACHE_DECISION": "DecisionRouter.route checks USE_CACHE_DECISION before elif FORCE_MANUAL_REVIEW, silently suppressing mandatory manual review when both are enabled."
+      },
+      "unsupported_patterns_expected": []
+    },
+    {
+      "project_id": "inventory_allocator",
+      "split": "held_out",
+      "path": "benchmark/held_out/inventory_allocator",
+      "domain": "Warehouse allocation with unsupported SDK/inheritance/dynamic dispatch",
+      "flags": [
+        "BATCH_SMS_ALERTS",
+        "INCLUDE_PICK_LIST",
+        "REQUIRE_HARD_LOCK",
+        "RESERVE_SOFT_LOCK"
+      ],
+      "positives": {
+        "REQUIRE_HARD_LOCK+RESERVE_SOFT_LOCK": "StockAllocator.allocate skips self.hard_lock_id under RESERVE_SOFT_LOCK; StockAllocator.commit raises RuntimeError under REQUIRE_HARD_LOCK."
+      },
+      "unsupported_patterns_expected": [
+        {
+          "case_id": "inventory_allocator::DYNAMIC_OVERBOOK_GUARD+REQUIRE_HARD_LOCK",
+          "pattern": "os.getenv + inheritance + super()",
+          "file": "dynamic_rules.py",
+          "description": "PriorityAllocator clears self.hard_lock_id via os.getenv('DYNAMIC_OVERBOOK_GUARD'), causing conflict with REQUIRE_HARD_LOCK."
+        },
+        {
+          "case_id": "inventory_allocator::DYNAMIC_SPLIT_SHIP",
+          "pattern": "custom_sdk_method (.enabled) + getattr",
+          "file": "dynamic_rules.py",
+          "description": "FeatureClient.enabled('DYNAMIC_SPLIT_SHIP') invokes dynamic dispatch via getattr(self, 'apply_split')."
+        }
+      ]
+    },
+    {
+      "project_id": "release_orchestrator",
+      "split": "held_out",
+      "path": "benchmark/held_out/release_orchestrator",
+      "domain": "Canary deployment orchestrator with 3-flag interaction",
+      "flags": [
+        "AUTO_PROMOTE",
+        "CANARY_SPLIT",
+        "DISABLE_SHADOW_BUCKET",
+        "REQUIRE_SHADOW_DIFF",
+        "SKIP_HEALTH_PROBE"
+      ],
+      "positives": {
+        "DISABLE_SHADOW_BUCKET+REQUIRE_SHADOW_DIFF": "configure_shadow_traffic skips shadow_bucket under DISABLE_SHADOW_BUCKET; verify_shadow_diff raises ValueError under REQUIRE_SHADOW_DIFF."
+      },
+      "unsupported_patterns_expected": [],
+      "three_flag_cases": [
+        {
+          "flags": ["AUTO_PROMOTE", "CANARY_SPLIT", "SKIP_HEALTH_PROBE"],
+          "label": "POSITIVE",
+          "rationale": "All 3 subsets of size 2 succeed independently at runtime, but enabling all 3 creates canary_url (CANARY_SPLIT), omits health_verified (SKIP_HEALTH_PROBE), and raises RuntimeError during AUTO_PROMOTE."
+        },
+        {
+          "flags": ["AUTO_PROMOTE", "CANARY_SPLIT", "DISABLE_SHADOW_BUCKET"],
+          "label": "NEGATIVE",
+          "rationale": "Canary health verification runs and succeeds; DISABLE_SHADOW_BUCKET only affects the independent shadow diff check."
+        }
+      ]
+    }
+  ]
+}
