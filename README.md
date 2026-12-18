@@ -96,15 +96,19 @@ Evaluated on two independent Python projects under `test_fixtures/` without modi
 | `doc_processor` | 5 / 78 | 2,369 | 4 | 6 | 14 / 15 | ~100 ms | 1 HIGH, 1 MEDIUM, 4 LOW |
 | `booking_service` | 8 / 104 | 3,179 | 4 | 6 | 19 / 20 | ~152 ms | 1 HIGH, 0 MEDIUM, 5 LOW |
 
-### Observed Findings
+### Observed Findings (v2 Baseline vs v3 Branch-Aware)
 
-- **True Positives**:
-  - `doc_processor`: `OCR_FAST_PATH + STRICT_PII_REDACTION` scored **90/100 (HIGH)** (`CONDITIONAL_OMIT -> READ_REQUIRED` on `extracted_text` + guarded `ValueError`).
-  - `booking_service`: `INSTANT_HOLD_RELEASE + REQUIRE_HOLD_TOKEN` scored **90/100 (HIGH)** (`CONDITIONAL_OMIT -> READ_REQUIRED` on `hold_id` + guarded `RuntimeError`).
-  - Independent low-risk pairs (`ENABLE_WATERMARK + COMPRESS_ARCHIVE`, `DYNAMIC_PRICING + SEND_SMS_RECEIPT`, etc.) scored **10/100 (LOW)**.
-- **False Positive Identified**:
-  - `doc_processor`: `COMPRESS_ARCHIVE + OCR_FAST_PATH` scored **65/100 (MEDIUM)** because `COMPRESS_ARCHIVE` and `STRICT_PII_REDACTION` reside in the same function (`exporter.py:export_document`), causing `COMPRESS_ARCHIVE`'s reachability set to inherit the function-top `doc.get("extracted_text")` read even though `COMPRESS_ARCHIVE`'s branch only sets `doc["compressed"] = True`.
-- **False Negatives / Unsupported Constructs Observed**:
+| Project | Flag Pair | v2 Score | v3 Score | Ground Truth |
+| --- | --- | --- | --- | --- |
+| `sample_app` | `NEW_PAYMENT + NEW_ORDER_FLOW` | 90 (HIGH) | 90 (HIGH) | True Positive |
+| `sample_app` | `DISCOUNT_ENGINE + NEW_PAYMENT` | 20 (LOW) | 20 (LOW) | True Negative |
+| `doc_processor` | `OCR_FAST_PATH + STRICT_PII_REDACTION` | 90 (HIGH) | 90 (HIGH) | True Positive |
+| `doc_processor` | `COMPRESS_ARCHIVE + OCR_FAST_PATH` | 65 (MEDIUM) | **10 (LOW)** | False Positive eliminated |
+| `booking_service` | `INSTANT_HOLD_RELEASE + REQUIRE_HOLD_TOKEN` | 90 (HIGH) | 90 (HIGH) | True Positive |
+| `booking_service` | `DYNAMIC_PRICING + REQUIRE_HOLD_TOKEN` | 20 (LOW) | 20 (LOW) | True Negative |
+
+- **Why v3 Fixed the False Positive**: `detector.py` now tracks canonical `BranchContext` stacks (including `if/elif/else`, early returns, nested `if`, and compound `and` conditions), defers hoisted local variable reads (`x = doc.get("k")`) to the branch contexts that actually consume them with Boolean resolution (`_simplify_branch_contexts`), collapses flag-invariant writes, and filters branch-gated callees inside multi-flag functions.
+- **Observed Unsupported Patterns / False Negatives**:
   - `booking_service`: `availability.py` defines `class CalendarAdapter` with `os.getenv("LEGACY_CALENDAR_SYNC")`; FlagLens properly flagged both the unsupported `getenv(...)` pattern and the class definition in warnings/limitations, while not modeling class methods or env-var flags in the dependency graph.
 
 ---
@@ -112,7 +116,7 @@ Evaluated on two independent Python projects under `test_fixtures/` without modi
 ## Remaining Limitations
 
 - Only `is_enabled(...)` feature-flag checks and top-level Python functions/async functions are modeled statically; class methods, decorators, dynamic dispatch (`getattr`/`eval`), and third-party flag SDKs are not resolved.
-- Shared-state tracking models module-level variables and dictionary string keys (`d["k"]`, `d.get("k")`), not object attributes (`obj.attr`).
-- Function-level reachability causes intra-function sibling flags (like `COMPRESS_ARCHIVE` sharing `export_document` with `STRICT_PII_REDACTION`) to inherit reads outside their own `if` branch.
+- Shared-state tracking models module-level variables and dictionary string keys (`d["k"]`, `d.get("k")`, `del d["k"]`, dict returns), not object attributes (`obj.attr`) or inter-procedural pointer aliasing.
+- Compound `or` flag conditions (`is_enabled(A) or is_enabled(B)`) and loop-carried flag mutations are not modeled precisely.
 - Risk scores (`0–100`) are static heuristic rankings, not proven probabilities of failure; a `LOW` score does not guarantee runtime safety.
 - Uploaded projects do not run generated tests or execute runtime verification (`Runtime Verification: Not Executed`).

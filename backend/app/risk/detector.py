@@ -23,6 +23,9 @@ _INFRASTRUCTURE_FILES = {"flags.py"}
 _INFRASTRUCTURE_FUNCTIONS = {"is_enabled", "enable", "reset"}
 
 
+BranchContext = tuple[tuple[str, bool], ...]
+
+
 @dataclass(frozen=True)
 class _SymbolEvent:
     symbol: str
@@ -31,6 +34,7 @@ class _SymbolEvent:
     flag_name: str | None
     flag_state: bool | None  # True = flag enabled, False = flag disabled, None = unconditional
     value_kind: str  # "none", "non_none", or "unknown"
+    branch_context: BranchContext = ()
 
 
 @dataclass(frozen=True)
@@ -41,12 +45,20 @@ class _ExceptionEvent:
     flag_name: str | None
     flag_state: bool | None
     guard_symbols: tuple[str, ...]
+    branch_context: BranchContext = ()
 
     @property
     def label(self) -> str:
         if self.message:
             return f"{self.exception_type}: {self.message}"
         return self.exception_type
+
+
+@dataclass(frozen=True)
+class _CallEvent:
+    line_number: int
+    callee_id: str
+    branch_context: BranchContext = ()
 
 
 @dataclass
@@ -57,6 +69,14 @@ class _FunctionFacts:
     call_order: list[tuple[int, str]]
     symbol_events: list[_SymbolEvent]
     exception_events: list[_ExceptionEvent]
+    call_events: list[_CallEvent] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.call_events is None:
+            self.call_events = [
+                _CallEvent(line_number=ln, callee_id=callee)
+                for ln, callee in self.call_order
+            ]
 
 
 DEFAULT_RISK_LIMITATIONS = [
@@ -90,7 +110,9 @@ def detect_risks(
         parsed_files, graph, known_flags, flag_aliases_by_file
     )
 
-    flag_direct_fns, flag_reachable_fns = _compute_flag_reachability(graph, flag_order)
+    flag_direct_fns, flag_reachable_fns = _compute_flag_reachability(
+        graph, flag_order, function_facts
+    )
     shared_var_index = _index_graph_shared_variables(graph)
 
     evidence_counter = 0
@@ -308,7 +330,9 @@ def _collect_flag_aliases(
 
 
 def _compute_flag_reachability(
-    graph: nx.DiGraph, flag_order: list[str]
+    graph: nx.DiGraph,
+    flag_order: list[str],
+    function_facts: dict[str, _FunctionFacts] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     direct: dict[str, set[str]] = {flag: set() for flag in flag_order}
     reachable: dict[str, set[str]] = {flag: set() for flag in flag_order}
@@ -320,6 +344,8 @@ def _compute_flag_reachability(
         if flag_label in direct:
             direct[flag_label].add(target)
 
+    all_direct_fns = {fn_id for fns in direct.values() for fn_id in fns}
+
     for flag in flag_order:
         visited = set(direct[flag])
         queue = deque(direct[flag])
@@ -328,8 +354,25 @@ def _compute_flag_reachability(
             if _is_infrastructure_function(graph, current):
                 continue
             reachable[flag].add(current)
+
+            allowed_callees: set[str] | None = None
+            if function_facts and current in function_facts:
+                facts = function_facts[current]
+                if facts.call_events:
+                    allowed = set()
+                    is_direct_multi = current in all_direct_fns
+                    for ce in facts.call_events:
+                        ctx = dict(ce.branch_context)
+                        if ctx.get(flag) is False:
+                            continue
+                        if not is_direct_multi or not ce.branch_context or ctx.get(flag) is True:
+                            allowed.add(ce.callee_id)
+                    allowed_callees = allowed
+
             for _src, nxt, attrs in graph.out_edges(current, data=True):
                 if attrs.get("relation") != "calls":
+                    continue
+                if allowed_callees is not None and nxt not in allowed_callees:
                     continue
                 if nxt not in visited and not _is_infrastructure_function(graph, nxt):
                     visited.add(nxt)
@@ -408,7 +451,7 @@ def _module_level_names(tree: ast.Module) -> set[str]:
 
 
 class _FunctionBodyAnalyzer:
-    """Extract ordered calls, flag-scoped variable read/writes, and raises."""
+    """Extract ordered calls, branch-attributed variable read/writes, and raises."""
 
     def __init__(
         self,
@@ -429,12 +472,17 @@ class _FunctionBodyAnalyzer:
         self.call_targets = call_targets
 
         self.local_symbol_aliases: dict[str, str] = {}
+        self._pending_local_reads: dict[str, tuple[str, int, BranchContext]] = {}
+        self._local_read_uses: dict[str, list[tuple[int, BranchContext]]] = {}
         self.call_order: list[tuple[int, str]] = []
+        self.call_events: list[_CallEvent] = []
         self.symbol_events: list[_SymbolEvent] = []
         self.exception_events: list[_ExceptionEvent] = []
 
     def analyze(self, fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        self._walk_block(fn_node.body, active_flag=(None, None), guards=[])
+        self._walk_block(fn_node.body, branch_ctx=(), guards=[])
+        self._flush_all_pending_local_reads()
+        self._collapse_invariant_writes()
 
     def result(self) -> _FunctionFacts:
         return _FunctionFacts(
@@ -444,81 +492,108 @@ class _FunctionBodyAnalyzer:
             call_order=self.call_order,
             symbol_events=self.symbol_events,
             exception_events=self.exception_events,
+            call_events=self.call_events,
         )
 
     def _walk_block(
         self,
         statements: list[ast.stmt],
-        active_flag: tuple[str | None, bool | None],
+        branch_ctx: BranchContext,
         guards: list[tuple[str, ...]],
     ) -> None:
-        current_flag = active_flag
+        current_ctx = branch_ctx
         for stmt in statements:
             if isinstance(stmt, ast.If):
-                flag_cond = self._extract_flag_condition(stmt.test)
-                if flag_cond is not None:
-                    flag_name, branch_state = flag_cond
-                    self._walk_block(stmt.body, (flag_name, branch_state), guards)
-                    if stmt.orelse:
-                        self._walk_block(stmt.orelse, (flag_name, not branch_state), guards)
-                    elif _always_exits(stmt.body):
-                        # Statements after an early-return flag guard only run under the opposite flag state.
-                        current_flag = (flag_name, not branch_state)
+                flag_conds = self._extract_flag_conditions(stmt.test)
+                if flag_conds:
+                    body_ctx = _merge_branch_context(current_ctx, flag_conds)
+                    non_flag_guard_syms = self._extract_guard_symbols(
+                        stmt.test, skip_flag_calls=True
+                    )
+                    if non_flag_guard_syms:
+                        self._scan_expr(
+                            stmt.test,
+                            body_ctx if body_ctx is not None else current_ctx,
+                            skip_flag_calls=True,
+                        )
+                    body_guards = guards + ([non_flag_guard_syms] if non_flag_guard_syms else [])
+                    if body_ctx is not None:
+                        self._walk_block(stmt.body, body_ctx, body_guards)
+
+                    if len(flag_conds) == 1 and not non_flag_guard_syms:
+                        f_name, f_state = flag_conds[0]
+                        else_ctx = _merge_branch_context(current_ctx, [(f_name, not f_state)])
+                        if stmt.orelse:
+                            if else_ctx is not None:
+                                self._walk_block(stmt.orelse, else_ctx, guards)
+                        elif _always_exits(stmt.body) and else_ctx is not None:
+                            # Statements after an early-return flag guard only run under the opposite flag state.
+                            current_ctx = else_ctx
+                    elif stmt.orelse:
+                        self._walk_block(stmt.orelse, current_ctx, guards)
                     continue
 
                 guard_syms = self._extract_guard_symbols(stmt.test)
-                self._scan_expr(stmt.test, current_flag)
+                self._scan_expr(stmt.test, current_ctx)
                 next_guards = guards + ([guard_syms] if guard_syms else [])
-                self._walk_block(stmt.body, current_flag, next_guards)
+                self._walk_block(stmt.body, current_ctx, next_guards)
                 if stmt.orelse:
-                    self._walk_block(stmt.orelse, current_flag, guards)
+                    self._walk_block(stmt.orelse, current_ctx, guards)
                 continue
 
             if isinstance(stmt, ast.Raise):
-                self._record_raise(stmt, current_flag, guards)
+                self._record_raise(stmt, current_ctx, guards)
                 if stmt.exc is not None:
-                    self._scan_expr(stmt.exc, current_flag)
+                    self._scan_expr(stmt.exc, current_ctx)
+                continue
+
+            if isinstance(stmt, ast.Return):
+                self._record_return(stmt, current_ctx)
                 continue
 
             if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                self._record_assignment(stmt, current_flag)
+                self._record_assignment(stmt, current_ctx)
+                continue
+
+            if isinstance(stmt, ast.Delete):
+                self._record_delete(stmt, current_ctx)
                 continue
 
             if isinstance(stmt, ast.For):
-                self._scan_expr(stmt.iter, current_flag)
-                self._walk_block(stmt.body, current_flag, guards)
+                self._scan_expr(stmt.iter, current_ctx)
+                self._walk_block(stmt.body, current_ctx, guards)
                 if stmt.orelse:
-                    self._walk_block(stmt.orelse, current_flag, guards)
+                    self._walk_block(stmt.orelse, current_ctx, guards)
                 continue
 
             if isinstance(stmt, ast.While):
-                self._scan_expr(stmt.test, current_flag)
-                self._walk_block(stmt.body, current_flag, guards)
+                self._scan_expr(stmt.test, current_ctx)
+                self._walk_block(stmt.body, current_ctx, guards)
                 continue
 
             if isinstance(stmt, ast.With):
                 for item in stmt.items:
-                    self._scan_expr(item.context_expr, current_flag)
-                self._walk_block(stmt.body, current_flag, guards)
+                    self._scan_expr(item.context_expr, current_ctx)
+                self._walk_block(stmt.body, current_ctx, guards)
                 continue
 
             if isinstance(stmt, ast.Try):
-                self._walk_block(stmt.body, current_flag, guards)
+                self._walk_block(stmt.body, current_ctx, guards)
                 for handler in stmt.handlers:
-                    self._walk_block(handler.body, current_flag, guards)
-                self._walk_block(stmt.orelse, current_flag, guards)
-                self._walk_block(stmt.finalbody, current_flag, guards)
+                    self._walk_block(handler.body, current_ctx, guards)
+                self._walk_block(stmt.orelse, current_ctx, guards)
+                self._walk_block(stmt.finalbody, current_ctx, guards)
                 continue
 
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
 
-            self._scan_expr(stmt, current_flag)
+            self._scan_expr(stmt, current_ctx)
 
     def _record_assignment(
         self,
         stmt: ast.Assign | ast.AnnAssign | ast.AugAssign,
-        active_flag: tuple[str | None, bool | None],
+        branch_ctx: BranchContext,
     ) -> None:
         if isinstance(stmt, ast.Assign):
             targets = stmt.targets
@@ -530,69 +605,148 @@ class _FunctionBodyAnalyzer:
             targets = [stmt.target]
             value = stmt.value
 
+        # Handle pure local read deferral: `local_var = doc.get("key")`
+        pure_symbol = (
+            self._infer_pure_symbol_read(value)
+            if (
+                isinstance(stmt, (ast.Assign, ast.AnnAssign))
+                and len(targets) == 1
+                and isinstance(targets[0], ast.Name)
+                and targets[0].id not in self.module_names
+            )
+            else None
+        )
+
+        if pure_symbol is not None and isinstance(targets[0], ast.Name):
+            local_name = targets[0].id
+            self._flush_pending_local_read(local_name)
+            self.local_symbol_aliases[local_name] = pure_symbol
+            self._pending_local_reads[local_name] = (pure_symbol, stmt.lineno, branch_ctx)
+            self._local_read_uses[local_name] = []
+            return
+
         if value is not None:
-            self._scan_expr(value, active_flag)
+            self._scan_value_expr(value, branch_ctx)
 
         val_kind = _classify_value_kind(value)
-        flag_name, flag_state = active_flag
 
         for target in targets:
             if isinstance(target, ast.Name):
                 if target.id in self.module_names:
-                    self.symbol_events.append(
-                        _SymbolEvent(
-                            symbol=target.id,
-                            mode="WRITE",
-                            line_number=stmt.lineno,
-                            flag_name=flag_name,
-                            flag_state=flag_state,
-                            value_kind=val_kind,
-                        )
+                    self._emit_symbol_event(
+                        symbol=target.id,
+                        mode="WRITE",
+                        line_number=stmt.lineno,
+                        branch_ctx=branch_ctx,
+                        value_kind=val_kind,
                     )
-                aliased = self._infer_symbol_from_expr(value)
-                if aliased:
-                    self.local_symbol_aliases[target.id] = aliased
+                else:
+                    self._flush_pending_local_read(target.id)
+                    self.local_symbol_aliases.pop(target.id, None)
+                    aliased = self._infer_pure_symbol_read(value)
+                    if aliased:
+                        self.local_symbol_aliases[target.id] = aliased
             elif isinstance(target, ast.Subscript):
                 key = _string_constant(target.slice)
                 if key:
-                    self.symbol_events.append(
-                        _SymbolEvent(
-                            symbol=key,
-                            mode="WRITE",
-                            line_number=stmt.lineno,
-                            flag_name=flag_name,
-                            flag_state=flag_state,
-                            value_kind=val_kind,
-                        )
+                    self._emit_symbol_event(
+                        symbol=key,
+                        mode="WRITE",
+                        line_number=stmt.lineno,
+                        branch_ctx=branch_ctx,
+                        value_kind=val_kind,
                     )
-                self._scan_expr(target.value, active_flag)
+                self._scan_expr(target.value, branch_ctx)
 
         if isinstance(value, ast.Dict):
             for key_node, val_node in zip(value.keys, value.values):
                 key = _string_constant(key_node)
                 if key:
-                    self.symbol_events.append(
-                        _SymbolEvent(
-                            symbol=key,
-                            mode="WRITE",
-                            line_number=getattr(key_node, "lineno", stmt.lineno),
-                            flag_name=flag_name,
-                            flag_state=flag_state,
-                            value_kind=_classify_value_kind(val_node),
-                        )
+                    self._emit_symbol_event(
+                        symbol=key,
+                        mode="WRITE",
+                        line_number=getattr(key_node, "lineno", stmt.lineno),
+                        branch_ctx=branch_ctx,
+                        value_kind=_classify_value_kind(val_node),
                     )
+
+    def _record_return(self, stmt: ast.Return, branch_ctx: BranchContext) -> None:
+        if stmt.value is None:
+            return
+        self._scan_value_expr(stmt.value, branch_ctx)
+        if isinstance(stmt.value, ast.Dict):
+            for key_node, val_node in zip(stmt.value.keys, stmt.value.values):
+                key = _string_constant(key_node)
+                if key:
+                    self._emit_symbol_event(
+                        symbol=key,
+                        mode="WRITE",
+                        line_number=getattr(key_node, "lineno", stmt.lineno),
+                        branch_ctx=branch_ctx,
+                        value_kind=_classify_value_kind(val_node),
+                    )
+
+    def _record_delete(self, stmt: ast.Delete, branch_ctx: BranchContext) -> None:
+        for target in stmt.targets:
+            if isinstance(target, ast.Subscript):
+                key = _string_constant(target.slice)
+                if key:
+                    self._emit_symbol_event(
+                        symbol=key,
+                        mode="WRITE",
+                        line_number=stmt.lineno,
+                        branch_ctx=branch_ctx,
+                        value_kind="none",
+                    )
+                self._scan_expr(target.value, branch_ctx)
+
+    def _scan_value_expr(
+        self,
+        value: ast.expr,
+        branch_ctx: BranchContext,
+    ) -> None:
+        # Support inline ternary flag expressions: `x = a if is_enabled(FLAG) else b`
+        if isinstance(value, ast.IfExp):
+            conds = self._extract_flag_conditions(value.test)
+            if conds:
+                t_ctx = _merge_branch_context(branch_ctx, conds)
+                if t_ctx is not None:
+                    self._scan_expr(value.body, t_ctx)
+                if len(conds) == 1:
+                    f_ctx = _merge_branch_context(branch_ctx, [(conds[0][0], not conds[0][1])])
+                    if f_ctx is not None:
+                        self._scan_expr(value.orelse, f_ctx)
+                else:
+                    self._scan_expr(value.orelse, branch_ctx)
+                return
+        self._scan_expr(value, branch_ctx)
 
     def _scan_expr(
         self,
         node: ast.AST,
-        active_flag: tuple[str | None, bool | None],
+        branch_ctx: BranchContext,
+        skip_flag_calls: bool = False,
     ) -> None:
-        flag_name, flag_state = active_flag
-        for sub in ast.walk(node):
+        nodes = (
+            self._walk_expr(node, skip_flag_calls=skip_flag_calls)
+            if skip_flag_calls
+            else ast.walk(node)
+        )
+        for sub in nodes:
             if isinstance(sub, ast.Call):
                 callee_name = _call_name(sub.func)
+                if skip_flag_calls and callee_name == "is_enabled":
+                    continue
                 if callee_name and callee_name in self.call_targets:
-                    self.call_order.append((sub.lineno, self.call_targets[callee_name]))
+                    target_id = self.call_targets[callee_name]
+                    self.call_order.append((sub.lineno, target_id))
+                    self.call_events.append(
+                        _CallEvent(
+                            line_number=sub.lineno,
+                            callee_id=target_id,
+                            branch_context=branch_ctx,
+                        )
+                    )
                 if (
                     isinstance(sub.func, ast.Attribute)
                     and sub.func.attr == "get"
@@ -600,46 +754,139 @@ class _FunctionBodyAnalyzer:
                 ):
                     key = _string_constant(sub.args[0])
                     if key:
-                        self.symbol_events.append(
-                            _SymbolEvent(
-                                symbol=key,
-                                mode="READ",
-                                line_number=sub.lineno,
-                                flag_name=flag_name,
-                                flag_state=flag_state,
-                                value_kind="unknown",
-                            )
+                        self._emit_symbol_event(
+                            symbol=key,
+                            mode="READ",
+                            line_number=sub.lineno,
+                            branch_ctx=branch_ctx,
+                            value_kind="unknown",
                         )
             elif isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Load):
                 key = _string_constant(sub.slice)
                 if key:
-                    self.symbol_events.append(
-                        _SymbolEvent(
-                            symbol=key,
-                            mode="READ",
-                            line_number=sub.lineno,
-                            flag_name=flag_name,
-                            flag_state=flag_state,
-                            value_kind="unknown",
-                        )
+                    self._emit_symbol_event(
+                        symbol=key,
+                        mode="READ",
+                        line_number=sub.lineno,
+                        branch_ctx=branch_ctx,
+                        value_kind="unknown",
                     )
             elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                if sub.id in self.module_names:
-                    self.symbol_events.append(
-                        _SymbolEvent(
-                            symbol=sub.id,
-                            mode="READ",
-                            line_number=sub.lineno,
-                            flag_name=flag_name,
-                            flag_state=flag_state,
-                            value_kind="unknown",
-                        )
+                if sub.id in self._pending_local_reads:
+                    self._local_read_uses[sub.id].append((sub.lineno, branch_ctx))
+                elif sub.id in self.module_names:
+                    self._emit_symbol_event(
+                        symbol=sub.id,
+                        mode="READ",
+                        line_number=sub.lineno,
+                        branch_ctx=branch_ctx,
+                        value_kind="unknown",
                     )
+
+    def _flush_pending_local_read(self, local_name: str) -> None:
+        pending = self._pending_local_reads.pop(local_name, None)
+        uses = self._local_read_uses.pop(local_name, [])
+        if pending is None or not uses:
+            return
+        symbol, def_lineno, def_ctx = pending
+
+        merged_uses: list[tuple[int, BranchContext]] = []
+        for use_lineno, use_ctx in uses:
+            merged = _merge_branch_context(def_ctx, list(use_ctx))
+            if merged is not None:
+                merged_uses.append((use_lineno, merged))
+        if not merged_uses:
+            return
+
+        simplified_ctxs = _simplify_branch_contexts([ctx for _ln, ctx in merged_uses])
+        if def_ctx in simplified_ctxs:
+            self._emit_symbol_event(
+                symbol=symbol,
+                mode="READ",
+                line_number=def_lineno,
+                branch_ctx=def_ctx,
+                value_kind="unknown",
+            )
+            return
+
+        for ctx in simplified_ctxs:
+            first_ln = next(
+                (ln for ln, uctx in merged_uses if set(ctx).issubset(set(uctx))),
+                def_lineno,
+            )
+            self._emit_symbol_event(
+                symbol=symbol,
+                mode="READ",
+                line_number=first_ln,
+                branch_ctx=ctx,
+                value_kind="unknown",
+            )
+
+    def _flush_all_pending_local_reads(self) -> None:
+        for local_name in list(self._pending_local_reads.keys()):
+            self._flush_pending_local_read(local_name)
+
+    def _collapse_invariant_writes(self) -> None:
+        """Collapse WRITE events with identical (symbol, value_kind) across complementary (F=True, F=False) branches."""
+        writes_by_key: dict[tuple[str, str], list[_SymbolEvent]] = {}
+        non_writes: list[_SymbolEvent] = []
+        for ev in self.symbol_events:
+            if ev.mode == "WRITE":
+                writes_by_key.setdefault((ev.symbol, ev.value_kind), []).append(ev)
+            else:
+                non_writes.append(ev)
+
+        collapsed_writes: list[_SymbolEvent] = []
+        for (symbol, value_kind), group in writes_by_key.items():
+            simplified = _simplify_branch_contexts([ev.branch_context for ev in group])
+            for ctx in simplified:
+                first_ln = next(
+                    (ev.line_number for ev in group if set(ctx).issubset(set(ev.branch_context))),
+                    group[0].line_number,
+                )
+                flag_name, flag_state = _primary_flag_pair(ctx)
+                collapsed_writes.append(
+                    _SymbolEvent(
+                        symbol=symbol,
+                        mode="WRITE",
+                        line_number=first_ln,
+                        flag_name=flag_name,
+                        flag_state=flag_state,
+                        value_kind=value_kind,
+                        branch_context=ctx,
+                    )
+                )
+
+        self.symbol_events = sorted(
+            [*non_writes, *collapsed_writes],
+            key=lambda ev: (ev.line_number, ev.mode, ev.symbol),
+        )
+
+    def _emit_symbol_event(
+        self,
+        symbol: str,
+        mode: str,
+        line_number: int,
+        branch_ctx: BranchContext,
+        value_kind: str,
+    ) -> None:
+        flag_name, flag_state = _primary_flag_pair(branch_ctx)
+        self.symbol_events.append(
+            _SymbolEvent(
+                symbol=symbol,
+                mode=mode,
+                line_number=line_number,
+                flag_name=flag_name,
+                flag_state=flag_state,
+                value_kind=value_kind,
+                branch_context=branch_ctx,
+            )
+        )
 
     def _record_raise(
         self,
         stmt: ast.Raise,
-        active_flag: tuple[str | None, bool | None],
+        branch_ctx: BranchContext,
         guards: list[tuple[str, ...]],
     ) -> None:
         exc_type = "Exception"
@@ -662,7 +909,7 @@ class _FunctionBodyAnalyzer:
         guard_symbols = tuple(
             dict.fromkeys(sym for group in guards for sym in group)
         )
-        flag_name, flag_state = active_flag
+        flag_name, flag_state = _primary_flag_pair(branch_ctx)
         self.exception_events.append(
             _ExceptionEvent(
                 exception_type=exc_type,
@@ -671,8 +918,22 @@ class _FunctionBodyAnalyzer:
                 flag_name=flag_name,
                 flag_state=flag_state,
                 guard_symbols=guard_symbols,
+                branch_context=branch_ctx,
             )
         )
+
+    def _extract_flag_conditions(self, test: ast.expr) -> list[tuple[str, bool]]:
+        single = self._extract_flag_condition(test)
+        if single is not None:
+            return [single]
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            conds: list[tuple[str, bool]] = []
+            for value in test.values:
+                cond = self._extract_flag_condition(value)
+                if cond is not None:
+                    conds.append(cond)
+            return conds
+        return []
 
     def _extract_flag_condition(self, test: ast.expr) -> tuple[str, bool] | None:
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
@@ -705,9 +966,26 @@ class _FunctionBodyAnalyzer:
                 return resolved, True
         return None
 
-    def _extract_guard_symbols(self, test: ast.expr) -> tuple[str, ...]:
+    def _walk_expr(self, root: ast.AST, skip_flag_calls: bool = False):
+        """Yield AST nodes under root, pruning flag-check Call subtrees when requested."""
+        queue = deque([root])
+        while queue:
+            cur = queue.popleft()
+            if skip_flag_calls and isinstance(cur, ast.expr) and self._extract_flag_condition(cur) is not None:
+                continue
+            yield cur
+            queue.extend(ast.iter_child_nodes(cur))
+
+    def _extract_guard_symbols(
+        self, test: ast.expr, skip_flag_calls: bool = False
+    ) -> tuple[str, ...]:
         symbols: list[str] = []
-        for sub in ast.walk(test):
+        nodes = (
+            self._walk_expr(test, skip_flag_calls=True)
+            if skip_flag_calls
+            else ast.walk(test)
+        )
+        for sub in nodes:
             if isinstance(sub, ast.Name):
                 mapped = self.local_symbol_aliases.get(sub.id)
                 if mapped:
@@ -729,7 +1007,7 @@ class _FunctionBodyAnalyzer:
                     symbols.append(key)
         return tuple(dict.fromkeys(symbols))
 
-    def _infer_symbol_from_expr(self, expr: ast.expr | None) -> str | None:
+    def _infer_pure_symbol_read(self, expr: ast.expr | None) -> str | None:
         if expr is None:
             return None
         if isinstance(expr, ast.Subscript):
@@ -746,10 +1024,59 @@ class _FunctionBodyAnalyzer:
         return None
 
 
+def _merge_branch_context(
+    base: BranchContext, additions: list[tuple[str, bool]]
+) -> BranchContext | None:
+    mapping = dict(base)
+    for flag_name, flag_state in additions:
+        if flag_name in mapping and mapping[flag_name] is not flag_state:
+            return None
+        mapping[flag_name] = flag_state
+    return tuple(sorted(mapping.items()))
+
+
+def _simplify_branch_contexts(ctxs: list[BranchContext]) -> list[BranchContext]:
+    """Collapse complementary (F=True, F=False) branch pairs via Boolean resolution."""
+    unique: list[BranchContext] = list(dict.fromkeys(ctxs))
+    changed = True
+    while changed:
+        changed = False
+        ctx_set = set(unique)
+        for ctx in list(unique):
+            mapping = dict(ctx)
+            for flag_name, state in list(mapping.items()):
+                complement = tuple(
+                    sorted({**mapping, flag_name: not state}.items())
+                )
+                if complement in ctx_set:
+                    reduced = tuple(
+                        sorted((k, v) for k, v in mapping.items() if k != flag_name)
+                    )
+                    unique = [c for c in unique if c not in (ctx, complement)]
+                    if reduced not in unique:
+                        unique.append(reduced)
+                    changed = True
+                    break
+            if changed:
+                break
+    return unique
+
+
+def _primary_flag_pair(branch_ctx: BranchContext) -> tuple[str | None, bool | None]:
+    if len(branch_ctx) == 1:
+        return branch_ctx[0]
+    return (None, None)
+
+
 def _always_exits(statements: list[ast.stmt]) -> bool:
     if not statements:
         return False
-    return isinstance(statements[-1], (ast.Return, ast.Raise))
+    last = statements[-1]
+    if isinstance(last, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(last, ast.If) and last.body and last.orelse:
+        return _always_exits(last.body) and _always_exits(last.orelse)
+    return False
 
 
 def _classify_value_kind(node: ast.expr | None) -> str:
@@ -869,6 +1196,7 @@ def _evaluate_pair(
         flag_b=flag_b,
         reach_a=reach_a,
         reach_b=reach_b,
+        flag_direct_fns=flag_direct_fns,
         function_facts=function_facts,
         shared_var_index=shared_var_index,
         graph=graph,
@@ -958,6 +1286,7 @@ def _evaluate_pair(
         flag_b=flag_b,
         reach_a=reach_a,
         reach_b=reach_b,
+        flag_direct_fns=flag_direct_fns,
         direct_overlap=set(direct_overlap),
         shared_symbols=set(shared_symbols),
         s_state=s_state,
@@ -1085,11 +1414,13 @@ def _evaluate_shared_variables(
     flag_b: str,
     reach_a: set[str],
     reach_b: set[str],
+    flag_direct_fns: dict[str, set[str]],
     function_facts: dict[str, _FunctionFacts],
     shared_var_index: dict[str, set[str]],
     graph: nx.DiGraph,
     next_evidence_id: Any,
 ) -> tuple[int, list[str], list[RiskEvidence]]:
+    all_direct_fns = {fn_id for fns in flag_direct_fns.values() for fn_id in fns}
     graph_symbols = {
         sym
         for sym, fn_ids in shared_var_index.items()
@@ -1116,8 +1447,12 @@ def _evaluate_shared_variables(
     evidences: list[RiskEvidence] = []
 
     for sym in candidate_symbols:
-        events_a = _collect_symbol_events(sym, reach_a, function_facts)
-        events_b = _collect_symbol_events(sym, reach_b, function_facts)
+        events_a = _collect_symbol_events(
+            sym, reach_a, function_facts, flag_a, flag_b, all_direct_fns
+        )
+        events_b = _collect_symbol_events(
+            sym, reach_b, function_facts, flag_b, flag_a, all_direct_fns
+        )
         if not events_a or not events_b:
             continue
 
@@ -1157,16 +1492,42 @@ def _collect_symbol_events(
     symbol: str,
     fn_ids: set[str],
     function_facts: dict[str, _FunctionFacts],
+    target_flag: str,
+    other_flag: str,
+    all_direct_fns: set[str],
 ) -> list[tuple[str, _SymbolEvent]]:
     collected: list[tuple[str, _SymbolEvent]] = []
     for fn_id in sorted(fn_ids):
         facts = function_facts.get(fn_id)
         if not facts:
             continue
+        is_direct_fn = fn_id in all_direct_fns
         for ev in facts.symbol_events:
-            if ev.symbol == symbol:
-                collected.append((fn_id, ev))
+            if ev.symbol != symbol:
+                continue
+            ctx = dict(ev.branch_context)
+            # In a function that directly checks flags, events inside an unrelated flag's branch
+            # (i.e. neither unconditional nor mentioning target_flag) do not belong to target_flag.
+            if is_direct_fn and ctx and target_flag not in ctx:
+                continue
+            collected.append((fn_id, ev))
     return collected
+
+
+def _event_compatible_with_both_enabled(
+    ev: _SymbolEvent,
+    required_flag: str,
+    other_flag: str,
+    required_state: bool = True,
+) -> bool:
+    ctx = dict(ev.branch_context)
+    if ctx.get(required_flag) is not required_state:
+        return False
+    # If this branch explicitly requires other_flag=False (e.g. if A ... elif B ...),
+    # it cannot execute when both required_flag=True and other_flag=True.
+    if ctx.get(other_flag) is False:
+        return False
+    return True
 
 
 def _classify_symbol_conflict(
@@ -1184,17 +1545,26 @@ def _classify_symbol_conflict(
         false_writes = [
             (fn, e)
             for fn, e in evs_prod
-            if e.mode == "WRITE" and e.flag_name == f_prod and e.flag_state is False and e.value_kind == "non_none"
+            if e.mode == "WRITE"
+            and e.value_kind == "non_none"
+            and _event_compatible_with_both_enabled(e, f_prod, f_cons, required_state=False)
         ]
         true_writes = [
             (fn, e)
             for fn, e in evs_prod
-            if e.mode == "WRITE" and e.flag_name == f_prod and e.flag_state is True and e.value_kind == "non_none"
+            if e.mode == "WRITE"
+            and e.value_kind == "non_none"
+            and _event_compatible_with_both_enabled(e, f_prod, f_cons, required_state=True)
         ]
         cons_reads = [
             (fn, e)
             for fn, e in evs_cons
-            if e.mode == "READ" and (e.flag_name is None or (e.flag_name == f_cons and e.flag_state is True))
+            if e.mode == "READ"
+            and dict(e.branch_context).get(f_prod) is not False
+            and (
+                not e.branch_context
+                or _event_compatible_with_both_enabled(e, f_cons, f_prod, required_state=True)
+            )
         ]
         if false_writes and not true_writes and cons_reads:
             fn_id, anchor = false_writes[0]
@@ -1212,10 +1582,14 @@ def _classify_symbol_conflict(
 
     # Check flag-dependent WRITE_WRITE
     true_writes_a = [
-        (fn, e) for fn, e in events_a if e.mode == "WRITE" and e.flag_name == flag_a and e.flag_state is True
+        (fn, e)
+        for fn, e in events_a
+        if e.mode == "WRITE" and _event_compatible_with_both_enabled(e, flag_a, flag_b, True)
     ]
     true_writes_b = [
-        (fn, e) for fn, e in events_b if e.mode == "WRITE" and e.flag_name == flag_b and e.flag_state is True
+        (fn, e)
+        for fn, e in events_b
+        if e.mode == "WRITE" and _event_compatible_with_both_enabled(e, flag_b, flag_a, True)
     ]
     if true_writes_a and true_writes_b:
         fn_id, anchor = true_writes_a[0]
@@ -1234,13 +1608,19 @@ def _classify_symbol_conflict(
         (flag_b, events_b, flag_a, events_a),
     ):
         cond_writes = [
-            (fn, e) for fn, e in w_evs if e.mode == "WRITE" and e.flag_name == f_writer and e.flag_state is True
+            (fn, e)
+            for fn, e in w_evs
+            if e.mode == "WRITE" and _event_compatible_with_both_enabled(e, f_writer, f_reader, True)
         ]
         cond_reads = [
-            (fn, e) for fn, e in r_evs if e.mode == "READ" and e.flag_name == f_reader and e.flag_state is True
+            (fn, e)
+            for fn, e in r_evs
+            if e.mode == "READ" and _event_compatible_with_both_enabled(e, f_reader, f_writer, True)
         ]
         uncond_reads = [
-            (fn, e) for fn, e in r_evs if e.mode == "READ" and e.flag_name is None
+            (fn, e)
+            for fn, e in r_evs
+            if e.mode == "READ" and not e.branch_context
         ]
         if cond_writes and cond_reads:
             fn_id, anchor = cond_writes[0]
@@ -1272,6 +1652,7 @@ def _evaluate_exception_paths(
     flag_b: str,
     reach_a: set[str],
     reach_b: set[str],
+    flag_direct_fns: dict[str, set[str]],
     direct_overlap: set[str],
     shared_symbols: set[str],
     s_state: int,
@@ -1281,17 +1662,24 @@ def _evaluate_exception_paths(
     total_pts = 0
     labels: list[str] = []
     evidences: list[RiskEvidence] = []
+    all_direct_fns = {fn_id for fns in flag_direct_fns.values() for fn_id in fns}
 
-    for flag_owner, fn_ids in ((flag_a, reach_a), (flag_b, reach_b)):
+    for flag_owner, other_flag, fn_ids in (
+        (flag_a, flag_b, reach_a),
+        (flag_b, flag_a, reach_b),
+    ):
         for fn_id in sorted(fn_ids):
             facts = function_facts.get(fn_id)
             if not facts:
                 continue
+            is_direct_fn = fn_id in all_direct_fns
             for exc in facts.exception_events:
-                if exc.flag_name is not None and (
-                    exc.flag_name != flag_owner or exc.flag_state is not True
-                ):
+                ctx = dict(exc.branch_context)
+                if ctx.get(flag_owner) is False or ctx.get(other_flag) is False:
                     continue
+                if ctx:
+                    if flag_owner not in ctx and (is_direct_fn or other_flag not in ctx):
+                        continue
                 guarded_conflict = set(exc.guard_symbols) & shared_symbols
                 in_shared_fn = fn_id in direct_overlap
                 if guarded_conflict:

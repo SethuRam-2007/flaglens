@@ -1,0 +1,332 @@
+{
+  "sample_app": [
+    {
+      "pair_id": "NEW_ORDER_FLOW+NEW_PAYMENT",
+      "flags": [
+        "NEW_PAYMENT",
+        "NEW_ORDER_FLOW"
+      ],
+      "risk_score": 90,
+      "risk_level": "HIGH",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 30,
+        "conditional_path": 15,
+        "exception_path": 25
+      },
+      "shared_symbols": [
+        "payment_token"
+      ],
+      "reachable_exceptions": [
+        "RuntimeError: Payment token missing"
+      ]
+    },
+    {
+      "pair_id": "DISCOUNT_ENGINE+NEW_PAYMENT",
+      "flags": [
+        "NEW_PAYMENT",
+        "DISCOUNT_ENGINE"
+      ],
+      "risk_score": 20,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 10,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [
+        "total"
+      ],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "DISCOUNT_ENGINE+INVENTORY_SYNC",
+      "flags": [
+        "DISCOUNT_ENGINE",
+        "INVENTORY_SYNC"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "DISCOUNT_ENGINE+NEW_ORDER_FLOW",
+      "flags": [
+        "NEW_ORDER_FLOW",
+        "DISCOUNT_ENGINE"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "INVENTORY_SYNC+NEW_ORDER_FLOW",
+      "flags": [
+        "NEW_ORDER_FLOW",
+        "INVENTORY_SYNC"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "INVENTORY_SYNC+NEW_PAYMENT",
+      "flags": [
+        "NEW_PAYMENT",
+        "INVENTORY_SYNC"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    }
+  ],
+  "doc_processor": [
+    {
+      "pair_id": "OCR_FAST_PATH+STRICT_PII_REDACTION",
+      "flags": [
+        "OCR_FAST_PATH",
+        "STRICT_PII_REDACTION"
+      ],
+      "risk_score": 90,
+      "risk_level": "HIGH",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 30,
+        "conditional_path": 15,
+        "exception_path": 25
+      },
+      "shared_symbols": [
+        "extracted_text"
+      ],
+      "reachable_exceptions": [
+        "ValueError: Extracted text missing for PII redaction"
+      ]
+    },
+    {
+      "pair_id": "COMPRESS_ARCHIVE+OCR_FAST_PATH",
+      "flags": [
+        "OCR_FAST_PATH",
+        "COMPRESS_ARCHIVE"
+      ],
+      "risk_score": 65,
+      "risk_level": "MEDIUM",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 30,
+        "conditional_path": 15,
+        "exception_path": 0
+      },
+      "shared_symbols": [
+        "extracted_text"
+      ],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "COMPRESS_ARCHIVE+STRICT_PII_REDACTION",
+      "flags": [
+        "STRICT_PII_REDACTION",
+        "COMPRESS_ARCHIVE"
+      ],
+      "risk_score": 30,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 10,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "COMPRESS_ARCHIVE+ENABLE_WATERMARK",
+      "flags": [
+        "ENABLE_WATERMARK",
+        "COMPRESS_ARCHIVE"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "ENABLE_WATERMARK+OCR_FAST_PATH",
+      "flags": [
+        "OCR_FAST_PATH",
+        "ENABLE_WATERMARK"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "ENABLE_WATERMARK+STRICT_PII_REDACTION",
+      "flags": [
+        "STRICT_PII_REDACTION",
+        "ENABLE_WATERMARK"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    }
+  ],
+  "booking_service": [
+    {
+      "pair_id": "INSTANT_HOLD_RELEASE+REQUIRE_HOLD_TOKEN",
+      "flags": [
+        "INSTANT_HOLD_RELEASE",
+        "REQUIRE_HOLD_TOKEN"
+      ],
+      "risk_score": 90,
+      "risk_level": "HIGH",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 30,
+        "conditional_path": 15,
+        "exception_path": 25
+      },
+      "shared_symbols": [
+        "hold_id"
+      ],
+      "reachable_exceptions": [
+        "RuntimeError: Hold token required for confirmation"
+      ]
+    },
+    {
+      "pair_id": "DYNAMIC_PRICING+REQUIRE_HOLD_TOKEN",
+      "flags": [
+        "REQUIRE_HOLD_TOKEN",
+        "DYNAMIC_PRICING"
+      ],
+      "risk_score": 20,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 10,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [
+        "rate"
+      ],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "DYNAMIC_PRICING+INSTANT_HOLD_RELEASE",
+      "flags": [
+        "INSTANT_HOLD_RELEASE",
+        "DYNAMIC_PRICING"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "DYNAMIC_PRICING+SEND_SMS_RECEIPT",
+      "flags": [
+        "DYNAMIC_PRICING",
+        "SEND_SMS_RECEIPT"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "INSTANT_HOLD_RELEASE+SEND_SMS_RECEIPT",
+      "flags": [
+        "INSTANT_HOLD_RELEASE",
+        "SEND_SMS_RECEIPT"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "REQUIRE_HOLD_TOKEN+SEND_SMS_RECEIPT",
+      "flags": [
+        "REQUIRE_HOLD_TOKEN",
+        "SEND_SMS_RECEIPT"
+      ],
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    }
+  ]
+}
