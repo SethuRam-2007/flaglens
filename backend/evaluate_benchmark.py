@@ -136,7 +136,11 @@ def _compute_baseline_overlap(project_dir: Path, expected_flags: list[str]) -> d
     return preds
 
 
-def evaluate_all(write_outputs: bool = True) -> dict[str, Any]:
+def evaluate_all(
+    write_outputs: bool = True,
+    results_dir: Path | None = None,
+) -> dict[str, Any]:
+    target_results_dir = results_dir or RESULTS_DIR
     gt_payload = json.loads(GROUND_TRUTH_PATH.read_text(encoding="utf-8"))
     projects = gt_payload["projects"]
 
@@ -340,8 +344,8 @@ def evaluate_all(write_outputs: bool = True) -> dict[str, Any]:
     }
 
     if write_outputs:
-        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        (RESULTS_DIR / "benchmark_results.json").write_text(
+        target_results_dir.mkdir(parents=True, exist_ok=True)
+        (target_results_dir / "benchmark_results.json").write_text(
             json.dumps(results, indent=2), encoding="utf-8"
         )
         confusion_payload = {
@@ -352,11 +356,11 @@ def evaluate_all(write_outputs: bool = True) -> dict[str, Any]:
             }
             for split_name, data in splits_summary.items()
         }
-        (RESULTS_DIR / "confusion_matrix.json").write_text(
+        (target_results_dir / "confusion_matrix.json").write_text(
             json.dumps(confusion_payload, indent=2), encoding="utf-8"
         )
 
-        with (RESULTS_DIR / "pair_predictions.csv").open(
+        with (target_results_dir / "pair_predictions.csv").open(
             "w", newline="", encoding="utf-8"
         ) as fh:
             fieldnames = list(PairRecord.__dataclass_fields__.keys())
@@ -365,7 +369,7 @@ def evaluate_all(write_outputs: bool = True) -> dict[str, Any]:
             for row in all_pairs:
                 writer.writerow(asdict(row))
 
-        with (RESULTS_DIR / "summary_metrics.csv").open(
+        with (target_results_dir / "summary_metrics.csv").open(
             "w", newline="", encoding="utf-8"
         ) as fh:
             summary_fields = [

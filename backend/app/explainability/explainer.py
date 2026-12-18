@@ -126,6 +126,7 @@ def _build_explanation_item(
     shared_symbols = list(risk.get("shared_symbols", []))
     evidence_list = list(risk.get("evidence", []))
 
+    prec_evs = [item for item in evidence_list if item.get("signal_type") == "CONDITIONAL_PRECEDENCE"]
     sentences: list[str] = []
     if shared_symbols:
         sym_text = ", ".join(shared_symbols)
@@ -133,6 +134,11 @@ def _build_explanation_item(
             f"{flag_a} and {flag_b} were classified as {risk_level} risk "
             f"(score {risk_score}/100) because they interact through the shared variable "
             f"{sym_text}."
+        )
+    elif prec_evs:
+        sentences.append(
+            f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+            f"(heuristic score {risk_score}/100) due to mutually exclusive if/elif conditional precedence."
         )
     else:
         sentences.append(
@@ -168,6 +174,17 @@ def _build_explanation_item(
                 )
         elif sig == "SHARED_STATE":
             sentences.append(ev.get("summary", ""))
+        elif sig == "CONDITIONAL_PRECEDENCE":
+            loc = f"{ev.get('file_path')}:{ev.get('function_name')}:{ev.get('line_number')}"
+            sup_when = details.get("suppressed_when") or {}
+            cond_text = ", ".join(f"{k}={v}" for k, v in sup_when.items())
+            why = details.get("why_it_matters") or ""
+            conf = details.get("confidence", "LOW")
+            limitation = details.get("confidence_limitation") or ""
+            sentences.append(
+                f"[CONDITIONAL_PRECEDENCE | Confidence: {conf}] At {loc} (when {cond_text}): "
+                f"{ev.get('summary', '')} {why} {limitation}".strip()
+            )
 
     verification_status = "NOT_EXECUTED"
     test_status: str | None = None
