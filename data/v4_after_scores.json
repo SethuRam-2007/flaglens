@@ -1,0 +1,179 @@
+{
+  "analysis_time_ms": 80.32,
+  "flags": 5,
+  "graph_nodes": 28,
+  "graph_edges": 38,
+  "unsupported_constructs": [
+    "dispatcher.py: class inheritance (AuditHook) \u2014 inherited base methods are not resolved via MRO.",
+    "dispatcher.py: super() calls are not resolved statically.",
+    "dispatcher.py: dynamic dispatch/evaluation calls (getattr/eval/exec) cannot be resolved statically."
+  ],
+  "risks": [
+    {
+      "pair_id": "DEFER_TOKEN_INIT+STRICT_SESSION_CHECK",
+      "risk_score": 90,
+      "risk_level": "HIGH",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 30,
+        "conditional_path": 15,
+        "exception_path": 25
+      },
+      "shared_symbols": [
+        "CheckoutService.session_token"
+      ],
+      "reachable_exceptions": [
+        "RuntimeError: Session token missing"
+      ],
+      "affected_functions": [
+        "CheckoutService.confirm_payment",
+        "CheckoutService.process",
+        "CheckoutService.setup_session"
+      ]
+    },
+    {
+      "pair_id": "BACKUP_GATEWAY_V2+COMPACT_RECEIPT",
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "affected_functions": [
+        "run_checkout_flow"
+      ]
+    },
+    {
+      "pair_id": "BACKUP_GATEWAY_V2+DEFER_TOKEN_INIT",
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "affected_functions": [
+        "run_checkout_flow"
+      ]
+    },
+    {
+      "pair_id": "BACKUP_GATEWAY_V2+PRIMARY_GATEWAY_V2",
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "affected_functions": [
+        "run_checkout_flow"
+      ]
+    },
+    {
+      "pair_id": "BACKUP_GATEWAY_V2+STRICT_SESSION_CHECK",
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "affected_functions": [
+        "run_checkout_flow"
+      ]
+    },
+    {
+      "pair_id": "COMPACT_RECEIPT+DEFER_TOKEN_INIT",
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "affected_functions": [
+        "CheckoutService.process"
+      ]
+    },
+    {
+      "pair_id": "COMPACT_RECEIPT+PRIMARY_GATEWAY_V2",
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "affected_functions": [
+        "run_checkout_flow"
+      ]
+    },
+    {
+      "pair_id": "COMPACT_RECEIPT+STRICT_SESSION_CHECK",
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "affected_functions": [
+        "CheckoutService.process"
+      ]
+    },
+    {
+      "pair_id": "DEFER_TOKEN_INIT+PRIMARY_GATEWAY_V2",
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "affected_functions": [
+        "run_checkout_flow"
+      ]
+    },
+    {
+      "pair_id": "PRIMARY_GATEWAY_V2+STRICT_SESSION_CHECK",
+      "risk_score": 10,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 10,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": [],
+      "affected_functions": [
+        "run_checkout_flow"
+      ]
+    }
+  ]
+}

@@ -122,31 +122,76 @@ def _parse_python_files(source_dir, skip_syntax_errors=False):
 
 
 def _index_functions(parsed_files):
-    """Map each file to the function names defined at the top of that file."""
+    """Map each file to top-level functions and qualified Class.method names."""
     functions = {}
     for file_name, tree in parsed_files:
-        functions[file_name] = [
-            node.name
-            for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        ]
+        names = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.append(node.name)
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        names.append(f"{node.name}.{item.name}")
+        functions[file_name] = names
     return functions
+
+
+def _index_classes(parsed_files):
+    """Map each file -> {class_name: {method_name: method_kind}}."""
+    classes = {}
+    for file_name, tree in parsed_files:
+        file_classes = {}
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            methods = {}
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    methods[item.name] = _classify_method_kind(item)
+            file_classes[node.name] = methods
+        classes[file_name] = file_classes
+    return classes
+
+
+def _classify_method_kind(fn_node):
+    for dec in fn_node.decorator_list:
+        if isinstance(dec, ast.Name):
+            if dec.id == "staticmethod":
+                return "staticmethod"
+            if dec.id == "classmethod":
+                return "classmethod"
+    return "instance"
 
 
 def _add_files_and_functions(graph, parsed_files):
     for file_name, tree in parsed_files:
         graph.add_node(_file_id(file_name), kind="file", label=file_name)
         for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            function_id = _function_id(file_name, node.name)
-            graph.add_node(
-                function_id,
-                kind="function",
-                label=node.name,
-                file=file_name,
-            )
-            graph.add_edge(function_id, _file_id(file_name), relation="defined_in")
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                function_id = _function_id(file_name, node.name)
+                graph.add_node(
+                    function_id,
+                    kind="function",
+                    label=node.name,
+                    file=file_name,
+                )
+                graph.add_edge(function_id, _file_id(file_name), relation="defined_in")
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    qual_name = f"{node.name}.{item.name}"
+                    method_id = _function_id(file_name, qual_name)
+                    graph.add_node(
+                        method_id,
+                        kind="function",
+                        label=qual_name,
+                        file=file_name,
+                        class_name=node.name,
+                        method_kind=_classify_method_kind(item),
+                    )
+                    graph.add_edge(method_id, _file_id(file_name), relation="defined_in")
 
 
 def _add_flag_edges(graph, source_dir, skip_syntax_errors=False):
@@ -181,53 +226,109 @@ def _add_flag_edges(graph, source_dir, skip_syntax_errors=False):
 
 
 def _add_call_edges(graph, parsed_files, files, functions):
-    """Connect a function to the project functions it calls.
-
-    checkout() can call place_order() because checkout.py imports place_order
-    from orders.py. Builtins such as print() and round() are not in the
-    project, so they do not become arrows.
-    """
+    """Connect functions and class methods to project callables they statically invoke."""
     known_files = set(files)
     functions_by_file = {
         file_name: set(names) for file_name, names in functions.items()
     }
+    classes_by_file = _index_classes(parsed_files)
+
     for file_name, tree in parsed_files:
         aliases = _function_aliases(tree, file_name, known_files, functions_by_file)
+        class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
         modules = _module_aliases(tree, file_name, known_files)
+
         for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            caller_id = _function_id(file_name, node.name)
-            visitor = _CallVisitor(caller_id, aliases, modules, functions_by_file)
-            visitor.visit(node)
-            for callee_id in visitor.calls:
-                graph.add_edge(caller_id, callee_id, relation="calls")
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                caller_id = _function_id(file_name, node.name)
+                visitor = _CallVisitor(
+                    caller_id=caller_id,
+                    current_file=file_name,
+                    aliases=aliases,
+                    class_aliases=class_aliases,
+                    modules=modules,
+                    functions_by_file=functions_by_file,
+                    classes_by_file=classes_by_file,
+                )
+                visitor.visit(node)
+                for callee_id in visitor.calls:
+                    graph.add_edge(caller_id, callee_id, relation="calls")
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    qual_name = f"{node.name}.{item.name}"
+                    caller_id = _function_id(file_name, qual_name)
+                    method_kind = _classify_method_kind(item)
+                    receiver_name, receiver_kind = _method_receiver(item, method_kind)
+                    visitor = _CallVisitor(
+                        caller_id=caller_id,
+                        current_file=file_name,
+                        aliases=aliases,
+                        class_aliases=class_aliases,
+                        modules=modules,
+                        functions_by_file=functions_by_file,
+                        classes_by_file=classes_by_file,
+                        current_class=node.name,
+                        receiver_name=receiver_name,
+                        receiver_kind=receiver_kind,
+                    )
+                    visitor.visit(item)
+                    for callee_id in visitor.calls:
+                        graph.add_edge(caller_id, callee_id, relation="calls")
+
+
+def _method_receiver(fn_node, method_kind):
+    if method_kind == "staticmethod":
+        return None, None
+    args = fn_node.args.posonlyargs + fn_node.args.args
+    if not args:
+        return None, None
+    return args[0].arg, method_kind
 
 
 def _find_shared_variables(parsed_files):
-    """Return names that are used by at least two functions.
+    """Return names used by at least two functions or methods.
 
-    Two patterns count:
-
-    - A module variable, such as _stock, read by reset_inventory and
-      sync_inventory.
-    - A dictionary field, such as payment_token, written by one function
-      and read by another. A field is a string key in order["payment_token"],
-      in order.get("payment_token"), or in a dictionary assigned to a
-      variable. A quoted sentence that only mentions the name does not count.
+    Counts module variables, dictionary keys, and class-scoped instance/class
+    attributes (`ClassName.attr`) so attributes on different classes stay isolated.
     """
     users = {}
+    classes_by_file = _index_classes(parsed_files)
+    known_files = {file_name for file_name, _tree in parsed_files}
+
     for file_name, tree in parsed_files:
         module_names = _module_level_names(tree)
+        class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
         for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            collector = _NameUseCollector(module_names)
-            collector.visit(node)
-            for name in collector.names:
-                users.setdefault(name, []).append(
-                    {"name": node.name, "file": file_name}
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                collector = _NameUseCollector(
+                    module_names=module_names,
+                    class_aliases=class_aliases,
                 )
+                collector.visit(node)
+                for name in collector.names:
+                    users.setdefault(name, []).append(
+                        {"name": node.name, "file": file_name}
+                    )
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    qual_name = f"{node.name}.{item.name}"
+                    method_kind = _classify_method_kind(item)
+                    receiver_name, _kind = _method_receiver(item, method_kind)
+                    collector = _NameUseCollector(
+                        module_names=module_names,
+                        class_aliases=class_aliases,
+                        current_class=node.name,
+                        receiver_name=receiver_name,
+                    )
+                    collector.visit(item)
+                    for name in collector.names:
+                        users.setdefault(name, []).append(
+                            {"name": qual_name, "file": file_name}
+                        )
 
     shared = []
     for name in sorted(users):
@@ -236,6 +337,23 @@ def _find_shared_variables(parsed_files):
             continue
         shared.append({"name": name, "functions": functions})
     return shared
+
+
+def _class_aliases(tree, file_name, known_files, classes_by_file):
+    """Map local class names and imported classes to (file_name, class_name)."""
+    aliases = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        module_file = _resolve_import_from(file_name, node.module, node.level, known_files)
+        if module_file is None:
+            continue
+        for alias in node.names:
+            if alias.name in classes_by_file.get(module_file, {}):
+                aliases[alias.asname or alias.name] = (module_file, alias.name)
+    for class_name in classes_by_file.get(file_name, {}):
+        aliases[class_name] = (file_name, class_name)
+    return aliases
 
 
 def _function_aliases(tree, file_name, known_files, functions_by_file):
@@ -312,17 +430,33 @@ def _module_to_file(module_name, known_files):
 
 
 def collect_unsupported_constructs(source_dir):
-    """Report Python constructs not modeled by top-level AST function dependency analysis."""
+    """Report Python constructs not modeled statically (inheritance, super, dynamic dispatch)."""
     source_dir = Path(source_dir)
     parsed = _parse_python_files(source_dir, skip_syntax_errors=True)
     constructs = []
     for file_name, tree in parsed:
-        class_names = [
-            node.name for node in tree.body if isinstance(node, ast.ClassDef)
+        inherited = [
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.ClassDef)
+            and any(
+                not (isinstance(base, ast.Name) and base.id in {"object", "Exception"})
+                for base in node.bases
+            )
         ]
-        if class_names:
+        if inherited:
             constructs.append(
-                f"{file_name}: class definitions ({', '.join(class_names[:4])}) — method calls inside classes are not indexed as top-level graph functions."
+                f"{file_name}: class inheritance ({', '.join(inherited[:4])}) — inherited base methods are not resolved via MRO."
+            )
+        has_super = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "super"
+            for node in ast.walk(tree)
+        )
+        if has_super:
+            constructs.append(
+                f"{file_name}: super() calls are not resolved statically."
             )
         has_dynamic = any(
             isinstance(node, ast.Call)
@@ -420,13 +554,32 @@ def _file_id(file_name):
 
 
 class _CallVisitor(ast.NodeVisitor):
-    """Record project functions called directly inside one function."""
+    """Record project functions and class methods called statically inside one callable."""
 
-    def __init__(self, caller_id, aliases, modules, functions_by_file):
+    def __init__(
+        self,
+        caller_id,
+        current_file,
+        aliases,
+        class_aliases,
+        modules,
+        functions_by_file,
+        classes_by_file,
+        current_class=None,
+        receiver_name=None,
+        receiver_kind=None,
+    ):
         self.caller_id = caller_id
+        self.current_file = current_file
         self.aliases = aliases
+        self.class_aliases = class_aliases
         self.modules = modules
         self.functions_by_file = functions_by_file
+        self.classes_by_file = classes_by_file
+        self.current_class = current_class
+        self.receiver_name = receiver_name
+        self.receiver_kind = receiver_kind
+        self.local_instance_types = {}
         self.calls = []
         self._seen = set()
         self._depth = 0
@@ -436,6 +589,22 @@ class _CallVisitor(ast.NodeVisitor):
 
     def visit_AsyncFunctionDef(self, node):
         self._walk_function(node)
+
+    def visit_Assign(self, node):
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            inferred = self._infer_class_ref(node.value)
+            if inferred:
+                self.local_instance_types[node.targets[0].id] = inferred
+            else:
+                self.local_instance_types.pop(node.targets[0].id, None)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node):
+        if isinstance(node.target, ast.Name):
+            inferred = self._infer_class_ref(node.value) or self._class_from_annotation(node.annotation)
+            if inferred:
+                self.local_instance_types[node.target.id] = inferred
+        self.generic_visit(node)
 
     def visit_Call(self, node):
         callee_id = self._resolve(node.func)
@@ -447,8 +616,33 @@ class _CallVisitor(ast.NodeVisitor):
     def _walk_function(self, node):
         self._depth += 1
         if self._depth == 1:
+            for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                if arg.arg != self.receiver_name and arg.annotation is not None:
+                    inferred = self._class_from_annotation(arg.annotation)
+                    if inferred:
+                        self.local_instance_types[arg.arg] = inferred
             self.generic_visit(node)
         self._depth -= 1
+
+    def _class_from_annotation(self, ann):
+        if isinstance(ann, ast.Name):
+            return self.class_aliases.get(ann.id)
+        if isinstance(ann, ast.Attribute) and isinstance(ann.value, ast.Name):
+            mod_file = self.modules.get(ann.value.id)
+            if mod_file and ann.attr in self.classes_by_file.get(mod_file, {}):
+                return (mod_file, ann.attr)
+        return None
+
+    def _infer_class_ref(self, expr):
+        if not isinstance(expr, ast.Call):
+            return None
+        if isinstance(expr.func, ast.Name):
+            return self.class_aliases.get(expr.func.id)
+        if isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name):
+            mod_file = self.modules.get(expr.func.value.id)
+            if mod_file and expr.func.attr in self.classes_by_file.get(mod_file, {}):
+                return (mod_file, expr.func.attr)
+        return None
 
     def _resolve(self, func):
         if isinstance(func, ast.Name):
@@ -456,21 +650,73 @@ class _CallVisitor(ast.NodeVisitor):
             if target:
                 return _function_id(target[0], target[1])
             return None
-        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-            module_file = self.modules.get(func.value.id)
-            known = self.functions_by_file.get(module_file, set())
-            if module_file and func.attr in known:
-                return _function_id(module_file, func.attr)
+        if isinstance(func, ast.Attribute):
+            # mod.ClassName.method()
+            if (
+                isinstance(func.value, ast.Attribute)
+                and isinstance(func.value.value, ast.Name)
+            ):
+                mod_file = self.modules.get(func.value.value.id)
+                cls_name = func.value.attr
+                methods = self.classes_by_file.get(mod_file, {}).get(cls_name, {})
+                if mod_file and func.attr in methods:
+                    return _function_id(mod_file, f"{cls_name}.{func.attr}")
+                return None
+
+            if isinstance(func.value, ast.Name):
+                base = func.value.id
+                # self.method() or cls.method()
+                if self.current_class and base == self.receiver_name:
+                    methods = self.classes_by_file.get(self.current_file, {}).get(
+                        self.current_class, {}
+                    )
+                    if func.attr in methods:
+                        return _function_id(
+                            self.current_file, f"{self.current_class}.{func.attr}"
+                        )
+                    return None
+                # ClassName.method()
+                cls_ref = self.class_aliases.get(base)
+                if cls_ref:
+                    cls_file, cls_name = cls_ref
+                    methods = self.classes_by_file.get(cls_file, {}).get(cls_name, {})
+                    if func.attr in methods:
+                        return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                    return None
+                # local_instance.method()
+                inst_ref = self.local_instance_types.get(base)
+                if inst_ref:
+                    cls_file, cls_name = inst_ref
+                    methods = self.classes_by_file.get(cls_file, {}).get(cls_name, {})
+                    if func.attr in methods:
+                        return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                    return None
+                # module.func()
+                module_file = self.modules.get(base)
+                known = self.functions_by_file.get(module_file, set())
+                if module_file and func.attr in known:
+                    return _function_id(module_file, func.attr)
         return None
 
 
 class _NameUseCollector(ast.NodeVisitor):
-    """Collect module variables and dictionary fields used in one function."""
+    """Collect module variables, dict fields, and class-scoped instance attributes."""
 
-    def __init__(self, module_names):
+    def __init__(
+        self,
+        module_names,
+        class_aliases=None,
+        current_class=None,
+        receiver_name=None,
+    ):
         self.module_names = module_names
+        self.class_aliases = class_aliases or {}
+        self.current_class = current_class
+        self.receiver_name = receiver_name
+        self.local_instance_types = {}
         self.names = set()
         self._depth = 0
+        self._call_func_ids = set()
 
     def visit_FunctionDef(self, node):
         self._walk_function(node)
@@ -489,7 +735,18 @@ class _NameUseCollector(ast.NodeVisitor):
             self.names.add(key)
         self.generic_visit(node)
 
+    def visit_Attribute(self, node):
+        if id(node) not in self._call_func_ids and isinstance(node.value, ast.Name):
+            base = node.value.id
+            if self.current_class and base == self.receiver_name:
+                self.names.add(f"{self.current_class}.{node.attr}")
+            elif base in self.local_instance_types:
+                _cls_file, cls_name = self.local_instance_types[base]
+                self.names.add(f"{cls_name}.{node.attr}")
+        self.generic_visit(node)
+
     def visit_Call(self, node):
+        self._call_func_ids.add(id(node.func))
         if (
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "get"
@@ -501,6 +758,11 @@ class _NameUseCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Assign(self, node):
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
+                cls_ref = self.class_aliases.get(node.value.func.id)
+                if cls_ref:
+                    self.local_instance_types[node.targets[0].id] = cls_ref
         if isinstance(node.value, ast.Dict):
             for key in node.value.keys:
                 text = _string_constant(key)

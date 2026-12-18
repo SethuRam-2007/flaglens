@@ -247,13 +247,15 @@ def _flag_argument(call):
 
 
 class _FlagCheckVisitor(ast.NodeVisitor):
-    """Walk one file and record is_enabled(...) checks inside functions."""
+    """Walk one file and record is_enabled(...) checks inside functions and methods."""
 
     def __init__(self, file_name, known_flags):
         self.file_name = file_name
         self.known_flags = set(known_flags)
         self.aliases = {}
+        self._classes = []
         self._functions = []
+        self._in_function = False
         self._seen = set()
         self.usages = []
 
@@ -279,9 +281,24 @@ class _FlagCheckVisitor(ast.NodeVisitor):
                     self.aliases[local_name] = flag_name
         self.generic_visit(node)
 
-    def visit_FunctionDef(self, node):
-        self._functions.append(node.name)
+    def visit_ClassDef(self, node):
+        self._classes.append(node.name)
+        prev_in_fn = self._in_function
+        self._in_function = False
         self.generic_visit(node)
+        self._in_function = prev_in_fn
+        self._classes.pop()
+
+    def visit_FunctionDef(self, node):
+        if not self._in_function and self._classes:
+            qual_name = f"{'.'.join(self._classes)}.{node.name}"
+        else:
+            qual_name = node.name
+        self._functions.append(qual_name)
+        prev_in_fn = self._in_function
+        self._in_function = True
+        self.generic_visit(node)
+        self._in_function = prev_in_fn
         self._functions.pop()
 
     def visit_AsyncFunctionDef(self, node):

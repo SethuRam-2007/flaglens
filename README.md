@@ -1,4 +1,4 @@
-# FlagLens v2: Feature Flag Interaction Analyzer
+# FlagLens v4: Class-Aware Feature Flag Interaction Analyzer
 
 FlagLens discovers feature flags from Python source code via static AST parsing, builds a NetworkX dependency graph across flags, functions, files, and shared state, computes explainable heuristic interaction risk scores, and generates evidence-backed explanations.
 
@@ -74,6 +74,10 @@ python backend/test_risks.py
 python backend/test_explainability.py
 python backend/test_integration.py
 
+# Backend v3 branch-aware & v4 class-aware risk tests
+python backend/test_v3_branch_aware_risks.py
+python backend/test_v4_class_aware.py
+
 # Backend v2 upload, security, isolation, and independent evaluation tests
 python backend/test_v2_upload_and_isolation.py
 ```
@@ -109,14 +113,33 @@ Evaluated on two independent Python projects under `test_fixtures/` without modi
 
 - **Why v3 Fixed the False Positive**: `detector.py` now tracks canonical `BranchContext` stacks (including `if/elif/else`, early returns, nested `if`, and compound `and` conditions), defers hoisted local variable reads (`x = doc.get("k")`) to the branch contexts that actually consume them with Boolean resolution (`_simplify_branch_contexts`), collapses flag-invariant writes, and filters branch-gated callees inside multi-flag functions.
 - **Observed Unsupported Patterns / False Negatives**:
-  - `booking_service`: `availability.py` defines `class CalendarAdapter` with `os.getenv("LEGACY_CALENDAR_SYNC")`; FlagLens properly flagged both the unsupported `getenv(...)` pattern and the class definition in warnings/limitations, while not modeling class methods or env-var flags in the dependency graph.
+  - `booking_service`: `availability.py` defines `class CalendarAdapter` with `os.getenv("LEGACY_CALENDAR_SYNC")`; FlagLens flags the unsupported `getenv(...)` pattern while modeling `CalendarAdapter`'s methods statically.
+
+### Class-Aware OOP Evaluation (v4 Baseline vs v4 Class-Aware)
+
+Evaluated on `test_fixtures/oop_services` (5 files, 123 lines, 3,651 B; 5 flags, 10 pairs, 28 nodes / 38 edges, ~106 ms total analysis time) plus synthetic OOP edge-case suites in `backend/test_v4_class_aware.py`:
+
+| Pattern / Flag Pair | Before v4 Detector | After v4 Detector | Ground Truth |
+| --- | --- | --- | --- |
+| `DEFER_TOKEN_INIT + STRICT_SESSION_CHECK` (`CheckoutService.setup_session` / `confirm_payment` sharing `CheckoutService.session_token` via `CheckoutService.process`) | 0 (LOW) *(False Negative)* | **90 (HIGH)** | True Positive (flag-dependent init + guarded `RuntimeError`) |
+| `COMPACT_RECEIPT + DEFER_TOKEN_INIT` (independent flags in same class `CheckoutService`) | 0 (LOW) | **10 (LOW)** | True Negative (same-class isolation preserved) |
+| `PRIMARY_GATEWAY_V2 + BACKUP_GATEWAY_V2` (`PrimaryAdapter.execute` vs `BackupAdapter.execute`, isolated `self.token`) | 0 (LOW) | **10 (LOW)** | True Negative (same method/attr names in separate classes isolated) |
+| `@classmethod` (`cls.prepare`, `cls.verify`) + `@staticmethod` (`cls.normalize`) interaction (`SKIP_CLS_SECRET + ENFORCE_CLS_SECRET`) | Not modeled | **HIGH** | True Positive |
+| Intra-method disjoint `self.alpha_channel` vs `self.beta_format` (`ALPHA_ROUTE + BETA_LAYOUT`) | 40 (MEDIUM) *(False Positive via intra-fn return read)* | **LOW** | True Negative (`WRITE_READ_UNCONDITIONAL` scoped cross-function) |
+| `AuditHook(BaseHook)` / `super()` / `getattr(self, ...)` in `dispatcher.py` | Flagged as unsupported | Flagged as unsupported, **0** fabricated call edges | Correctly excluded unsupported constructs |
+
+- **Newly Supported OOP Patterns (v4)**:
+  - Qualified class/instance/static/class method discovery (`ClassName.method_name`).
+  - Statically resolvable method calls (`self.method()`, `cls.method()`, `ClassName.method()`, `mod.ClassName.method()`, annotated/locally instantiated `var.method()`).
+  - Class-scoped instance and class attribute state tracking (`ClassName.attr`) with branch-aware reads, writes, conditional omission, deferred local reads, and exception guards.
 
 ---
 
 ## Remaining Limitations
 
-- Only `is_enabled(...)` feature-flag checks and top-level Python functions/async functions are modeled statically; class methods, decorators, dynamic dispatch (`getattr`/`eval`), and third-party flag SDKs are not resolved.
-- Shared-state tracking models module-level variables and dictionary string keys (`d["k"]`, `d.get("k")`, `del d["k"]`, dict returns), not object attributes (`obj.attr`) or inter-procedural pointer aliasing.
+- Only `is_enabled(...)` feature-flag checks, top-level functions/async functions, and direct methods inside top-level classes (`self`/`cls`/`ClassName`/local-typed instances) are modeled statically.
+- Inheritance / MRO resolution (`BaseClass` method lookup, `super()`), dynamic dispatch (`getattr(...)`, `eval(...)`, `exec(...)`), nested classes, decorators altering control flow, and third-party flag SDKs are not resolved statically and are reported in warnings/limitations where detected.
+- Shared-state tracking scopes attributes by class (`ClassName.attr`) rather than distinguishing separate object instances of the same class (`a = Foo(); b = Foo()`), and models module-level variables and string dictionary keys (`d["k"]`, `d.get("k")`, `del d["k"]`).
 - Compound `or` flag conditions (`is_enabled(A) or is_enabled(B)`) and loop-carried flag mutations are not modeled precisely.
 - Risk scores (`0–100`) are static heuristic rankings, not proven probabilities of failure; a `LOW` score does not guarantee runtime safety.
 - Uploaded projects do not run generated tests or execute runtime verification (`Runtime Verification: Not Executed`).

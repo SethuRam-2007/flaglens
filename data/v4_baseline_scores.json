@@ -1,0 +1,244 @@
+{
+  "flags": [
+    {
+      "flag": "DEFER_TOKEN_INIT",
+      "file": "checkout_service.py",
+      "fn": "CheckoutService.setup_session",
+      "line": 13
+    },
+    {
+      "flag": "STRICT_SESSION_CHECK",
+      "file": "checkout_service.py",
+      "fn": "CheckoutService.confirm_payment",
+      "line": 19
+    },
+    {
+      "flag": "COMPACT_RECEIPT",
+      "file": "checkout_service.py",
+      "fn": "CheckoutService.build_receipt",
+      "line": 25
+    },
+    {
+      "flag": "PRIMARY_GATEWAY_V2",
+      "file": "gateways.py",
+      "fn": "PrimaryAdapter.execute",
+      "line": 17
+    },
+    {
+      "flag": "BACKUP_GATEWAY_V2",
+      "file": "gateways.py",
+      "fn": "BackupAdapter.execute",
+      "line": 35
+    }
+  ],
+  "graph_nodes": 28,
+  "graph_edges": 38,
+  "shared_variables": [
+    {
+      "name": "BackupAdapter.token",
+      "functions": [
+        {
+          "name": "BackupAdapter.__init__",
+          "file": "gateways.py"
+        },
+        {
+          "name": "BackupAdapter.execute",
+          "file": "gateways.py"
+        }
+      ]
+    },
+    {
+      "name": "CheckoutService.deferred_order",
+      "functions": [
+        {
+          "name": "CheckoutService.__init__",
+          "file": "checkout_service.py"
+        },
+        {
+          "name": "CheckoutService.setup_session",
+          "file": "checkout_service.py"
+        }
+      ]
+    },
+    {
+      "name": "CheckoutService.receipt_format",
+      "functions": [
+        {
+          "name": "CheckoutService.__init__",
+          "file": "checkout_service.py"
+        },
+        {
+          "name": "CheckoutService.build_receipt",
+          "file": "checkout_service.py"
+        }
+      ]
+    },
+    {
+      "name": "CheckoutService.session_token",
+      "functions": [
+        {
+          "name": "CheckoutService.__init__",
+          "file": "checkout_service.py"
+        },
+        {
+          "name": "CheckoutService.confirm_payment",
+          "file": "checkout_service.py"
+        },
+        {
+          "name": "CheckoutService.setup_session",
+          "file": "checkout_service.py"
+        }
+      ]
+    },
+    {
+      "name": "PrimaryAdapter.token",
+      "functions": [
+        {
+          "name": "PrimaryAdapter.__init__",
+          "file": "gateways.py"
+        },
+        {
+          "name": "PrimaryAdapter.execute",
+          "file": "gateways.py"
+        }
+      ]
+    }
+  ],
+  "unsupported_constructs": [
+    "dispatcher.py: class inheritance (AuditHook) \u2014 inherited base methods are not resolved via MRO.",
+    "dispatcher.py: super() calls are not resolved statically.",
+    "dispatcher.py: dynamic dispatch/evaluation calls (getattr/eval/exec) cannot be resolved statically."
+  ],
+  "risks": [
+    {
+      "pair_id": "BACKUP_GATEWAY_V2+COMPACT_RECEIPT",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "BACKUP_GATEWAY_V2+DEFER_TOKEN_INIT",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "BACKUP_GATEWAY_V2+PRIMARY_GATEWAY_V2",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "BACKUP_GATEWAY_V2+STRICT_SESSION_CHECK",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "COMPACT_RECEIPT+DEFER_TOKEN_INIT",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "COMPACT_RECEIPT+PRIMARY_GATEWAY_V2",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "COMPACT_RECEIPT+STRICT_SESSION_CHECK",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "DEFER_TOKEN_INIT+PRIMARY_GATEWAY_V2",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "DEFER_TOKEN_INIT+STRICT_SESSION_CHECK",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    },
+    {
+      "pair_id": "PRIMARY_GATEWAY_V2+STRICT_SESSION_CHECK",
+      "risk_score": 0,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 0,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "shared_symbols": [],
+      "reachable_exceptions": []
+    }
+  ]
+}

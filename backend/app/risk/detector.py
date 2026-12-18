@@ -11,7 +11,14 @@ from typing import Any
 
 import networkx as nx
 
-from app.dependencies.analyzer import build_graph
+from app.dependencies.analyzer import (
+    _class_aliases,
+    _classify_method_kind,
+    _index_classes,
+    _method_receiver,
+    _module_aliases,
+    build_graph,
+)
 from app.discovery.scanner import discover_flags
 from app.risk.models import RiskEvidence, RiskInteraction, RiskReport
 
@@ -82,7 +89,7 @@ class _FunctionFacts:
 DEFAULT_RISK_LIMITATIONS = [
     "Risk scores (0-100) are static heuristic rankings, not proven probabilities of runtime failure.",
     "A LOW risk score does not guarantee that enabling a flag combination is safe at runtime.",
-    "Only explicit is_enabled(...) checks and top-level Python functions are modeled statically.",
+    "Only explicit is_enabled(...) checks, top-level functions, and statically resolvable class/instance/static methods are modeled; dynamic dispatch and inherited MRO methods are not resolved.",
 ]
 
 
@@ -408,30 +415,75 @@ def _analyze_functions(
     module_names_by_file = {
         file_name: _module_level_names(tree) for file_name, tree in parsed_files
     }
+    known_files = {file_name for file_name, _ in parsed_files}
+    classes_by_file = _index_classes(parsed_files)
     call_targets_by_fn: dict[str, dict[str, str]] = {}
+    call_target_ids_by_fn: dict[str, set[str]] = {}
     for source, target, attrs in graph.edges(data=True):
         if attrs.get("relation") == "calls":
             callee_label = graph.nodes[target].get("label", "")
             call_targets_by_fn.setdefault(source, {})[callee_label] = target
+            call_target_ids_by_fn.setdefault(source, set()).add(target)
 
     facts: dict[str, _FunctionFacts] = {}
     for file_name, tree in parsed_files:
         aliases = flag_aliases_by_file.get(file_name, {})
         module_names = module_names_by_file.get(file_name, set())
+        class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
+        module_aliases = _module_aliases(tree, file_name, known_files)
+
+        specs: list[
+            tuple[
+                str,
+                str,
+                ast.FunctionDef | ast.AsyncFunctionDef,
+                str | None,
+                str | None,
+            ]
+        ] = []
         for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            fn_id = f"function:{file_name}:{node.name}"
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                specs.append(
+                    (f"function:{file_name}:{node.name}", node.name, node, None, None)
+                )
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        method_kind = _classify_method_kind(item)
+                        receiver_info = _method_receiver(item, method_kind)
+                        receiver = (
+                            receiver_info[0]
+                            if isinstance(receiver_info, tuple)
+                            else receiver_info
+                        )
+                        qual_name = f"{node.name}.{item.name}"
+                        specs.append(
+                            (
+                                f"function:{file_name}:{qual_name}",
+                                qual_name,
+                                item,
+                                node.name,
+                                receiver,
+                            )
+                        )
+
+        for fn_id, fn_label, fn_node, class_name, receiver_name in specs:
             analyzer = _FunctionBodyAnalyzer(
                 function_id=fn_id,
                 file_name=file_name,
-                function_name=node.name,
+                function_name=fn_label,
                 known_flags=known_flags,
                 flag_aliases=aliases,
                 module_names=module_names,
                 call_targets=call_targets_by_fn.get(fn_id, {}),
+                class_name=class_name,
+                receiver_name=receiver_name,
+                classes_by_file=classes_by_file,
+                class_aliases=class_aliases,
+                module_aliases=module_aliases,
+                call_target_ids=call_target_ids_by_fn.get(fn_id, set()),
             )
-            analyzer.analyze(node)
+            analyzer.analyze(fn_node)
             facts[fn_id] = analyzer.result()
     return facts
 
@@ -462,6 +514,12 @@ class _FunctionBodyAnalyzer:
         flag_aliases: dict[str, str],
         module_names: set[str],
         call_targets: dict[str, str],
+        class_name: str | None = None,
+        receiver_name: str | None = None,
+        classes_by_file: dict[str, set[str]] | None = None,
+        class_aliases: dict[str, tuple[str, str]] | None = None,
+        module_aliases: dict[str, str] | None = None,
+        call_target_ids: set[str] | None = None,
     ) -> None:
         self.function_id = function_id
         self.file_name = file_name
@@ -470,8 +528,15 @@ class _FunctionBodyAnalyzer:
         self.flag_aliases = flag_aliases
         self.module_names = module_names
         self.call_targets = call_targets
+        self.call_target_ids = call_target_ids or set(call_targets.values())
+        self.class_name = class_name
+        self.receiver_name = receiver_name
+        self.classes_by_file = classes_by_file or {}
+        self.class_aliases = class_aliases or {}
+        self.module_aliases = module_aliases or {}
 
         self.local_symbol_aliases: dict[str, str] = {}
+        self.local_instance_types: dict[str, tuple[str, str]] = {}
         self._pending_local_reads: dict[str, tuple[str, int, BranchContext]] = {}
         self._local_read_uses: dict[str, list[tuple[int, BranchContext]]] = {}
         self.call_order: list[tuple[int, str]] = []
@@ -480,6 +545,12 @@ class _FunctionBodyAnalyzer:
         self.exception_events: list[_ExceptionEvent] = []
 
     def analyze(self, fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        all_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args) + list(fn_node.args.kwonlyargs)
+        for arg in all_args:
+            if arg.annotation is not None:
+                inferred = self._infer_class_ref(arg.annotation)
+                if inferred is not None:
+                    self.local_instance_types[arg.arg] = inferred
         self._walk_block(fn_node.body, branch_ctx=(), guards=[])
         self._flush_all_pending_local_reads()
         self._collapse_invariant_writes()
@@ -646,6 +717,32 @@ class _FunctionBodyAnalyzer:
                     aliased = self._infer_pure_symbol_read(value)
                     if aliased:
                         self.local_symbol_aliases[target.id] = aliased
+                    inferred_cls = (
+                        self._infer_class_ref(stmt.annotation)
+                        if isinstance(stmt, ast.AnnAssign) and stmt.annotation is not None
+                        else None
+                    )
+                    if inferred_cls is None and isinstance(value, ast.Call):
+                        inferred_cls = self._infer_class_ref(value.func)
+                    if inferred_cls is not None:
+                        self.local_instance_types[target.id] = inferred_cls
+                    else:
+                        self.local_instance_types.pop(target.id, None)
+            elif isinstance(target, ast.Attribute):
+                attr_sym = self._resolve_attr_symbol(target)
+                if attr_sym:
+                    self._emit_symbol_event(
+                        symbol=attr_sym,
+                        mode="WRITE",
+                        line_number=stmt.lineno,
+                        branch_ctx=branch_ctx,
+                        value_kind=val_kind,
+                    )
+                if not (
+                    isinstance(target.value, ast.Name)
+                    and target.value.id == self.receiver_name
+                ):
+                    self._scan_expr(target.value, branch_ctx)
             elif isinstance(target, ast.Subscript):
                 key = _string_constant(target.slice)
                 if key:
@@ -699,6 +796,21 @@ class _FunctionBodyAnalyzer:
                         value_kind="none",
                     )
                 self._scan_expr(target.value, branch_ctx)
+            elif isinstance(target, ast.Attribute):
+                attr_sym = self._resolve_attr_symbol(target)
+                if attr_sym:
+                    self._emit_symbol_event(
+                        symbol=attr_sym,
+                        mode="WRITE",
+                        line_number=stmt.lineno,
+                        branch_ctx=branch_ctx,
+                        value_kind="none",
+                    )
+                if not (
+                    isinstance(target.value, ast.Name)
+                    and target.value.id == self.receiver_name
+                ):
+                    self._scan_expr(target.value, branch_ctx)
 
     def _scan_value_expr(
         self,
@@ -727,18 +839,23 @@ class _FunctionBodyAnalyzer:
         branch_ctx: BranchContext,
         skip_flag_calls: bool = False,
     ) -> None:
-        nodes = (
+        nodes = list(
             self._walk_expr(node, skip_flag_calls=skip_flag_calls)
             if skip_flag_calls
             else ast.walk(node)
         )
+        call_func_ids = {
+            id(sub.func)
+            for sub in nodes
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+        }
         for sub in nodes:
             if isinstance(sub, ast.Call):
                 callee_name = _call_name(sub.func)
                 if skip_flag_calls and callee_name == "is_enabled":
                     continue
-                if callee_name and callee_name in self.call_targets:
-                    target_id = self.call_targets[callee_name]
+                target_id = self._resolve_call_target(sub.func)
+                if target_id:
                     self.call_order.append((sub.lineno, target_id))
                     self.call_events.append(
                         _CallEvent(
@@ -761,6 +878,18 @@ class _FunctionBodyAnalyzer:
                             branch_ctx=branch_ctx,
                             value_kind="unknown",
                         )
+            elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
+                if id(sub) in call_func_ids:
+                    continue
+                attr_sym = self._resolve_attr_symbol(sub)
+                if attr_sym:
+                    self._emit_symbol_event(
+                        symbol=attr_sym,
+                        mode="READ",
+                        line_number=sub.lineno,
+                        branch_ctx=branch_ctx,
+                        value_kind="unknown",
+                    )
             elif isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Load):
                 key = _string_constant(sub.slice)
                 if key:
@@ -980,11 +1109,16 @@ class _FunctionBodyAnalyzer:
         self, test: ast.expr, skip_flag_calls: bool = False
     ) -> tuple[str, ...]:
         symbols: list[str] = []
-        nodes = (
+        nodes = list(
             self._walk_expr(test, skip_flag_calls=True)
             if skip_flag_calls
             else ast.walk(test)
         )
+        call_func_ids = {
+            id(sub.func)
+            for sub in nodes
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+        }
         for sub in nodes:
             if isinstance(sub, ast.Name):
                 mapped = self.local_symbol_aliases.get(sub.id)
@@ -992,6 +1126,10 @@ class _FunctionBodyAnalyzer:
                     symbols.append(mapped)
                 elif sub.id in self.module_names:
                     symbols.append(sub.id)
+            elif isinstance(sub, ast.Attribute) and id(sub) not in call_func_ids:
+                attr_sym = self._resolve_attr_symbol(sub)
+                if attr_sym:
+                    symbols.append(attr_sym)
             elif isinstance(sub, ast.Subscript):
                 key = _string_constant(sub.slice)
                 if key:
@@ -1019,9 +1157,77 @@ class _FunctionBodyAnalyzer:
             and expr.args
         ):
             return _string_constant(expr.args[0])
+        if isinstance(expr, ast.Attribute):
+            return self._resolve_attr_symbol(expr)
         if isinstance(expr, ast.Name) and expr.id in self.module_names:
             return expr.id
         return None
+
+    def _infer_class_ref(self, expr: ast.expr) -> tuple[str, str] | None:
+        if isinstance(expr, ast.Name) and expr.id in self.class_aliases:
+            return self.class_aliases[expr.id]
+        if (
+            isinstance(expr, ast.Attribute)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in self.module_aliases
+        ):
+            mod_file = self.module_aliases[expr.value.id]
+            if expr.attr in self.classes_by_file.get(mod_file, set()):
+                return (mod_file, expr.attr)
+        return None
+
+    def _resolve_attr_symbol(self, node: ast.Attribute) -> str | None:
+        target = node.value
+        if isinstance(target, ast.Name):
+            if self.class_name and self.receiver_name and target.id == self.receiver_name:
+                return f"{self.class_name}.{node.attr}"
+            if target.id in self.local_instance_types:
+                _, cls_name = self.local_instance_types[target.id]
+                return f"{cls_name}.{node.attr}"
+            if target.id in self.class_aliases:
+                _, cls_name = self.class_aliases[target.id]
+                return f"{cls_name}.{node.attr}"
+        cls_ref = self._infer_class_ref(target)
+        if cls_ref is not None:
+            return f"{cls_ref[1]}.{node.attr}"
+        return None
+
+    def _resolve_call_target(self, func: ast.expr) -> str | None:
+        if isinstance(func, ast.Name):
+            if func.id in self.call_targets:
+                return self.call_targets[func.id]
+            if func.id in self.class_aliases:
+                owner_file, cls_name = self.class_aliases[func.id]
+                return self._match_callee(owner_file, f"{cls_name}.__init__")
+            return None
+
+        if not isinstance(func, ast.Attribute):
+            return None
+
+        obj = func.value
+        if isinstance(obj, ast.Name):
+            if self.class_name and self.receiver_name and obj.id == self.receiver_name:
+                return self._match_callee(self.file_name, f"{self.class_name}.{func.attr}")
+            if obj.id in self.local_instance_types:
+                owner_file, cls_name = self.local_instance_types[obj.id]
+                return self._match_callee(owner_file, f"{cls_name}.{func.attr}")
+            if obj.id in self.module_aliases:
+                owner_file = self.module_aliases[obj.id]
+                if func.attr in self.classes_by_file.get(owner_file, set()):
+                    return self._match_callee(owner_file, f"{func.attr}.__init__")
+                return self._match_callee(owner_file, func.attr)
+
+        cls_ref = self._infer_class_ref(obj)
+        if cls_ref is not None:
+            owner_file, cls_name = cls_ref
+            return self._match_callee(owner_file, f"{cls_name}.{func.attr}")
+        return None
+
+    def _match_callee(self, owner_file: str, label: str) -> str | None:
+        candidate = f"function:{owner_file}:{label}"
+        if candidate in self.call_target_ids:
+            return candidate
+        return self.call_targets.get(label)
 
 
 def _merge_branch_context(
@@ -1632,7 +1838,12 @@ def _classify_symbol_conflict(
                 anchor,
                 f"{f_writer} mutates '{anchor.symbol}' while {f_reader}'s enabled branch reads it.",
             )
-        if cond_writes and uncond_reads:
+        cross_fn_uncond_reads = [
+            (fn_r, e_r)
+            for fn_r, e_r in uncond_reads
+            if any(fn_r != fn_w for fn_w, _ in cond_writes)
+        ]
+        if cond_writes and cross_fn_uncond_reads:
             fn_id, anchor = cond_writes[0]
             return (
                 "WRITE_READ_UNCONDITIONAL",
