@@ -7,3 +7,4 @@ workspaces/
 uploads/
 *.zip
 .env
+flaglens-reports/

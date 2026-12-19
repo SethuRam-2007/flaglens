@@ -349,7 +349,7 @@ def check_v5_immutability_and_blind_v6_evaluation() -> None:
         actual_sha = sha256((PROJECT_ROOT / rel_path).read_bytes()).hexdigest().upper()
         assert actual_sha == expected_sha, f"v5 artifact mutated: {rel_path}"
 
-    res = run_v6_evaluation(write_summary=True)
+    res = run_v6_evaluation(write_summary=False)
     # Re-verify hashes AFTER running evaluation
     for rel_path, expected_sha in PROTECTED_V5_HASHES.items():
         actual_sha = sha256((PROJECT_ROOT / rel_path).read_bytes()).hexdigest().upper()

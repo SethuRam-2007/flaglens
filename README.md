@@ -1,4 +1,4 @@
-# FlagLens v5: Feature Flag Interaction Analyzer & Benchmark Suite
+# FlagLens v7: Feature Flag Interaction Analyzer, Benchmark & CI/CD Gate
 
 FlagLens discovers feature flags from Python source code via static AST parsing, builds a NetworkX dependency graph across flags, functions, files, and shared state, computes explainable heuristic interaction risk scores, and generates evidence-backed explanations.
 
@@ -78,9 +78,16 @@ python backend/test_integration.py
 python backend/test_v3_branch_aware_risks.py
 python backend/test_v4_class_aware.py
 
-# Backend v5 independent benchmark evaluation & tests
-python backend/evaluate_benchmark.py
+# Backend v5 & v6 evaluation and risk accuracy tests
+python backend/evaluate_v6.py
 python backend/test_v5_benchmark.py
+python backend/test_v6_risk_accuracy.py
+
+# Backend v7 CI/CD CLI, quality gate, and workflow tests
+python backend/test_v7_ci.py
+
+# Run static CI/CD quality gate locally (informational default)
+python backend/flaglens_ci.py --project sample_app --output-dir flaglens-reports --fail-on none --format both
 
 # Backend v2 upload, security, isolation, and independent evaluation tests
 python backend/test_v2_upload_and_isolation.py
@@ -153,6 +160,27 @@ A reproducible evaluation framework separates the 4 development projects (`28` p
 | `combined` | Function-Overlap Baseline | 86 | 11 | 75 | 0 | 0 | 0.1279 | 1.0000 | 0.2268 | 1.0000 | — |
 
 See [`benchmark/GROUND_TRUTH.md`](benchmark/GROUND_TRUTH.md) and [`benchmark/RESEARCH_REPORT.md`](benchmark/RESEARCH_REPORT.md) for confusion matrices, root-cause error analysis (nested conditional self-conflict, `if/elif` shadowing FN, defensive guards, unsupported SDK patterns, and 3-flag interactions), and threats to validity.
+
+### v6 Risk Accuracy Improvements & Blind Evaluation
+
+FlagLens v6 resolves nested conditional self-conflicts (`event_id` + `branch_path` attribution), recognizes non-raising defensive presence guards (`if val:`, `is not None`, `in dict`, `.get()`), and surfaces `if/elif` suppression via `CONDITIONAL_PRECEDENCE` evidence while keeping historical v5 benchmark files untouched:
+
+- **v5 Held-Out Diagnostic (`58` pairs)**: F1 improved from `0.6667` (v5) to **`0.8750`** (`TP=7, FP=2, TN=49, FN=0`, FPR `0.0980` → **`0.0392`**).
+- **Blind Independent v6 Set (`benchmark/v6_independent/`, `56` pairs, avg `18.93 ms`)**: **`1.0000` F1** (`TP=4, FP=0, TN=52, FN=0`) vs. Function-Overlap Baseline (`0.1667` F1, `40` FPs).
+
+See [`benchmark/V6_EVALUATION_REPORT.md`](benchmark/V6_EVALUATION_REPORT.md) and [`benchmark/results/v6_evaluation_summary.json`](benchmark/results/v6_evaluation_summary.json).
+
+---
+
+## GitHub Actions CI/CD Integration (v7)
+
+FlagLens provides a static-only CI/CD CLI ([`backend/flaglens_ci.py`](backend/flaglens_ci.py)) and GitHub Actions workflow ([`.github/workflows/flaglens-ci.yml`](.github/workflows/flaglens-ci.yml)) running on `ubuntu-latest` (Python 3.12, minimum `contents: read` permissions):
+
+- Runs all 13 trusted backend regression suites (`test_*.py`) on pushes/PRs to `main` or manual `workflow_dispatch`.
+- Executes `flaglens_ci.py` strictly via AST static inspection without running analyzed target code, producing `flaglens-report.json` and `flaglens-report.md` (uploaded as `flaglens-ci-reports` artifacts for 30 days).
+- Defaults to informational mode (`--fail-on none`, exit `0`) because static scores are heuristics; opt-in `--fail-on medium` or `--fail-on high` returns exit code `2` when triggered (exit code `1` for analyzer/input errors).
+
+See [`docs/CI_CD_INTEGRATION.md`](docs/CI_CD_INTEGRATION.md) for full architecture, policy examples, troubleshooting, and security guarantees.
 
 ---
 
