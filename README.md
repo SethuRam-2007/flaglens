@@ -1,4 +1,4 @@
-# FlagLens v7: Feature Flag Interaction Analyzer, Benchmark & CI/CD Gate
+# FlagLens v8: Feature Flag Interaction Analyzer, Benchmark, CI/CD & Docker
 
 FlagLens discovers feature flags from Python source code via static AST parsing, builds a NetworkX dependency graph across flags, functions, files, and shared state, computes explainable heuristic interaction risk scores, and generates evidence-backed explanations.
 
@@ -85,6 +85,9 @@ python backend/test_v6_risk_accuracy.py
 
 # Backend v7 CI/CD CLI, quality gate, and workflow tests
 python backend/test_v7_ci.py
+
+# Backend v8 container config, live HTTP startup, and Docker smoke tests
+python backend/test_v8_docker.py
 
 # Run static CI/CD quality gate locally (informational default)
 python backend/flaglens_ci.py --project sample_app --output-dir flaglens-reports --fail-on none --format both
@@ -181,6 +184,21 @@ FlagLens provides a static-only CI/CD CLI ([`backend/flaglens_ci.py`](backend/fl
 - Defaults to informational mode (`--fail-on none`, exit `0`) because static scores are heuristics; opt-in `--fail-on medium` or `--fail-on high` returns exit code `2` when triggered (exit code `1` for analyzer/input errors).
 
 See [`docs/CI_CD_INTEGRATION.md`](docs/CI_CD_INTEGRATION.md) for full architecture, policy examples, troubleshooting, and security guarantees.
+
+---
+
+## Docker Containerization (v8)
+
+The FastAPI backend can be built and run as a non-root container (`python:3.12-slim`, `UID 10001`, HTTP `/health` check on port `8000`, dropped capabilities via `compose.yaml`):
+
+```powershell
+docker compose up -d --build
+curl http://127.0.0.1:8000/health
+```
+
+- Named volumes persist `sample_app` runtime outputs (`flaglens_data` → `/app/data`, `flaglens_generated_tests` → `/app/generated_tests`), while uploaded ZIP workspaces remain ephemeral inside container `tmpfs` (`/tmp` mounted `noexec,nosuid,nodev`).
+- GitHub Actions extends [`.github/workflows/flaglens-ci.yml`](.github/workflows/flaglens-ci.yml) with a `docker-smoke` job that builds the image, verifies non-root execution, probes `/health` and `/docs`, and cleans up automatically.
+- See [`docs/DOCKER_DEPLOYMENT.md`](docs/DOCKER_DEPLOYMENT.md) for complete Windows setup and troubleshooting instructions.
 
 ---
 

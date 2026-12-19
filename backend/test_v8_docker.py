@@ -1,0 +1,322 @@
+"""Automated container configuration, runtime startup, and security tests for FlagLens v8.
+
+Runs:
+1. Dockerfile, .dockerignore, and compose.yaml structural & security checks.
+2. Live uvicorn process startup test matching Dockerfile CMD (HTTP /health, /docs,
+   /analyze, /projects/upload, /flags, /risks, /explanations, no code execution,
+   graceful shutdown, and exact Dockerfile healthcheck probe check).
+3. Live Docker container build/run/health/cleanup test when Docker CLI is installed
+   (explicitly reports SKIPPED when Docker is not installed locally).
+
+From the flaglens folder:
+
+    python backend/test_v8_docker.py
+"""
+
+from io import BytesIO
+import json
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+
+BACKEND_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BACKEND_DIR.parent
+DOCKERFILE = PROJECT_ROOT / "Dockerfile"
+DOCKERIGNORE = PROJECT_ROOT / ".dockerignore"
+COMPOSE_FILE = PROJECT_ROOT / "compose.yaml"
+SAMPLE_APP = PROJECT_ROOT / "sample_app"
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def check_dockerfile_structure() -> None:
+    assert DOCKERFILE.is_file(), f"Missing {DOCKERFILE}"
+    text = DOCKERFILE.read_text(encoding="utf-8")
+
+    assert "FROM python:3.12-slim" in text
+    assert "COPY backend/requirements.txt /app/backend/requirements.txt" in text
+    assert "pip install --no-cache-dir -r /app/backend/requirements.txt" in text
+    assert "COPY backend/app /app/backend/app" in text
+    assert "COPY sample_app /app/sample_app" in text
+    assert "useradd" in text and "USER flaglens" in text
+    assert "EXPOSE 8000" in text
+    assert 'CMD ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--app-dir", "/app/backend"]' in text
+    assert "HEALTHCHECK " in text and "/health" in text
+    assert "C:\\" not in text and "C:/" not in text and "OneDrive" not in text
+    assert text.index("requirements.txt") < text.index("COPY backend/app")
+
+
+def check_dockerignore_rules() -> None:
+    assert DOCKERIGNORE.is_file(), f"Missing {DOCKERIGNORE}"
+    lines = {
+        line.strip()
+        for line in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    for required_ignore in (
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__/",
+        "*.py[cod]",
+        ".env",
+        ".env.*",
+        "node_modules/",
+        "workspaces/",
+        "uploads/",
+        "data/",
+        "generated_tests/",
+        "*.zip",
+    ):
+        assert required_ignore in lines, f"Missing .dockerignore pattern: {required_ignore}"
+
+    for runtime_needed in ("backend", "backend/", "backend/app", "sample_app", "sample_app/"):
+        assert runtime_needed not in lines, f".dockerignore must not exclude {runtime_needed}"
+
+
+def check_compose_configuration() -> None:
+    assert COMPOSE_FILE.is_file(), f"Missing {COMPOSE_FILE}"
+    text = COMPOSE_FILE.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text)
+        svc = data["services"]["flaglens-backend"]
+        assert "127.0.0.1:8000:8000" in svc["ports"]
+        assert svc["restart"] == "unless-stopped"
+        assert "ALL" in svc["cap_drop"]
+        assert "no-new-privileges:true" in svc["security_opt"]
+        assert not svc.get("privileged", False)
+        assert "/app/data" in "\n".join(svc["volumes"])
+        assert "/app/generated_tests" in "\n".join(svc["volumes"])
+        assert "/health" in " ".join(svc["healthcheck"]["test"])
+    except ImportError:
+        pass
+
+    assert "flaglens-backend:" in text
+    assert "dockerfile: Dockerfile" in text
+    assert "127.0.0.1:8000:8000" in text
+    assert "no-new-privileges:true" in text
+    assert "ALL" in text
+    assert "privileged: true" not in text
+    assert "docker.sock" not in text
+    assert "postgres" not in text.lower() and "redis" not in text.lower()
+    assert "flaglens_data:/app/data" in text
+    assert "/health" in text
+
+
+def _build_multipart_zip(field_name: str, filename: str, zip_bytes: bytes) -> tuple[bytes, str]:
+    boundary = "----FlagLensV8Boundary7f3a"
+    parts = [
+        f"--{boundary}\r\n".encode("utf-8"),
+        f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode("utf-8"),
+        b"Content-Type: application/zip\r\n\r\n",
+        zip_bytes,
+        b"\r\n",
+        f"--{boundary}--\r\n".encode("utf-8"),
+    ]
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def check_live_uvicorn_startup_and_endpoints() -> None:
+    """Boot uvicorn with the container entrypoint locally and verify HTTP endpoints & static-only uploads."""
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.api.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--app-dir",
+            str(BACKEND_DIR),
+        ],
+        cwd=PROJECT_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # Run the exact HTTP probe pattern used in Dockerfile HEALTHCHECK
+        deadline = time.time() + 15.0
+        healthy = False
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base_url}/health", timeout=2) as resp:
+                    if resp.status == 200 and json.loads(resp.read().decode("utf-8")) == {"status": "ok"}:
+                        healthy = True
+                        break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+                time.sleep(0.25)
+        assert healthy, "Uvicorn /health check failed to return HTTP 200"
+
+        with urllib.request.urlopen(f"{base_url}/docs", timeout=5) as resp:
+            assert resp.status == 200
+            docs_html = resp.read().decode("utf-8")
+            assert "FlagLens API" in docs_html
+
+        # Analyze bundled demo
+        req_analyze = urllib.request.Request(f"{base_url}/analyze", method="POST")
+        with urllib.request.urlopen(req_analyze, timeout=15) as resp:
+            assert resp.status == 200
+            analyzed = json.loads(resp.read().decode("utf-8"))
+            assert analyzed["flags_discovered"] == 4
+
+        # Secure ZIP upload with side-effect trap proving static-only execution
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trap_path = Path(tmpdir) / "container_trap.txt"
+            buf = BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "app.py",
+                    (
+                        f'open(r"{trap_path}", "w").write("RAN")\n'
+                        'def is_enabled(f): return False\n'
+                        'def prod(d):\n'
+                        '    if is_enabled("FAST_OFF"):\n'
+                        '        d["alt"] = 1\n'
+                        '    else:\n'
+                        '        d["tok"] = "ok"\n'
+                        'def cons(d):\n'
+                        '    if is_enabled("STRICT_ON"):\n'
+                        '        if not d.get("tok"):\n'
+                        '            raise RuntimeError("Missing tok")\n'
+                        'def run(d):\n'
+                        '    prod(d)\n'
+                        '    cons(d)\n'
+                    ),
+                )
+            body, ctype = _build_multipart_zip("file", "trap_demo.zip", buf.getvalue())
+            req_up = urllib.request.Request(
+                f"{base_url}/projects/upload",
+                data=body,
+                headers={"Content-Type": ctype},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_up, timeout=15) as resp:
+                assert resp.status == 200
+                pid = json.loads(resp.read().decode("utf-8"))["project_id"]
+
+            req_up_analyze = urllib.request.Request(
+                f"{base_url}/analyze?project_id={pid}", method="POST"
+            )
+            with urllib.request.urlopen(req_up_analyze, timeout=15) as resp:
+                assert resp.status == 200
+
+            with urllib.request.urlopen(f"{base_url}/flags?project_id={pid}", timeout=5) as resp:
+                assert set(json.loads(resp.read().decode("utf-8"))["flags"]) == {"FAST_OFF", "STRICT_ON"}
+
+            with urllib.request.urlopen(f"{base_url}/risks?project_id={pid}", timeout=5) as resp:
+                risks = json.loads(resp.read().decode("utf-8"))["risks"]
+                assert any(r["risk_level"] == "HIGH" for r in risks)
+
+            with urllib.request.urlopen(f"{base_url}/explanations?project_id={pid}", timeout=5) as resp:
+                exps = json.loads(resp.read().decode("utf-8"))["explanations"]
+                assert len(exps) == 1
+
+            assert not trap_path.exists(), "Uploaded Python code must never be executed!"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def check_docker_container_if_available() -> bool:
+    """Build and smoke-test the actual Docker container when Docker CLI is installed."""
+    if shutil.which("docker") is None:
+        print("docker container check: SKIPPED (Docker CLI not installed in local environment).")
+        return False
+
+    tag = "flaglens-backend:test-v8"
+    cname = "flaglens-v8-smoke"
+    port = _free_port()
+    subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False)
+    try:
+        build = subprocess.run(
+            ["docker", "build", "-t", tag, "."],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert build.returncode == 0, build.stderr
+
+        run = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                cname,
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "-p",
+                f"127.0.0.1:{port}:8000",
+                tag,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 0, run.stderr
+
+        uid = subprocess.check_output(["docker", "exec", cname, "id", "-u"], text=True).strip()
+        assert uid != "0", f"Container must run non-root, got uid={uid}"
+
+        deadline = time.time() + 20.0
+        healthy = False
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+                    if resp.status == 200:
+                        healthy = True
+                        break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+                time.sleep(0.5)
+        assert healthy, "Docker container /health did not respond HTTP 200"
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/docs", timeout=5) as resp:
+            assert resp.status == 200
+
+        req_an = urllib.request.Request(f"http://127.0.0.1:{port}/analyze", method="POST")
+        with urllib.request.urlopen(req_an, timeout=15) as resp:
+            assert resp.status == 200
+
+        print("docker container check: PASSED (real Docker image build + non-root /health + /docs + /analyze).")
+        return True
+    finally:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False)
+        subprocess.run(["docker", "rmi", "-f", tag], capture_output=True, check=False)
+
+
+def main() -> int:
+    check_dockerfile_structure()
+    check_dockerignore_rules()
+    check_compose_configuration()
+    check_live_uvicorn_startup_and_endpoints()
+    check_docker_container_if_available()
+    print("v8 container configuration and runtime smoke tests: PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

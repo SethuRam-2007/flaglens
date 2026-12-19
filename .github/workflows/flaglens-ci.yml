@@ -48,7 +48,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
 
-      - name: Run FlagLens backend regression suite (v1-v7)
+      - name: Run FlagLens backend regression suite (v1-v8)
         run: |
           python backend/test_discovery.py
           python backend/test_dependencies.py
@@ -63,6 +63,7 @@ jobs:
           python backend/test_v5_benchmark.py
           python backend/test_v6_risk_accuracy.py
           python backend/test_v7_ci.py
+          python backend/test_v8_docker.py
 
       - name: Run static feature-flag analysis and quality gate
         id: flaglens_gate
@@ -83,3 +84,54 @@ jobs:
             flaglens-reports/flaglens-report.md
           retention-days: 30
           if-no-files-found: warn
+
+  docker-smoke:
+    name: Docker Image Build & Container Smoke Test
+    needs: flaglens-ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Build FlagLens backend Docker image
+        run: docker build -t flaglens-backend:ci .
+
+      - name: Start container and verify health check & non-root user
+        run: |
+          docker run -d \
+            --name flaglens-ci-smoke \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            -p 127.0.0.1:8000:8000 \
+            flaglens-backend:ci
+
+          uid=$(docker exec flaglens-ci-smoke id -u)
+          if [ "$uid" = "0" ]; then
+            echo "Container unexpectedly ran as root"
+            exit 1
+          fi
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health | grep -q '"ok"'; then
+              echo "Container /health returned HTTP 200"
+              break
+            fi
+            if [ "$i" = "30" ]; then
+              docker logs flaglens-ci-smoke
+              exit 1
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:8000/docs > /dev/null
+          curl -fsS -X POST http://127.0.0.1:8000/analyze | grep -q '"analyzed"'
+
+      - name: Clean up smoke-test container and image
+        if: always()
+        run: |
+          docker stop flaglens-ci-smoke || true
+          docker rm -f flaglens-ci-smoke || true
+          docker image rm -f flaglens-backend:ci || true
