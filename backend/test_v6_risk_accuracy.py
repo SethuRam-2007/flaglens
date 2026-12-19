@@ -35,13 +35,19 @@ from evaluate_v6 import run_v6_evaluation  # noqa: E402
 
 SAMPLE_APP = PROJECT_ROOT / "sample_app"
 
+# Canonical LF SHA-256 hashes matching the exact historical Git blobs (platform-independent across CRLF/LF checkouts).
 PROTECTED_V5_HASHES = {
     "benchmark/ground_truth.json": "25A12D155D11E41E0A04CF9497B6B610BA0E0194C5019C35E31F768DC31A5EAB",
-    "benchmark/results/benchmark_results.json": "61DE407F1F63AE009FF0014BD950C4F1F5EB6FE86402E5C5CE95F4FC4F8C9E98",
-    "benchmark/results/confusion_matrix.json": "78619719251EC92A957DFC0780A8F1AB20DEF316BA23CC1643F09BC7E272ABC4",
-    "benchmark/results/pair_predictions.csv": "D15A498B6B18F545DECB772BA202BD5A2D81C2590ED5C2F900B01F2D6CEC43B3",
-    "benchmark/results/summary_metrics.csv": "78B8248E0B704D8807E3CA1B78AE46E5087ADF45FF98B386AE25E025DA7735C3",
+    "benchmark/results/benchmark_results.json": "7EC4FDF0195839255339C027382096292235C47BB741D0822619DF35DCDF92AF",
+    "benchmark/results/confusion_matrix.json": "91153CB9D188B6AF793070E2C56F0D37FDE333E2B06B960C784F43DC37FE1BAB",
+    "benchmark/results/pair_predictions.csv": "8F17788727578C0A3821EC15C4B81F6A8D1427C1B7DEB7BA78D6463904279BFE",
+    "benchmark/results/summary_metrics.csv": "19C494DD1A2230114E10545910425D96BDC530E9BCB61C539855490B50FB1737",
 }
+
+
+def canonical_sha256(path: Path) -> str:
+    """Compute SHA-256 over canonical LF bytes so verification is identical on Windows and Linux."""
+    return sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest().upper()
 
 
 def _find_pair(report, flag_a: str, flag_b: str):
@@ -345,15 +351,20 @@ def apply_tier(cfg):
 
 
 def check_v5_immutability_and_blind_v6_evaluation() -> None:
+    raw_before = {}
     for rel_path, expected_sha in PROTECTED_V5_HASHES.items():
-        actual_sha = sha256((PROJECT_ROOT / rel_path).read_bytes()).hexdigest().upper()
-        assert actual_sha == expected_sha, f"v5 artifact mutated: {rel_path}"
+        target = PROJECT_ROOT / rel_path
+        assert canonical_sha256(target) == expected_sha, f"v5 artifact mutated: {rel_path}"
+        raw_before[rel_path] = sha256(target.read_bytes()).hexdigest().upper()
 
     res = run_v6_evaluation(write_summary=False)
-    # Re-verify hashes AFTER running evaluation
+    # Re-verify both canonical LF hashes and raw on-disk byte immutability AFTER evaluation
     for rel_path, expected_sha in PROTECTED_V5_HASHES.items():
-        actual_sha = sha256((PROJECT_ROOT / rel_path).read_bytes()).hexdigest().upper()
-        assert actual_sha == expected_sha, f"v5 artifact overwritten during eval: {rel_path}"
+        target = PROJECT_ROOT / rel_path
+        assert canonical_sha256(target) == expected_sha, f"v5 artifact overwritten during eval: {rel_path}"
+        assert sha256(target.read_bytes()).hexdigest().upper() == raw_before[rel_path], (
+            f"v5 raw file bytes changed during eval: {rel_path}"
+        )
 
     assert res["v6_on_v5_diagnostic_dev"]["f1_score"] == 1.0
     blind_fl = res["v6_blind_independent"]["flaglens_medium_plus"]

@@ -5,7 +5,6 @@ From the flaglens folder:
     python backend/test_v7_ci.py
 """
 
-from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -25,16 +24,14 @@ from flaglens_ci import (  # noqa: E402
     run_ci_analysis,
 )
 
+from test_v6_risk_accuracy import PROTECTED_V5_HASHES, canonical_sha256  # noqa: E402
+
 SAMPLE_APP = PROJECT_ROOT / "sample_app"
 WORKFLOW_FILE = PROJECT_ROOT / ".github" / "workflows" / "flaglens-ci.yml"
 
 PROTECTED_BENCHMARK_HASHES = {
-    "benchmark/ground_truth.json": "25A12D155D11E41E0A04CF9497B6B610BA0E0194C5019C35E31F768DC31A5EAB",
-    "benchmark/results/benchmark_results.json": "61DE407F1F63AE009FF0014BD950C4F1F5EB6FE86402E5C5CE95F4FC4F8C9E98",
-    "benchmark/results/confusion_matrix.json": "78619719251EC92A957DFC0780A8F1AB20DEF316BA23CC1643F09BC7E272ABC4",
-    "benchmark/results/pair_predictions.csv": "D15A498B6B18F545DECB772BA202BD5A2D81C2590ED5C2F900B01F2D6CEC43B3",
-    "benchmark/results/summary_metrics.csv": "78B8248E0B704D8807E3CA1B78AE46E5087ADF45FF98B386AE25E025DA7735C3",
-    "benchmark/results/v6_evaluation_summary.json": "AB23C2812F8FD0E8D417CB664862C6300D3EB881199C18D57DAF46434334AA21",
+    **PROTECTED_V5_HASHES,
+    "benchmark/results/v6_evaluation_summary.json": "40EB9B710206B41735DC42382ECC763E065F91B88CA064D71AEB8C70324E30E8",
 }
 
 
@@ -277,9 +274,9 @@ def check_workflow_file_and_historical_hashes() -> None:
     assert "pull_request_target" not in wf_text
     assert "contents: read" in wf_text
     assert "ubuntu-latest" in wf_text
-    assert "actions/checkout@v4" in wf_text
-    assert "actions/setup-python@v5" in wf_text
-    assert "actions/upload-artifact@v4" in wf_text
+    assert "actions/checkout@v5" in wf_text
+    assert "actions/setup-python@v6" in wf_text
+    assert "actions/upload-artifact@v6" in wf_text
     assert "backend/requirements.txt" in wf_text
     assert "backend/flaglens_ci.py" in wf_text
     assert "workflow_dispatch:" in wf_text
@@ -287,7 +284,7 @@ def check_workflow_file_and_historical_hashes() -> None:
         assert f"backend/{test_script.name}" in wf_text, f"Missing in CI workflow: {test_script.name}"
 
     for rel_path, expected_sha in PROTECTED_BENCHMARK_HASHES.items():
-        actual_sha = sha256((PROJECT_ROOT / rel_path).read_bytes()).hexdigest().upper()
+        actual_sha = canonical_sha256(PROJECT_ROOT / rel_path)
         assert actual_sha == expected_sha, f"Historical benchmark modified: {rel_path}"
 
 
