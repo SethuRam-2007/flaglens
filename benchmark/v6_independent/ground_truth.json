@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "description": "Independent blind v6 evaluation ground truth written prior to v6 detector modifications.",
+  "projects": [
+    {
+      "project_id": "webhook_router",
+      "split": "v6_blind",
+      "path": "benchmark/v6_independent/webhook_router",
+      "domain": "Webhook envelope validation, retry jitter, and compliance routing",
+      "flags": [
+        "ATTACH_RETRY_JITTER",
+        "AUTO_FLUSH_DLQ",
+        "ENABLE_WEBHOOK_RETRY",
+        "ENFORCE_AUDIT_SINK",
+        "ROUTE_FAST_BYPASS",
+        "SIGN_V2_ENVELOPE",
+        "VERIFY_V1_HMAC",
+        "USE_EPHEMERAL_DLQ"
+      ],
+      "positives": {
+        "SIGN_V2_ENVELOPE+VERIFY_V1_HMAC": "SIGN_V2_ENVELOPE skips payload['hmac_v1']; verify_and_flush raises ValueError under VERIFY_V1_HMAC.",
+        "ENFORCE_AUDIT_SINK+ROUTE_FAST_BYPASS": "Router.select_target places ROUTE_FAST_BYPASS before elif ENFORCE_AUDIT_SINK, suppressing compliance audit routing when both are enabled."
+      }
+    },
+    {
+      "project_id": "cache_coordinator",
+      "split": "v6_blind",
+      "path": "benchmark/v6_independent/cache_coordinator",
+      "domain": "OOP distributed cache coordination with guarded reads and CAS commits",
+      "flags": [
+        "BYPASS_WARMUP",
+        "DISABLE_LOCK_TOKEN",
+        "ENABLE_METRICS",
+        "FORCE_LRU_EVICTION",
+        "PIN_CRITICAL_KEYS",
+        "SOFT_PREFETCH",
+        "STRICT_CAS_WRITE",
+        "TAG_SHARD_LATENCY"
+      ],
+      "positives": {
+        "FORCE_LRU_EVICTION+PIN_CRITICAL_KEYS": "Both configure_eviction and apply_pinning write conflicting values to CacheManager.eviction_policy.",
+        "DISABLE_LOCK_TOKEN+STRICT_CAS_WRITE": "DISABLE_LOCK_TOKEN omits CacheManager.lock_token while STRICT_CAS_WRITE only guards 'cas_id' and raises RuntimeError on missing lock_token."
+      }
+    }
+  ]
+}
