@@ -36,7 +36,8 @@ All uploaded archives are treated as untrusted input:
 - **Accepted file type**: `.zip` archive containing `.py` UTF-8 text files only.
 - **Size limits**: `5 MB` max compressed upload, `10 MB` max total decompressed bytes (enforced both on headers and streaming decompression to block zip bombs).
 - **Entry & depth limits**: `200` max archive entries, `10` max directory depth levels.
-- **Path & symlink protection**: Rejects `..` traversal, absolute Unix/Windows paths, drive letters, null bytes, and symbolic links (`S_IFLNK`).
+- **Path & symlink protection**: Rejects `..` traversal, absolute Unix/Windows paths, UNC paths (`\\server\share`), drive letters, Windows reserved device names (`CON`, `NUL`, `COM1`, etc.), null bytes, and symbolic links (`S_IFLNK`).
+- **Workspace & generated-test boundaries**: `POST /analyze` restricts execution to approved server-resolved project workspaces (rejecting arbitrary client `source_dir` overrides), and `testgen` / `verifier` enforce identifier, `ast.parse()`, and path-containment checks on trusted `sample_app` test generation only.
 - **Archive & binary rejections**: Rejects encrypted archives, nested archives (`.zip`, `.tar`, `.gz`, `.7z`, `.rar`, `.whl`, `.egg`, etc.), and executable/compiled/script files (`.exe`, `.dll`, `.so`, `.sh`, `.bat`, `.ps1`, `.pyc`, etc.).
 - **Zero execution guarantee**: Uploaded files are stored outside application source directories and parsed solely via `ast.parse(...)`.
 
@@ -86,8 +87,9 @@ python backend/test_v6_risk_accuracy.py
 # Backend v7 CI/CD CLI, quality gate, and workflow tests
 python backend/test_v7_ci.py
 
-# Backend v8 container config, live HTTP startup, and Docker smoke tests
+# Backend v8 container config, live HTTP startup, Docker smoke, and security tests
 python backend/test_v8_docker.py
+python backend/test_v8_security.py
 
 # Run static CI/CD quality gate locally (informational default)
 python backend/flaglens_ci.py --project sample_app --output-dir flaglens-reports --fail-on none --format both
@@ -206,7 +208,9 @@ curl http://127.0.0.1:8000/health
 
 - Only `is_enabled(...)` feature-flag checks, top-level functions/async functions, and direct methods inside top-level classes (`self`/`cls`/`ClassName`/local-typed instances) are modeled statically.
 - Inheritance / MRO resolution (`BaseClass` method lookup, `super()`), dynamic dispatch (`getattr(...)`, `eval(...)`, `exec(...)`), nested classes, decorators altering control flow, and third-party flag SDKs are not resolved statically and are reported in warnings/limitations where detected.
-- Shared-state tracking scopes attributes by class (`ClassName.attr`) rather than distinguishing separate object instances of the same class (`a = Foo(); b = Foo()`), and models module-level variables and string dictionary keys (`d["k"]`, `d.get("k")`, `del d["k"]`).
+- Shared-state tracking scopes attributes by class (`ClassName.attr`) rather than distinguishing separate object instances of the same class (`a = Foo(); b = Foo()`, conflating distinct instances' attributes), and models module-level variables and string dictionary keys (`d["k"]`, `d.get("k")`, `del d["k"]`).
+- Precedence suppression classification (`CONDITIONAL_PRECEDENCE`) uses syntactic shared-state/return cues plus naming-cue heuristics (`FALLBACK`, `AUDIT`, `REVIEW`, `CACHE`, etc.), which can misclassify unconventional flag names.
+- All analysis metadata and reports are persisted as JSON files (`data/*.json` and per-upload workspaces), not SQLite.
 - Compound `or` flag conditions (`is_enabled(A) or is_enabled(B)`) and loop-carried flag mutations are not modeled precisely.
 - Risk scores (`0–100`) are static heuristic rankings, not proven probabilities of failure; a `LOW` score does not guarantee runtime safety.
 - Uploaded projects do not run generated tests or execute runtime verification (`Runtime Verification: Not Executed`).

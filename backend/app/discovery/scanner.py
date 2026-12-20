@@ -152,8 +152,11 @@ def _parse_python_files_safe(source_dir):
     parsed = []
     syntax_errors = []
     total_lines = 0
+    resolved_root = source_dir.resolve()
     for path in sorted(source_dir.rglob("*.py")):
         if "__pycache__" in path.parts:
+            continue
+        if path.is_symlink() or not path.resolve().is_relative_to(resolved_root):
             continue
         file_name = path.relative_to(source_dir).as_posix()
         source = path.read_text(encoding="utf-8")
@@ -175,8 +178,11 @@ def _parse_python_files_safe(source_dir):
 def _parse_python_files(source_dir):
     """Return (file name, AST) pairs for every .py file under source_dir."""
     parsed = []
+    resolved_root = source_dir.resolve()
     for path in sorted(source_dir.rglob("*.py")):
         if "__pycache__" in path.parts:
+            continue
+        if path.is_symlink() or not path.resolve().is_relative_to(resolved_root):
             continue
         source = path.read_text(encoding="utf-8")
         try:

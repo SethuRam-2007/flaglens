@@ -468,7 +468,7 @@ Human-readable explanation with evidence.
 
 \- NetworkX
 
-\- SQLite
+\- JSON file storage (`data/*.json` and per-upload isolated workspaces)
 
 \- Pytest
 

@@ -46,6 +46,14 @@ BLOCKED_EXECUTABLE_EXTENSIONS = {
 
 _NOISE_DIRS = {"__pycache__", ".git", ".venv", "venv", ".mypy_cache", ".pytest_cache", "__MACOSX"}
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 
 class ArchiveValidationError(ValueError):
@@ -169,7 +177,7 @@ def extract_python_archive(
                     raise ArchiveValidationError("Invalid empty target path after normalization.")
 
                 target_path = (resolved_dest / Path(*final_rel.parts)).resolve()
-                if not target_path.is_relative_to(resolved_dest):
+                if not target_path.is_relative_to(resolved_dest) or target_path.is_symlink():
                     raise ArchiveValidationError(
                         f"Path traversal detected for archive entry: {rel_path.as_posix()}"
                     )
@@ -223,6 +231,10 @@ def _validate_and_normalize_entry_path(raw_name: str) -> PurePosixPath:
     if any(part == ".." for part in parts):
         raise ArchiveValidationError(
             f"Path traversal ('..') is not allowed in archives (entry: {raw_name})."
+        )
+    if PurePosixPath(parts[-1]).stem.upper() in _WINDOWS_RESERVED_NAMES:
+        raise ArchiveValidationError(
+            f"Reserved Windows device filename is not allowed in archives (entry: {raw_name})."
         )
     if len(parts) > MAX_DIR_DEPTH:
         raise ArchiveValidationError(

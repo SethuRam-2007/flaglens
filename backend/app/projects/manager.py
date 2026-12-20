@@ -188,7 +188,15 @@ class ProjectManager:
     ) -> dict[str, Any]:
         """Run static Discovery -> Graph -> Risk -> Explanations in project isolation."""
         pid, default_source_dir, data_dir, is_uploaded = self.resolve_dirs(project_id)
-        source_dir = source_dir_override if (not is_uploaded and source_dir_override) else default_source_dir
+        if source_dir_override is not None:
+            resolved_override = Path(source_dir_override).resolve()
+            if is_uploaded or resolved_override != self.sample_source_dir.resolve():
+                raise ValueError(
+                    "Arbitrary source_dir overrides are not permitted; only approved project workspaces may be analyzed."
+                )
+            source_dir = resolved_override
+        else:
+            source_dir = default_source_dir
         if not source_dir.is_dir():
             raise ProjectNotFoundError(f"Source directory not found: {source_dir}")
 

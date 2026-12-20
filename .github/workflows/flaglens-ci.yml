@@ -64,6 +64,7 @@ jobs:
           python backend/test_v6_risk_accuracy.py
           python backend/test_v7_ci.py
           python backend/test_v8_docker.py
+          python backend/test_v8_security.py
 
       - name: Run static feature-flag analysis and quality gate
         id: flaglens_gate

@@ -56,13 +56,29 @@ def create_app(
         allow_headers=["*"],
     )
 
-    def _resolve_source_dir(override: str | None = None) -> Path:
-        if not override:
-            return default_source_dir
-        candidate = Path(override)
-        if not candidate.is_absolute():
-            candidate = root / candidate
-        return candidate
+    def _resolve_approved_sample_dir(override: str | None = None) -> Path:
+        approved = default_source_dir.resolve()
+        if not override or not override.strip():
+            return approved
+        raw = override.strip()
+        if raw.startswith(("/", "\\")) or "\x00" in raw:
+            # Allow only explicit path matching default_source_dir if absolute Unix/container path equals it
+            if raw.startswith("\\\\") or raw.startswith("//"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="UNC paths and arbitrary source_dir values are not allowed.",
+                )
+        candidate = Path(raw)
+        resolved = (candidate if candidate.is_absolute() else (root / candidate)).resolve()
+        if resolved != approved:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Arbitrary source_dir overrides are not permitted; analyze 'sample_app' "
+                    "or upload a project archive via POST /projects/upload."
+                ),
+            )
+        return approved
 
     def _read_json_or_404(file_path: Path, hint: str) -> dict[str, Any]:
         if not file_path.is_file():
@@ -129,13 +145,17 @@ def create_app(
         project_id: str | None = Query(default=None),
     ) -> dict[str, Any]:
         target_project = project_id or (request.project_id if request else None)
-        override_dir = (
-            _resolve_source_dir(request.source_dir)
-            if (request and request.source_dir and not target_project)
-            else None
-        )
+        if request and request.source_dir:
+            if target_project and target_project != SAMPLE_PROJECT_ID:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Arbitrary source_dir overrides are not permitted for uploaded projects.",
+                )
+            override_dir = _resolve_approved_sample_dir(request.source_dir)
+        else:
+            override_dir = None
         if override_dir is not None and not override_dir.is_dir():
-            raise HTTPException(status_code=400, detail=f"Source directory not found: {override_dir}")
+            raise HTTPException(status_code=400, detail="Approved source directory not found.")
         try:
             return manager.analyze_project(
                 project_id=target_project,
@@ -143,6 +163,8 @@ def create_app(
             )
         except ProjectNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/flags")
     def get_flags(project_id: str | None = Query(default=None)) -> dict[str, Any]:

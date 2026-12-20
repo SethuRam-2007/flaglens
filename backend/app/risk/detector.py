@@ -295,8 +295,11 @@ def _parse_python_files(
     source_dir: Path, skip_syntax_errors: bool = False
 ) -> list[tuple[str, ast.Module]]:
     parsed: list[tuple[str, ast.Module]] = []
+    resolved_root = source_dir.resolve()
     for path in sorted(source_dir.rglob("*.py")):
         if "__pycache__" in path.parts:
+            continue
+        if path.is_symlink() or not path.resolve().is_relative_to(resolved_root):
             continue
         source = path.read_text(encoding="utf-8")
         try:

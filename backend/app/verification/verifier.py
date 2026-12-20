@@ -10,6 +10,12 @@ import sys
 import tempfile
 from typing import Any
 
+from app.testgen.generator import (
+    validate_entry_point,
+    validate_flag_identifier,
+    validate_generated_test_ast,
+)
+
 
 SCHEMA_VERSION = "1.0"
 
@@ -145,9 +151,32 @@ def _execute_single_test(
     backend_dir: Path,
 ) -> VerificationResult:
     test_rel = entry["test_file"]
-    test_path = Path(test_rel)
-    if not test_path.is_absolute():
-        test_path = root_dir / test_rel
+    approved_tests_dir = (root_dir / "generated_tests").resolve()
+    raw_test_path = Path(test_rel)
+    if not raw_test_path.is_absolute():
+        raw_test_path = root_dir / test_rel
+    test_path = raw_test_path.resolve()
+
+    if (
+        raw_test_path.is_symlink()
+        or not test_path.is_relative_to(approved_tests_dir)
+        or test_path.suffix != ".py"
+    ):
+        return VerificationResult(
+            kind=entry.get("kind", "unknown"),
+            pair=list(entry.get("pair", [])),
+            flags=list(entry.get("flags", [])),
+            test_name=entry.get("test_name", ""),
+            test_file=test_rel,
+            entry_point=entry.get("entry_point", ""),
+            status="FAIL",
+            pytest_status="ERROR",
+            verification_status="UNEXPECTED_FAILURE",
+            exception_type="SecurityError",
+            exception_message=f"Refused untrusted generated test path outside approved directory: {test_rel}",
+            traceback=None,
+            duration=0.0,
+        )
 
     if not test_path.is_file():
         return VerificationResult(
@@ -162,6 +191,25 @@ def _execute_single_test(
             verification_status="UNEXPECTED_FAILURE",
             exception_type="FileNotFoundError",
             exception_message=f"Test file not found: {test_path}",
+            traceback=None,
+            duration=0.0,
+        )
+
+    try:
+        validate_generated_test_ast(test_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return VerificationResult(
+            kind=entry.get("kind", "unknown"),
+            pair=list(entry.get("pair", [])),
+            flags=list(entry.get("flags", [])),
+            test_name=entry.get("test_name", ""),
+            test_file=test_rel,
+            entry_point=entry.get("entry_point", ""),
+            status="FAIL",
+            pytest_status="ERROR",
+            verification_status="UNEXPECTED_FAILURE",
+            exception_type="SecurityError",
+            exception_message=str(exc),
             traceback=None,
             duration=0.0,
         )
@@ -288,8 +336,11 @@ def _probe_entry_point_exception(
     flags: list[str],
 ) -> dict[str, Any]:
     """Run the entry point directly with flags enabled to capture real exception + traceback."""
-    file_part, func_name = entry_point.split("::", maxsplit=1)
-    module_name = file_part.removesuffix(".py").replace("/", ".")
+    module_name, func_name = validate_entry_point(entry_point)
+    validated_flags = [validate_flag_identifier(flag) for flag in flags]
+    resolved_app_dir = app_dir.resolve()
+    if app_dir.is_symlink() or not resolved_app_dir.is_dir():
+        raise ValueError(f"Unsafe or missing verification source directory: {app_dir}")
 
     probe_script = """
 import importlib
@@ -337,10 +388,10 @@ except Exception as exc:
             sys.executable,
             "-c",
             probe_script,
-            str(app_dir),
+            str(resolved_app_dir),
             module_name,
             func_name,
-            json.dumps(flags),
+            json.dumps(validated_flags),
         ],
         capture_output=True,
         text=True,
