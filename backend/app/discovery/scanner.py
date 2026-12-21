@@ -14,7 +14,7 @@ not a check, so it is ignored.
 """
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,18 +38,24 @@ class DiscoveryDiagnostics:
     unsupported_patterns: list[dict[str, Any]]
     files_scanned: int
     total_lines: int
+    unreadable_files: list[dict[str, str]] = field(default_factory=list)
 
 
 def discover_flags_with_diagnostics(source_dir):
     """Scan Python files under source_dir and return (usages, DiscoveryDiagnostics).
 
-    Files with SyntaxError are recorded in diagnostics instead of aborting discovery.
+    Files with SyntaxError or filesystem read errors are recorded in diagnostics
+    instead of aborting discovery.
     """
     source_dir = Path(source_dir)
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Folder not found: {source_dir}")
 
-    parsed_files, syntax_errors, total_lines = _parse_python_files_safe(source_dir)
+    unreadable_files = []
+    parsed_files, syntax_errors, total_lines = _parse_python_files_safe(
+        source_dir,
+        unreadable_files=unreadable_files,
+    )
     known_flags = _collect_flag_names(tree for _, tree in parsed_files)
 
     usages = []
@@ -71,6 +77,11 @@ def discover_flags_with_diagnostics(source_dir):
     )
 
     warnings = []
+    if unreadable_files:
+        warnings.append(
+            f"Skipped {len(unreadable_files)} unreadable Python path(s): "
+            + ", ".join(item["file_name"] for item in unreadable_files[:5])
+        )
     if syntax_errors:
         warnings.append(
             f"Skipped {len(syntax_errors)} file(s) with Python syntax errors: "
@@ -92,6 +103,7 @@ def discover_flags_with_diagnostics(source_dir):
         unsupported_patterns=unsupported_patterns,
         files_scanned=len(parsed_files),
         total_lines=total_lines,
+        unreadable_files=unreadable_files,
     )
     return usages, diagnostics
 
@@ -147,8 +159,8 @@ def format_report(usages):
     return "\n\n".join(blocks)
 
 
-def _parse_python_files_safe(source_dir):
-    """Return (parsed_files, syntax_errors, total_lines) without crashing on SyntaxError."""
+def _parse_python_files_safe(source_dir, unreadable_files=None):
+    """Return (parsed_files, syntax_errors, total_lines), skipping unreadable paths."""
     parsed = []
     syntax_errors = []
     total_lines = 0
@@ -159,7 +171,26 @@ def _parse_python_files_safe(source_dir):
         if path.is_symlink() or not path.resolve().is_relative_to(resolved_root):
             continue
         file_name = path.relative_to(source_dir).as_posix()
-        source = path.read_text(encoding="utf-8")
+        if not path.is_file():
+            if unreadable_files is not None:
+                unreadable_files.append(
+                    {
+                        "file_name": file_name,
+                        "message": "Not a regular readable file (directory or special entry).",
+                    }
+                )
+            continue
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (PermissionError, OSError, UnicodeDecodeError) as exc:
+            if unreadable_files is not None:
+                unreadable_files.append(
+                    {
+                        "file_name": file_name,
+                        "message": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            continue
         total_lines += len(source.splitlines())
         try:
             tree = ast.parse(source, filename=str(path))
@@ -182,7 +213,7 @@ def _parse_python_files(source_dir):
     for path in sorted(source_dir.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
-        if path.is_symlink() or not path.resolve().is_relative_to(resolved_root):
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(resolved_root):
             continue
         source = path.read_text(encoding="utf-8")
         try:

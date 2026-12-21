@@ -11,8 +11,11 @@ that comments and ordinary strings are ignored.
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
-from app.discovery.scanner import discover_flags, format_report
+from app.dependencies.analyzer import build_graph
+from app.discovery.scanner import discover_flags, discover_flags_with_diagnostics, format_report
+from app.risk.detector import detect_risks
 
 SAMPLE_APP = Path(__file__).resolve().parents[1] / "sample_app"
 
@@ -87,10 +90,91 @@ def label_only():
     return True
 
 
+def check_unreadable_python_files_skipped_with_warning() -> bool:
+    print()
+    print("=== File-access error handling ===")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        valid_file = root / "valid_feature.py"
+        valid_file.write_text(
+            "def run(ctx):\n"
+            "    if is_enabled('ALPHA_FLAG') and is_enabled('BETA_FLAG'):\n"
+            "        ctx['ok'] = True\n",
+            encoding="utf-8",
+        )
+        # Directory whose name ends with .py (mirrors .cookiecutter/includes/conf/gunicorn-dev.conf.py).
+        (root / "dir_as_py.py").mkdir()
+
+        usages, diagnostics = discover_flags_with_diagnostics(root)
+        discovered_names = {u.flag_name for u in usages}
+        if discovered_names != {"ALPHA_FLAG", "BETA_FLAG"}:
+            print(f"FAIL: unexpected flags with .py directory present: {sorted(discovered_names)}")
+            return False
+        if not diagnostics.unreadable_files or not any(
+            "unreadable Python path" in w for w in diagnostics.warnings
+        ):
+            print(f"FAIL: expected warning for .py directory, got warnings={diagnostics.warnings}")
+            return False
+
+        # Valid file alongside simulated PermissionError and OSError files.
+        perm_file = root / "locked_perm.py"
+        perm_file.write_text("if is_enabled('HIDDEN_PERM'):\n    pass\n", encoding="utf-8")
+        oserr_file = root / "broken_os.py"
+        oserr_file.write_text("if is_enabled('HIDDEN_OS'):\n    pass\n", encoding="utf-8")
+
+        orig_read_text = Path.read_text
+
+        def fake_read_text(self: Path, *args, **kwargs):
+            if self.name == "locked_perm.py":
+                raise PermissionError(13, "Permission denied", str(self))
+            if self.name == "broken_os.py":
+                raise OSError(5, "Input/output error", str(self))
+            return orig_read_text(self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", fake_read_text):
+            usages2, diag2 = discover_flags_with_diagnostics(root)
+            graph = build_graph(root, skip_syntax_errors=True)
+            risk_report = detect_risks(root, skip_syntax_errors=True)
+
+        if {u.flag_name for u in usages2} != {"ALPHA_FLAG", "BETA_FLAG"}:
+            print(f"FAIL: expected only valid flags after skipping unreadable files, got {usages2}")
+            return False
+        skipped_files = {item["file_name"] for item in diag2.unreadable_files}
+        if not {"dir_as_py.py", "locked_perm.py", "broken_os.py"}.issubset(skipped_files):
+            print(f"FAIL: missing unreadable entries: {diag2.unreadable_files}")
+            return False
+        node_labels = {attrs.get("label") for _, attrs in graph.nodes(data=True)}
+        if "ALPHA_FLAG" not in node_labels or "BETA_FLAG" not in node_labels:
+            print(f"FAIL: dependency graph missing valid flags when unreadable files skipped: {node_labels}")
+            return False
+        if len(risk_report.risks) != 1:
+            print(f"FAIL: expected 1 risk pair from valid file, got {risk_report.risks}")
+            return False
+
+        # Unrelated programming errors must not be silently swallowed.
+        def unexpected_bug_read_text(self: Path, *args, **kwargs):
+            if self.name == "locked_perm.py":
+                raise RuntimeError("unexpected programming error")
+            return orig_read_text(self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", unexpected_bug_read_text):
+            try:
+                discover_flags_with_diagnostics(root)
+                print("FAIL: RuntimeError was unexpectedly suppressed")
+                return False
+            except RuntimeError:
+                pass
+
+    print("unreadable .py paths (dir, PermissionError, OSError): skipped with warnings.")
+    print("valid sibling flags, graph, risks preserved; unrelated RuntimeError propagated.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     ignore_ok = check_comments_and_strings_are_ignored()
-    if sample_ok and ignore_ok:
+    file_access_ok = check_unreadable_python_files_skipped_with_warning()
+    if sample_ok and ignore_ok and file_access_ok:
         return 0
     return 1
 
