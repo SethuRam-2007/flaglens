@@ -40,8 +40,24 @@ def build_graph(source_dir, skip_syntax_errors=False):
     graph = nx.DiGraph()
     _add_files_and_functions(graph, parsed_files)
     _add_flag_edges(graph, source_dir, skip_syntax_errors=skip_syntax_errors)
-    _add_call_edges(graph, parsed_files, files, functions)
-    graph.graph["shared_variables"] = _find_shared_variables(parsed_files)
+    module_scope_files = {
+        attrs["file"]
+        for _nid, attrs in graph.nodes(data=True)
+        if attrs.get("kind") == "function"
+        and attrs.get("label") == "<module>"
+        and attrs.get("file")
+    }
+    _add_call_edges(
+        graph,
+        parsed_files,
+        files,
+        functions,
+        module_scope_files=module_scope_files,
+    )
+    graph.graph["shared_variables"] = _find_shared_variables(
+        parsed_files,
+        module_scope_files=module_scope_files,
+    )
     return graph
 
 
@@ -224,22 +240,44 @@ def _add_flag_edges(graph, source_dir, skip_syntax_errors=False):
                 label=usage.function_name,
                 file=usage.file_name,
             )
+            file_id = _file_id(usage.file_name)
+            if file_id in graph:
+                graph.add_edge(function_id, file_id, relation="defined_in")
         graph.add_edge(_flag_id(usage.flag_name), function_id, relation="checks")
     graph.graph["flag_order"] = order
 
 
-def _add_call_edges(graph, parsed_files, files, functions):
-    """Connect functions and class methods to project callables they statically invoke."""
+def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=None):
+    """Connect functions, class methods, and flagged module scopes to callees."""
     known_files = set(files)
     functions_by_file = {
         file_name: set(names) for file_name, names in functions.items()
     }
     classes_by_file = _index_classes(parsed_files)
+    flagged_modules = set(module_scope_files or ())
 
     for file_name, tree in parsed_files:
         aliases = _function_aliases(tree, file_name, known_files, functions_by_file)
         class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
         modules = _module_aliases(tree, file_name, known_files)
+
+        if file_name in flagged_modules:
+            caller_id = _function_id(file_name, "<module>")
+            mod_visitor = _CallVisitor(
+                caller_id=caller_id,
+                current_file=file_name,
+                aliases=aliases,
+                class_aliases=class_aliases,
+                modules=modules,
+                functions_by_file=functions_by_file,
+                classes_by_file=classes_by_file,
+            )
+            for stmt in tree.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                mod_visitor.visit(stmt)
+            for callee_id in mod_visitor.calls:
+                graph.add_edge(caller_id, callee_id, relation="calls")
 
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -290,8 +328,8 @@ def _method_receiver(fn_node, method_kind):
     return args[0].arg, method_kind
 
 
-def _find_shared_variables(parsed_files):
-    """Return names used by at least two functions or methods.
+def _find_shared_variables(parsed_files, module_scope_files=None):
+    """Return names used by at least two functions, methods, or flagged module scopes.
 
     Counts module variables, dictionary keys, and class-scoped instance/class
     attributes (`ClassName.attr`) so attributes on different classes stay isolated.
@@ -299,10 +337,24 @@ def _find_shared_variables(parsed_files):
     users = {}
     classes_by_file = _index_classes(parsed_files)
     known_files = {file_name for file_name, _tree in parsed_files}
+    flagged_modules = set(module_scope_files or ())
 
     for file_name, tree in parsed_files:
         module_names = _module_level_names(tree)
         class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
+        if file_name in flagged_modules:
+            mod_collector = _NameUseCollector(
+                module_names=module_names,
+                class_aliases=class_aliases,
+            )
+            for stmt in tree.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                mod_collector.visit(stmt)
+            for name in mod_collector.names:
+                users.setdefault(name, []).append(
+                    {"name": "<module>", "file": file_name}
+                )
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 collector = _NameUseCollector(

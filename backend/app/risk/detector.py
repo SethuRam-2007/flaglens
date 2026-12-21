@@ -146,6 +146,7 @@ def detect_risks(
     shared_var_index = _index_graph_shared_variables(graph)
 
     evidence_counter = 0
+    unresolved_scopes: set[str] = set()
 
     def next_evidence_id() -> str:
         nonlocal evidence_counter
@@ -163,6 +164,7 @@ def detect_risks(
             function_facts=function_facts,
             shared_var_index=shared_var_index,
             next_evidence_id=next_evidence_id,
+            unresolved_scopes=unresolved_scopes,
         )
         interactions.append(interaction)
 
@@ -203,6 +205,24 @@ def detect_risks(
             f"Discovered {len(flag_order)} flag(s); at least 2 flags are needed for pairwise interaction analysis."
         )
     report_limitations = list(limitations) if limitations is not None else list(DEFAULT_RISK_LIMITATIONS)
+    if any(fn_id.endswith(":<module>") for fn_id in function_facts):
+        mod_note = (
+            "Module-level (<module>) flag checks are modeled via top-level AST statements; "
+            "dynamic module initialization and import side effects are not executed."
+        )
+        if mod_note not in report_limitations:
+            report_limitations.append(mod_note)
+    if unresolved_scopes:
+        unresolved_list = ", ".join(sorted(unresolved_scopes))
+        report_warnings.append(
+            f"Skipped unresolvable AST scope evidence for node(s): {unresolved_list}."
+        )
+        scope_note = (
+            "Some graph scope nodes lacked matching AST definitions and were reported "
+            "without fabricated evidence."
+        )
+        if scope_note not in report_limitations:
+            report_limitations.append(scope_note)
 
     return RiskReport(
         schema_version=SCHEMA_VERSION,
@@ -511,6 +531,26 @@ def _analyze_functions(
             )
             analyzer.analyze(fn_node)
             facts[fn_id] = analyzer.result()
+
+        module_fn_id = f"function:{file_name}:<module>"
+        if module_fn_id in graph:
+            mod_analyzer = _FunctionBodyAnalyzer(
+                function_id=module_fn_id,
+                file_name=file_name,
+                function_name="<module>",
+                known_flags=known_flags,
+                flag_aliases=aliases,
+                module_names=module_names,
+                call_targets=call_targets_by_fn.get(module_fn_id, {}),
+                class_name=None,
+                receiver_name=None,
+                classes_by_file=classes_by_file,
+                class_aliases=class_aliases,
+                module_aliases=module_aliases,
+                call_target_ids=call_target_ids_by_fn.get(module_fn_id, set()),
+            )
+            mod_analyzer.analyze_statements(tree.body)
+            facts[module_fn_id] = mod_analyzer.result()
     return facts
 
 
@@ -580,8 +620,12 @@ class _FunctionBodyAnalyzer:
                 inferred = self._infer_class_ref(arg.annotation)
                 if inferred is not None:
                     self.local_instance_types[arg.arg] = inferred
+        self.analyze_statements(fn_node.body)
+
+    def analyze_statements(self, statements: list[ast.stmt]) -> None:
+        """Walk a top-level or callable statement block and finalize local-read tracking."""
         self._walk_block(
-            fn_node.body,
+            statements,
             branch_ctx=(),
             branch_path=(),
             guards=[],
@@ -1843,6 +1887,7 @@ def _evaluate_pair(
     function_facts: dict[str, _FunctionFacts],
     shared_var_index: dict[str, set[str]],
     next_evidence_id: Any,
+    unresolved_scopes: set[str] | None = None,
 ) -> RiskInteraction:
     pair_flags = [flag_a, flag_b]
     pair_id = "+".join(sorted(pair_flags))
@@ -1859,10 +1904,14 @@ def _evaluate_pair(
     # 1. Shared Functions & Pipeline Coupling (max 20)
     s_func = 0
     if direct_overlap:
-        fn_pts = min(15, 10 + 5 * (len(direct_overlap) - 1))
-        s_func += fn_pts
-        first_fn = function_facts.get(direct_overlap[0])
-        if first_fn:
+        resolved_overlap = [fn_id for fn_id in direct_overlap if fn_id in function_facts]
+        if unresolved_scopes is not None:
+            unresolved_scopes.update(fn_id for fn_id in direct_overlap if fn_id not in function_facts)
+        if resolved_overlap:
+            fn_pts = min(15, 10 + 5 * (len(resolved_overlap) - 1))
+            s_func += fn_pts
+            anchor_overlap_id = resolved_overlap[0]
+            first_fn = function_facts[anchor_overlap_id]
             evidence.append(
                 RiskEvidence(
                     evidence_id=next_evidence_id(),
@@ -1875,13 +1924,13 @@ def _evaluate_pair(
                     symbol=first_fn.function_name,
                     involved_flags=pair_flags,
                     graph_path=_build_pair_graph_path(
-                        graph, flag_a, flag_b, direct_overlap[0], via_caller=False
+                        graph, flag_a, flag_b, anchor_overlap_id, via_caller=False
                     ),
                     summary=(
                         f"Both {flag_a} and {flag_b} reach shared function "
                         f"'{first_fn.file_name}:{first_fn.function_name}'."
                     ),
-                    details={"relationship": "direct_overlap", "functions": direct_overlap},
+                    details={"relationship": "direct_overlap", "functions": resolved_overlap},
                 )
             )
 
@@ -1929,6 +1978,7 @@ def _evaluate_pair(
         shared_var_index=shared_var_index,
         graph=graph,
         next_evidence_id=next_evidence_id,
+        unresolved_scopes=unresolved_scopes,
     )
     evidence.extend(state_evidences)
 
@@ -1960,9 +2010,13 @@ def _evaluate_pair(
     # 3. Conditional Execution Path Coupling (max 20 normally; up to 30 with precedence suppression)
     s_cond = 0
     same_fn_flags = sorted(flag_direct_fns.get(flag_a, set()) & flag_direct_fns.get(flag_b, set()))
-    if same_fn_flags:
+    resolved_same_fn = [fn_id for fn_id in same_fn_flags if fn_id in function_facts]
+    if unresolved_scopes is not None:
+        unresolved_scopes.update(fn_id for fn_id in same_fn_flags if fn_id not in function_facts)
+    if resolved_same_fn:
         s_cond += 10
-        fn_facts = function_facts[same_fn_flags[0]]
+        anchor_same_fn_id = resolved_same_fn[0]
+        fn_facts = function_facts[anchor_same_fn_id]
         evidence.append(
             RiskEvidence(
                 evidence_id=next_evidence_id(),
@@ -1974,14 +2028,14 @@ def _evaluate_pair(
                 line_number=None,
                 symbol=fn_facts.function_name,
                 involved_flags=pair_flags,
-                graph_path=[f"flag:{flag_a}", same_fn_flags[0], f"flag:{flag_b}"],
+                graph_path=[f"flag:{flag_a}", anchor_same_fn_id, f"flag:{flag_b}"],
                 summary=f"Both flags branch inside the same function '{fn_facts.function_name}'.",
                 details={"branch_scope": "intra_function"},
             )
         )
 
     pair_set = {flag_a, flag_b}
-    for fn_id in same_fn_flags:
+    for fn_id in resolved_same_fn:
         fn_facts = function_facts.get(fn_id)
         if not fn_facts:
             continue
@@ -2194,6 +2248,7 @@ def _evaluate_shared_variables(
     shared_var_index: dict[str, set[str]],
     graph: nx.DiGraph,
     next_evidence_id: Any,
+    unresolved_scopes: set[str] | None = None,
 ) -> tuple[int, list[str], list[RiskEvidence]]:
     all_direct_fns = {fn_id for fns in flag_direct_fns.values() for fn_id in fns}
     graph_symbols = {
@@ -2240,15 +2295,24 @@ def _evaluate_shared_variables(
         pattern, pts, severity, anchor_fn_id, anchor_event, summary = classification
         total_pts += pts
         conflicting_symbols.append(sym)
-        anchor_facts = function_facts[anchor_fn_id]
+        anchor_facts = function_facts.get(anchor_fn_id)
+        if anchor_facts is not None:
+            anchor_file = anchor_facts.file_name
+            anchor_fn_name = anchor_facts.function_name
+        else:
+            if unresolved_scopes is not None:
+                unresolved_scopes.add(anchor_fn_id)
+            node_attrs = graph.nodes.get(anchor_fn_id, {})
+            anchor_file = node_attrs.get("file", "")
+            anchor_fn_name = node_attrs.get("label", anchor_fn_id)
         evidences.append(
             RiskEvidence(
                 evidence_id=next_evidence_id(),
                 signal_type="SHARED_STATE",
                 severity=severity,
                 points=pts,
-                file_path=anchor_facts.file_name,
-                function_name=anchor_facts.function_name,
+                file_path=anchor_file,
+                function_name=anchor_fn_name,
                 line_number=anchor_event.line_number,
                 symbol=sym,
                 involved_flags=[flag_a, flag_b],
