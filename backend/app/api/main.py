@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from app.explainability.explainer import generate_explanations, save_explanations
-from app.projects.archive import ArchiveValidationError
+from app.projects.archive import ArchiveValidationError, MAX_UPLOAD_BYTES
 from app.projects.manager import (
     ProjectExecutionForbiddenError,
     ProjectManager,
@@ -26,6 +26,38 @@ class AnalyzeRequest(BaseModel):
 
     source_dir: str | None = None
     project_id: str | None = None
+
+
+_UPLOAD_CHUNK_SIZE = 64 * 1024
+
+
+async def _read_bounded_upload(
+    upload_file: UploadFile,
+    max_bytes: int = MAX_UPLOAD_BYTES,
+    chunk_size: int = _UPLOAD_CHUNK_SIZE,
+) -> bytes:
+    """Read an uploaded file in bounded chunks using actual received bytes."""
+    chunks: list[bytes] = []
+    total_read = 0
+    while True:
+        remaining = max_bytes - total_read
+        to_read = min(chunk_size, remaining + 1)
+        chunk = await upload_file.read(to_read)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
+            msg = f"Archive exceeds maximum upload size of {limit_mb} MB."
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "message": msg,
+                    "validation_errors": [msg],
+                },
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def create_app(
@@ -94,8 +126,8 @@ def create_app(
         file: UploadFile = File(...),
         project_name: str | None = Form(default=None),
     ) -> dict[str, Any]:
-        archive_bytes = await file.read()
         try:
+            archive_bytes = await _read_bounded_upload(file, max_bytes=MAX_UPLOAD_BYTES)
             metadata = manager.create_uploaded_project(
                 archive_bytes=archive_bytes,
                 filename=file.filename,
@@ -109,6 +141,8 @@ def create_app(
                     "validation_errors": exc.errors,
                 },
             ) from exc
+        finally:
+            await file.close()
 
         return {
             "project_id": metadata["project_id"],

@@ -14,6 +14,7 @@ From the flaglens folder:
 """
 
 from io import BytesIO
+import asyncio
 import json
 from pathlib import Path
 import shutil
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import zipfile
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -28,9 +30,10 @@ PROJECT_ROOT = BACKEND_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.api.main import create_app  # noqa: E402
+from app.api.main import _read_bounded_upload, create_app  # noqa: E402
 from app.dependencies.analyzer import _parse_python_files as dep_parse  # noqa: E402
 from app.discovery.scanner import _parse_python_files_safe as disc_parse_safe  # noqa: E402
+from app.projects.archive import MAX_UPLOAD_BYTES  # noqa: E402
 from app.projects.manager import ProjectManager  # noqa: E402
 from app.risk.detector import _parse_python_files as risk_parse  # noqa: E402
 from app.testgen.generator import (  # noqa: E402
@@ -334,12 +337,141 @@ def check_verifier_untrusted_test_rejection_and_trusted_demo() -> None:
         assert run_res["summary"]["confirmed_failures"] == 1
 
 
+def _padded_valid_zip(target_size: int, py_source: bytes) -> bytes:
+    """Create a valid ZIP_STORED Python archive whose exact byte length equals target_size."""
+    def _build(content: bytes) -> bytes:
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("app.py", content)
+        return buf.getvalue()
+
+    prefix = py_source + b"\n# "
+    overhead = len(_build(prefix))
+    pad_needed = target_size - overhead
+    if pad_needed < 0:
+        raise ValueError(f"Base ZIP ({overhead} bytes) exceeds target_size ({target_size}).")
+    result = _build(prefix + (b"P" * pad_needed))
+    assert len(result) == target_size, f"Expected {target_size} bytes, got {len(result)}"
+    return result
+
+
+def check_upload_size_limits_and_cleanup() -> None:
+    class _ChunkTrackingUpload:
+        def __init__(self, total_bytes: int, reported_size: int | None) -> None:
+            self.remaining = total_bytes
+            self.size = reported_size
+            self.read_calls = 0
+            self.closed = False
+
+        async def read(self, size: int = -1) -> bytes:
+            self.read_calls += 1
+            if self.remaining <= 0:
+                return b""
+            n = self.remaining if size < 0 else min(size, self.remaining)
+            self.remaining -= n
+            return b"A" * n
+
+        async def close(self) -> None:
+            self.closed = True
+
+    # 1. Bounded chunk helper stops immediately once MAX_UPLOAD_BYTES is exceeded, ignoring spoofed small .size
+    tracker = _ChunkTrackingUpload(total_bytes=MAX_UPLOAD_BYTES + 1024 * 1024, reported_size=64)
+    try:
+        asyncio.run(_read_bounded_upload(tracker, max_bytes=MAX_UPLOAD_BYTES, chunk_size=65536))  # type: ignore[arg-type]
+        raise AssertionError("Expected HTTPException(413) when exceeding MAX_UPLOAD_BYTES")
+    except HTTPException as exc:
+        assert exc.status_code == 413
+    # Must stop as soon as total_read == MAX_UPLOAD_BYTES + 1 (well before draining the extra 1 MiB)
+    assert tracker.remaining >= (1024 * 1024 - 65536), (
+        f"Bounded reader drained too much oversized data: remaining={tracker.remaining}"
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = Path(tmpdir)
+        shutil.copytree(SAMPLE_APP, base / "sample_app")
+        ws_root = base / "workspaces"
+        client = TestClient(create_app(project_root=base, workspaces_root=ws_root))
+        trap_file = base / "should_not_execute.txt"
+
+        valid_source = (
+            f'open(r"{trap_file}", "w").write("RAN")\n'
+            'FLAG_SAFE = "FLAG_SAFE"\n'
+            "def is_enabled(name): return False\n"
+            "def run(): return is_enabled(FLAG_SAFE)\n"
+        ).encode("utf-8")
+
+        # 2. Valid ZIP well below limit -> 200 and no code execution
+        r_small = client.post(
+            "/projects/upload",
+            files={"file": ("small.zip", _zip_bytes([("app.py", valid_source)]), "application/zip")},
+        )
+        assert r_small.status_code == 200, r_small.text
+        small_pid = r_small.json()["project_id"]
+        assert client.post(f"/analyze?project_id={small_pid}").status_code == 200
+        assert not trap_file.exists(), "Uploaded Python code must never execute"
+
+        # 3. Valid ZIP exactly at MAX_UPLOAD_BYTES -> 200
+        exact_zip = _padded_valid_zip(MAX_UPLOAD_BYTES, b'EXACT = "EXACT"\ndef f(): return is_enabled(EXACT)\n')
+        r_exact = client.post(
+            "/projects/upload",
+            files={"file": ("exact.zip", exact_zip, "application/zip")},
+        )
+        assert r_exact.status_code == 200, f"Exact 5 MiB limit upload should pass: {r_exact.text}"
+        workspaces_before = {p.name for p in ws_root.iterdir()}
+
+        # 4. ZIP exceeding limit by 1 byte -> 413 and creates no workspace
+        over_by_one = _padded_valid_zip(MAX_UPLOAD_BYTES + 1, b'OVER = "OVER"\n')
+        r_over1 = client.post(
+            "/projects/upload",
+            files={"file": ("over1.zip", over_by_one, "application/zip")},
+        )
+        assert r_over1.status_code == 413, f"Expected 413 for +1 byte archive, got {r_over1.status_code}"
+        assert {p.name for p in ws_root.iterdir()} == workspaces_before
+
+        # 5. Spoofed small Content-Length AND chunked multipart stream without Content-Length -> still 413, no workspace
+        r_spoof = client.post(
+            "/projects/upload",
+            files={"file": ("spoof.zip", over_by_one, "application/zip")},
+            headers={"Content-Length": "42"},
+        )
+        assert r_spoof.status_code == 413, f"Expected 413 despite spoofed Content-Length, got {r_spoof.status_code}"
+        assert {p.name for p in ws_root.iterdir()} == workspaces_before
+
+        boundary = "----FlagLensChunkedBoundary987"
+        multipart_body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="stream.zip"\r\n'
+            "Content-Type: application/zip\r\n\r\n"
+        ).encode("utf-8") + over_by_one + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        def _chunk_iter():
+            for i in range(0, len(multipart_body), 65536):
+                yield multipart_body[i : i + 65536]
+
+        r_no_cl = client.post(
+            "/projects/upload",
+            content=_chunk_iter(),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert r_no_cl.status_code == 413, f"Expected 413 with missing Content-Length stream, got {r_no_cl.status_code}"
+        assert {p.name for p in ws_root.iterdir()} == workspaces_before
+
+        # 6. Malformed ZIP below limit -> 400 and creates no workspace
+        r_badzip = client.post(
+            "/projects/upload",
+            files={"file": ("corrupt.zip", b"not-a-valid-zip-stream", "application/zip")},
+        )
+        assert r_badzip.status_code == 400
+        assert {p.name for p in ws_root.iterdir()} == workspaces_before
+
+
 def main() -> int:
     check_analyze_source_dir_and_poisoning_blocked()
     check_archive_unc_drive_backslash_and_reserved_names()
     check_parser_symlink_containment()
     check_testgen_injection_blocked_and_docstring_safe()
     check_verifier_untrusted_test_rejection_and_trusted_demo()
+    check_upload_size_limits_and_cleanup()
     print("v8 security remediation regression tests: PASSED.")
     return 0
 

@@ -183,7 +183,7 @@ def check_security_rejections(client: TestClient) -> bool:
         "/projects/upload",
         files={"file": ("oversized.zip", oversized, "application/zip")},
     )
-    assert r.status_code == 400, f"Expected 400 for oversized upload, got {r.status_code}"
+    assert r.status_code == 413, f"Expected 413 for oversized upload, got {r.status_code}"
 
     print("security checks: all 14 unsafe/invalid archive cases rejected cleanly.")
     return True
