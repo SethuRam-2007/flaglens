@@ -162,6 +162,8 @@ def detect_risks(
         graph, flag_order, function_facts
     )
     shared_var_index = _index_graph_shared_variables(graph)
+    # Scoped strictly to this read-only graph traversal inside detect_risks.
+    descendants_cache: dict[str, frozenset[str]] = {}
 
     evidence_counter = 0
     unresolved_scopes: set[str] = set()
@@ -183,6 +185,7 @@ def detect_risks(
             shared_var_index=shared_var_index,
             next_evidence_id=next_evidence_id,
             unresolved_scopes=unresolved_scopes,
+            descendants_cache=descendants_cache,
         )
         interactions.append(interaction)
 
@@ -1987,6 +1990,7 @@ def _evaluate_pair(
     shared_var_index: dict[str, set[str]],
     next_evidence_id: Any,
     unresolved_scopes: set[str] | None = None,
+    descendants_cache: dict[str, frozenset[str]] | None = None,
 ) -> RiskInteraction:
     pair_flags = [flag_a, flag_b]
     pair_id = "+".join(sorted(pair_flags))
@@ -1995,7 +1999,13 @@ def _evaluate_pair(
     reach_b = flag_reachable_fns.get(flag_b, set())
     direct_overlap = sorted(reach_a & reach_b)
     common_orchestrators = _find_common_orchestrators(
-        graph, flag_a, flag_b, reach_a, reach_b, function_facts
+        graph,
+        flag_a,
+        flag_b,
+        reach_a,
+        reach_b,
+        function_facts,
+        descendants_cache=descendants_cache,
     )
 
     evidence: list[RiskEvidence] = []
@@ -2296,8 +2306,11 @@ def _find_common_orchestrators(
     reach_a: set[str],
     reach_b: set[str],
     function_facts: dict[str, _FunctionFacts],
+    descendants_cache: dict[str, frozenset[str]] | None = None,
 ) -> list[tuple[str, tuple[str, str] | None]]:
     """Return callers that invoke both flag subgraphs, preferring direct orchestrators."""
+    if descendants_cache is None:
+        descendants_cache = {}
     candidates: list[tuple[int, str, tuple[str, str] | None]] = []
     for node_id, attrs in graph.nodes(data=True):
         if attrs.get("kind") != "function" or _is_infrastructure_function(graph, node_id):
@@ -2305,8 +2318,8 @@ def _find_common_orchestrators(
         facts = function_facts.get(node_id)
         if not facts:
             continue
-        first_a_line = _earliest_call_line(facts, reach_a, graph)
-        first_b_line = _earliest_call_line(facts, reach_b, graph)
+        first_a_line = _earliest_call_line(facts, reach_a, graph, descendants_cache)
+        first_b_line = _earliest_call_line(facts, reach_b, graph, descendants_cache)
         if first_a_line is None or first_b_line is None:
             continue
         direct_callees = {callee for _ln, callee in facts.call_order}
@@ -2326,14 +2339,25 @@ def _earliest_call_line(
     facts: _FunctionFacts,
     target_set: set[str],
     graph: nx.DiGraph,
+    descendants_cache: dict[str, frozenset[str]] | None = None,
 ) -> int | None:
     for line_no, callee in facts.call_order:
         if callee in target_set:
             return line_no
-        # Check 1-hop transitive reachability from callee
-        for nxt in nx.descendants(graph, callee) if callee in graph else ():
-            if nxt in target_set:
-                return line_no
+        # Check transitive reachability from callee
+        if descendants_cache is not None:
+            descendants = descendants_cache.get(callee)
+            if descendants is None:
+                descendants = (
+                    frozenset(nx.descendants(graph, callee))
+                    if callee in graph
+                    else frozenset()
+                )
+                descendants_cache[callee] = descendants
+        else:
+            descendants = nx.descendants(graph, callee) if callee in graph else ()
+        if not target_set.isdisjoint(descendants):
+            return line_no
     return None
 
 

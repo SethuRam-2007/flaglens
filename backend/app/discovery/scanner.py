@@ -58,15 +58,30 @@ def discover_flags_with_diagnostics(source_dir):
         unreadable_files=unreadable_files,
     )
     feature_registry = build_feature_registry(parsed_files)
-    known_flags = _collect_flag_names(parsed_files, feature_registry=feature_registry)
+    waffle_bindings_by_file = {
+        file_name: collect_waffle_bindings(tree)
+        for file_name, tree in parsed_files
+    }
+    feature_bindings_by_file = {
+        file_name: collect_file_feature_bindings(file_name, tree, feature_registry)
+        for file_name, tree in parsed_files
+    }
+    known_flags = _collect_flag_names(
+        parsed_files,
+        feature_registry=feature_registry,
+        waffle_bindings_by_file=waffle_bindings_by_file,
+        feature_bindings_by_file=feature_bindings_by_file,
+    )
 
     usages = []
     unsupported_patterns = []
     for file_name, tree in parsed_files:
-        feature_bindings = collect_file_feature_bindings(file_name, tree, feature_registry)
+        waffle_bindings = waffle_bindings_by_file[file_name]
+        feature_bindings = feature_bindings_by_file[file_name]
         scanner = _FlagCheckVisitor(
             file_name,
             known_flags,
+            waffle_bindings=waffle_bindings,
             feature_bindings=feature_bindings,
             feature_registry=feature_registry,
         )
@@ -76,6 +91,7 @@ def discover_flags_with_diagnostics(source_dir):
             _detect_unsupported_patterns(
                 file_name,
                 tree,
+                waffle_bindings=waffle_bindings,
                 feature_bindings=feature_bindings,
                 feature_registry=feature_registry,
             )
@@ -137,15 +153,28 @@ def discover_flags(source_dir):
 
     parsed_files = _parse_python_files(source_dir)
     feature_registry = build_feature_registry(parsed_files)
-    known_flags = _collect_flag_names(parsed_files, feature_registry=feature_registry)
+    waffle_bindings_by_file = {
+        file_name: collect_waffle_bindings(tree)
+        for file_name, tree in parsed_files
+    }
+    feature_bindings_by_file = {
+        file_name: collect_file_feature_bindings(file_name, tree, feature_registry)
+        for file_name, tree in parsed_files
+    }
+    known_flags = _collect_flag_names(
+        parsed_files,
+        feature_registry=feature_registry,
+        waffle_bindings_by_file=waffle_bindings_by_file,
+        feature_bindings_by_file=feature_bindings_by_file,
+    )
 
     usages = []
     for file_name, tree in parsed_files:
-        feature_bindings = collect_file_feature_bindings(file_name, tree, feature_registry)
         scanner = _FlagCheckVisitor(
             file_name,
             known_flags,
-            feature_bindings=feature_bindings,
+            waffle_bindings=waffle_bindings_by_file[file_name],
+            feature_bindings=feature_bindings_by_file[file_name],
             feature_registry=feature_registry,
         )
         scanner.visit(tree)
@@ -249,7 +278,12 @@ def _parse_python_files(source_dir):
     return parsed
 
 
-def _collect_flag_names(parsed_files, feature_registry=None):
+def _collect_flag_names(
+    parsed_files,
+    feature_registry=None,
+    waffle_bindings_by_file=None,
+    feature_bindings_by_file=None,
+):
     """Find flag names before looking for checks.
 
     A definition looks like:  NEW_PAYMENT = "NEW_PAYMENT"
@@ -275,11 +309,19 @@ def _collect_flag_names(parsed_files, feature_registry=None):
             file_name, tree = item
         else:
             file_name, tree = "<module>", item
-        waffle_bindings = collect_waffle_bindings(tree)
+        waffle_bindings = (
+            waffle_bindings_by_file[file_name]
+            if waffle_bindings_by_file is not None and file_name in waffle_bindings_by_file
+            else collect_waffle_bindings(tree)
+        )
         feature_bindings = (
-            collect_file_feature_bindings(file_name, tree, feature_registry)
-            if feature_registry is not None
-            else None
+            feature_bindings_by_file[file_name]
+            if feature_bindings_by_file is not None and file_name in feature_bindings_by_file
+            else (
+                collect_file_feature_bindings(file_name, tree, feature_registry)
+                if feature_registry is not None
+                else None
+            )
         )
         for node, shadowed, active_class in _iter_nodes_with_param_scopes(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1:
@@ -928,11 +970,18 @@ _UNSUPPORTED_CALL_NAMES = {
 }
 
 
-def _detect_unsupported_patterns(file_name, tree, feature_bindings=None, feature_registry=None):
+def _detect_unsupported_patterns(
+    file_name,
+    tree,
+    waffle_bindings=None,
+    feature_bindings=None,
+    feature_registry=None,
+):
     """Identify common untracked or dynamic flag checks for reporting limitations."""
     findings = []
     seen = set()
-    waffle_bindings = collect_waffle_bindings(tree)
+    if waffle_bindings is None:
+        waffle_bindings = collect_waffle_bindings(tree)
     if feature_registry is None:
         feature_registry = build_feature_registry([(file_name, tree)])
     if feature_bindings is None:
