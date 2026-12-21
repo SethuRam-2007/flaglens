@@ -19,7 +19,7 @@ from app.dependencies.analyzer import (
     _module_aliases,
     build_graph,
 )
-from app.discovery.scanner import discover_flags
+from app.discovery.scanner import discover_flags, extract_request_feature_flag
 from app.risk.models import RiskEvidence, RiskInteraction, RiskReport
 
 HIGH_RISK_THRESHOLD = 70
@@ -112,7 +112,12 @@ class _FunctionFacts:
 DEFAULT_RISK_LIMITATIONS = [
     "Risk scores (0-100) are static heuristic rankings, not proven probabilities of runtime failure.",
     "A LOW risk score does not guarantee that enabling a flag combination is safe at runtime.",
-    "Only explicit is_enabled(...) checks, top-level functions, and statically resolvable class/instance/static methods are modeled; dynamic dispatch and inherited MRO methods are not resolved.",
+    (
+        "Only explicit is_enabled(...) and literal request.feature(...) / self.request.feature(...) "
+        "checks, top-level/module scopes, and statically resolvable class/instance/static methods are "
+        "modeled; dynamic flag names, arbitrary <obj>.feature(...) calls, dynamic dispatch, and "
+        "inherited MRO methods are not resolved."
+    ),
 ]
 
 
@@ -1062,7 +1067,10 @@ class _FunctionBodyAnalyzer:
         for sub in nodes:
             if isinstance(sub, ast.Call):
                 callee_name = _call_name(sub.func)
-                if skip_flag_calls and callee_name == "is_enabled":
+                if skip_flag_calls and (
+                    callee_name == "is_enabled"
+                    or extract_request_feature_flag(sub) is not None
+                ):
                     continue
                 target_id = self._resolve_call_target(sub.func)
                 if target_id:
@@ -1328,6 +1336,11 @@ class _FunctionBodyAnalyzer:
             return None
 
         if not isinstance(test, ast.Call):
+            return None
+        req_flag = extract_request_feature_flag(test)
+        if req_flag is not None:
+            if req_flag in self.known_flags:
+                return req_flag, True
             return None
         func_name = _call_name(test.func)
         if func_name != "is_enabled":
@@ -1636,6 +1649,8 @@ class _FunctionBodyAnalyzer:
                 elif isinstance(sub, ast.Return):
                     has_return = True
                 elif isinstance(sub, ast.Call):
+                    if extract_request_feature_flag(sub) is not None:
+                        continue
                     cname = _call_name(sub.func)
                     if cname and cname != "is_enabled":
                         callees.add(cname)

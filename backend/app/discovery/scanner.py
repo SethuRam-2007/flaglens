@@ -89,12 +89,12 @@ def discover_flags_with_diagnostics(source_dir):
         )
     if unsupported_patterns:
         warnings.append(
-            f"Detected {len(unsupported_patterns)} potential unsupported feature-flag check(s) "
-            "(FlagLens statically tracks is_enabled(...) checks)."
+            f"Detected {len(unsupported_patterns)} potential unsupported or dynamic feature-flag check(s) "
+            "(FlagLens statically tracks is_enabled(...) and literal request.feature(...) checks)."
         )
     if not usages:
         warnings.append(
-            "No supported is_enabled(...) feature-flag checks were found in the analyzed Python files."
+            "No supported is_enabled(...) or literal request.feature(...) feature-flag checks were found in the analyzed Python files."
         )
 
     diagnostics = DiscoveryDiagnostics(
@@ -258,6 +258,9 @@ def _collect_flag_names(trees):
                 argument = _flag_argument(node)
                 if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
                     add(argument.value)
+            req_flag = extract_request_feature_flag(node)
+            if req_flag:
+                add(req_flag)
     return names
 
 
@@ -271,6 +274,53 @@ def _is_flag_check_call(node):
     if isinstance(func, ast.Attribute):
         return func.attr == "is_enabled"
     return False
+
+
+def _is_request_feature_target(func):
+    """True only for `request.feature` or `self.request.feature` attribute calls."""
+    if not isinstance(func, ast.Attribute) or func.attr != "feature":
+        return False
+    value = func.value
+    if isinstance(value, ast.Name) and value.id == "request":
+        return True
+    if (
+        isinstance(value, ast.Attribute)
+        and value.attr == "request"
+        and isinstance(value.value, ast.Name)
+        and value.value.id == "self"
+    ):
+        return True
+    return False
+
+
+def _request_feature_argument(call):
+    """Return the single flag argument passed to request.feature(...), or None."""
+    if len(call.args) == 1 and not call.keywords:
+        return call.args[0]
+    if not call.args and len(call.keywords) == 1:
+        kw = call.keywords[0]
+        if kw.arg in {"name", "feature"}:
+            return kw.value
+    return None
+
+
+def extract_request_feature_flag(node):
+    """Return literal flag name for `request.feature("...")` or `self.request.feature("...")`.
+
+    Conservative static rule: only recognizes `request.feature(<str_literal>)` and
+    `self.request.feature(<str_literal>)` with a single non-empty, single-line string
+    literal argument. Dynamic expressions and arbitrary `<obj>.feature(...)` calls are
+    ignored to prevent false positives.
+    """
+    if not isinstance(node, ast.Call) or not _is_request_feature_target(node.func):
+        return None
+    argument = _request_feature_argument(node)
+    if not (isinstance(argument, ast.Constant) and isinstance(argument.value, str)):
+        return None
+    value = argument.value
+    if not value.strip() or "\n" in value or "\r" in value or "\x00" in value:
+        return None
+    return value
 
 
 def _flag_argument(call):
@@ -346,6 +396,10 @@ class _FlagCheckVisitor(ast.NodeVisitor):
             flag_name = self._flag_name_from_argument(_flag_argument(node))
             if flag_name:
                 self._record(flag_name, getattr(node, "lineno", None))
+        else:
+            req_flag = extract_request_feature_flag(node)
+            if req_flag:
+                self._record(req_flag, getattr(node, "lineno", None))
         self.generic_visit(node)
 
     def _resolve(self, name):
@@ -400,6 +454,25 @@ def _detect_unsupported_patterns(file_name, tree):
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
+        lineno = getattr(node, "lineno", None)
+        if _is_request_feature_target(node.func) and extract_request_feature_flag(node) is None:
+            arg = _request_feature_argument(node)
+            if arg is not None or node.args or node.keywords:
+                key = (file_name, lineno, "request.feature")
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(
+                        {
+                            "file_name": file_name,
+                            "line_number": lineno,
+                            "pattern": "request.feature(<dynamic>)",
+                            "summary": (
+                                f"Call to 'request.feature(...)' at {file_name}:{lineno} "
+                                "uses a non-literal or unsupported argument and cannot be resolved statically."
+                            ),
+                        }
+                    )
+            continue
         name = None
         if isinstance(node.func, ast.Name):
             name = node.func.id
@@ -407,7 +480,6 @@ def _detect_unsupported_patterns(file_name, tree):
             name = node.func.attr
         if name not in _UNSUPPORTED_CALL_NAMES:
             continue
-        lineno = getattr(node, "lineno", None)
         key = (file_name, lineno, name)
         if key in seen:
             continue
@@ -417,7 +489,7 @@ def _detect_unsupported_patterns(file_name, tree):
                 "file_name": file_name,
                 "line_number": lineno,
                 "pattern": f"{name}(...)",
-                "summary": f"Call to '{name}(...)' at {file_name}:{lineno} is not a tracked is_enabled(...) pattern.",
+                "summary": f"Call to '{name}(...)' at {file_name}:{lineno} is not a tracked flag-check pattern.",
             }
         )
     return findings

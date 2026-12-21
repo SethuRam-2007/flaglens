@@ -66,6 +66,7 @@ jobs:
           python backend/test_v8_docker.py
           python backend/test_v8_security.py
           python backend/test_v8_module_scope.py
+          python backend/test_request_feature_recognition.py
 
       - name: Run static feature-flag analysis and quality gate
         id: flaglens_gate
