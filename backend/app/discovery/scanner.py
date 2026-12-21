@@ -14,6 +14,7 @@ not a check, so it is ignored.
 """
 
 import ast
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -90,11 +91,11 @@ def discover_flags_with_diagnostics(source_dir):
     if unsupported_patterns:
         warnings.append(
             f"Detected {len(unsupported_patterns)} potential unsupported or dynamic feature-flag check(s) "
-            "(FlagLens statically tracks is_enabled(...) and literal request.feature(...) checks)."
+            "(FlagLens statically tracks is_enabled(...), literal request.feature(...), and Django Waffle checks)."
         )
     if not usages:
         warnings.append(
-            "No supported is_enabled(...) or literal request.feature(...) feature-flag checks were found in the analyzed Python files."
+            "No supported is_enabled(...), literal request.feature(...), or Django Waffle feature-flag checks were found in the analyzed Python files."
         )
 
     diagnostics = DiscoveryDiagnostics(
@@ -243,7 +244,8 @@ def _collect_flag_names(trees):
             names.append(name)
 
     for tree in trees:
-        for node in ast.walk(tree):
+        waffle_bindings = collect_waffle_bindings(tree)
+        for node, shadowed in _iter_nodes_with_param_scopes(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1:
                 target = node.targets[0]
                 value = node.value
@@ -254,13 +256,17 @@ def _collect_flag_names(trees):
                     and target.id == value.value
                 ):
                     add(target.id)
-            if _is_flag_check_call(node):
-                argument = _flag_argument(node)
-                if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-                    add(argument.value)
-            req_flag = extract_request_feature_flag(node)
-            if req_flag:
-                add(req_flag)
+            elif isinstance(node, ast.Call):
+                if _is_flag_check_call(node):
+                    argument = _flag_argument(node)
+                    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                        add(argument.value)
+                req_flag = extract_request_feature_flag(node)
+                if req_flag:
+                    add(req_flag)
+                waffle_flag = extract_waffle_flag(node, waffle_bindings, shadowed=shadowed)
+                if waffle_flag:
+                    add(waffle_flag)
     return names
 
 
@@ -304,6 +310,148 @@ def _request_feature_argument(call):
     return None
 
 
+def _valid_literal_flag_string(argument):
+    if not (isinstance(argument, ast.Constant) and isinstance(argument.value, str)):
+        return None
+    value = argument.value
+    if not value.strip() or "\n" in value or "\r" in value or "\x00" in value:
+        return None
+    return value
+
+
+_WAFFLE_CHECK_FUNCTIONS = frozenset(
+    {"switch_is_active", "sample_is_active", "flag_is_active"}
+)
+
+
+@dataclass(frozen=True)
+class WaffleBindings:
+    """Static Django Waffle imports resolved within one Python module."""
+
+    module_aliases: frozenset[str] = frozenset()
+    direct_calls: dict[str, str] = field(default_factory=dict)
+
+
+def collect_waffle_bindings(tree):
+    """Identify local symbols bound statically to Django Waffle in `tree`.
+
+    Only top-level or function-scoped `import waffle` (`as ...`), `import waffle.<submod>`
+    (without alias, binding `waffle`), and `from waffle import switch_is_active|
+    sample_is_active|flag_is_active` (`level == 0`) are accepted. Relative imports
+    and non-`waffle` modules are rejected.
+    """
+    module_aliases = set()
+    direct_calls = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "waffle":
+                    module_aliases.add(alias.asname or "waffle")
+                elif alias.name.startswith("waffle.") and alias.asname is None:
+                    module_aliases.add("waffle")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "waffle":
+            for alias in node.names:
+                if alias.name in _WAFFLE_CHECK_FUNCTIONS:
+                    direct_calls[alias.asname or alias.name] = alias.name
+    return WaffleBindings(
+        module_aliases=frozenset(module_aliases),
+        direct_calls=direct_calls,
+    )
+
+
+def _function_param_names(fn_node):
+    return {
+        arg.arg
+        for arg in (
+            list(fn_node.args.posonlyargs)
+            + list(fn_node.args.args)
+            + list(fn_node.args.kwonlyargs)
+            + ([fn_node.args.vararg] if fn_node.args.vararg else [])
+            + ([fn_node.args.kwarg] if fn_node.args.kwarg else [])
+        )
+    }
+
+
+def _iter_nodes_with_param_scopes(root, shadowed=frozenset()):
+    """Yield `(node, shadowed_param_names)` in BFS order like `ast.walk`, tracking params."""
+    queue = deque([(root, frozenset(shadowed))])
+    while queue:
+        cur, active_shadowed = queue.popleft()
+        yield cur, active_shadowed
+        next_shadowed = (
+            active_shadowed | _function_param_names(cur)
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef))
+            else active_shadowed
+        )
+        for child in ast.iter_child_nodes(cur):
+            queue.append((child, next_shadowed))
+
+
+def _iter_calls_with_param_scopes(root, shadowed=frozenset()):
+    """Yield `(ast.Call, shadowed_param_names)` in source-BFS order."""
+    for node, active_shadowed in _iter_nodes_with_param_scopes(root, shadowed=shadowed):
+        if isinstance(node, ast.Call):
+            yield node, active_shadowed
+
+
+def classify_waffle_call(node, bindings, shadowed=frozenset()):
+    """Return canonical Django Waffle function name when `node` matches `bindings`."""
+    if not isinstance(node, ast.Call) or bindings is None:
+        return None
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        if (
+            isinstance(func.value, ast.Name)
+            and func.value.id in bindings.module_aliases
+            and func.value.id not in shadowed
+            and func.attr in _WAFFLE_CHECK_FUNCTIONS
+        ):
+            return func.attr
+        return None
+    if isinstance(func, ast.Name):
+        if func.id not in shadowed and func.id in bindings.direct_calls:
+            return bindings.direct_calls[func.id]
+    return None
+
+
+def _waffle_flag_argument(call, waffle_fn):
+    """Extract the flag/switch/sample AST node according to Django Waffle signatures."""
+    if waffle_fn in {"switch_is_active", "sample_is_active"}:
+        expected_kw = "switch_name" if waffle_fn == "switch_is_active" else "sample_name"
+        if len(call.args) == 1 and not call.keywords:
+            return call.args[0]
+        if not call.args and len(call.keywords) == 1 and call.keywords[0].arg in {expected_kw, "name"}:
+            return call.keywords[0].value
+        return None
+
+    if waffle_fn == "flag_is_active":
+        kw_map = {kw.arg: kw.value for kw in call.keywords}
+        if None in kw_map:
+            return None
+        unexpected = set(kw_map) - {"request", "flag_name", "name", "flag", "read_only"}
+        if unexpected:
+            return None
+        if len(call.args) in {2, 3} and not (set(kw_map) - {"read_only"}):
+            return call.args[1]
+        if len(call.args) <= 1:
+            for kw_name in ("flag_name", "name", "flag"):
+                if kw_name in kw_map:
+                    if len(call.args) == 1 and "request" in kw_map:
+                        return None
+                    return kw_map[kw_name]
+        return None
+    return None
+
+
+def extract_waffle_flag(node, bindings, shadowed=frozenset()):
+    """Return literal flag name for verified Django Waffle checks, or None."""
+    waffle_fn = classify_waffle_call(node, bindings, shadowed=shadowed)
+    if waffle_fn is None:
+        return None
+    argument = _waffle_flag_argument(node, waffle_fn)
+    return _valid_literal_flag_string(argument)
+
+
 def extract_request_feature_flag(node):
     """Return literal flag name for `request.feature("...")` or `self.request.feature("...")`.
 
@@ -315,12 +463,7 @@ def extract_request_feature_flag(node):
     if not isinstance(node, ast.Call) or not _is_request_feature_target(node.func):
         return None
     argument = _request_feature_argument(node)
-    if not (isinstance(argument, ast.Constant) and isinstance(argument.value, str)):
-        return None
-    value = argument.value
-    if not value.strip() or "\n" in value or "\r" in value or "\x00" in value:
-        return None
-    return value
+    return _valid_literal_flag_string(argument)
 
 
 def _flag_argument(call):
@@ -336,15 +479,22 @@ def _flag_argument(call):
 class _FlagCheckVisitor(ast.NodeVisitor):
     """Walk one file and record is_enabled(...) checks inside functions and methods."""
 
-    def __init__(self, file_name, known_flags):
+    def __init__(self, file_name, known_flags, waffle_bindings=None):
         self.file_name = file_name
         self.known_flags = set(known_flags)
+        self.waffle_bindings = waffle_bindings
         self.aliases = {}
         self._classes = []
         self._functions = []
+        self._param_stack = []
         self._in_function = False
         self._seen = set()
         self.usages = []
+
+    def visit_Module(self, node):
+        if self.waffle_bindings is None:
+            self.waffle_bindings = collect_waffle_bindings(node)
+        self.generic_visit(node)
 
     def visit_ImportFrom(self, node):
         """Remember `from flags import NEW_PAYMENT as pay`."""
@@ -382,10 +532,13 @@ class _FlagCheckVisitor(ast.NodeVisitor):
         else:
             qual_name = node.name
         self._functions.append(qual_name)
+        parent_params = self._param_stack[-1] if self._param_stack else frozenset()
+        self._param_stack.append(parent_params | _function_param_names(node))
         prev_in_fn = self._in_function
         self._in_function = True
         self.generic_visit(node)
         self._in_function = prev_in_fn
+        self._param_stack.pop()
         self._functions.pop()
 
     def visit_AsyncFunctionDef(self, node):
@@ -400,6 +553,11 @@ class _FlagCheckVisitor(ast.NodeVisitor):
             req_flag = extract_request_feature_flag(node)
             if req_flag:
                 self._record(req_flag, getattr(node, "lineno", None))
+            else:
+                shadowed = self._param_stack[-1] if self._param_stack else frozenset()
+                waffle_flag = extract_waffle_flag(node, self.waffle_bindings, shadowed=shadowed)
+                if waffle_flag:
+                    self._record(waffle_flag, getattr(node, "lineno", None))
         self.generic_visit(node)
 
     def _resolve(self, name):
@@ -448,12 +606,11 @@ _UNSUPPORTED_CALL_NAMES = {
 
 
 def _detect_unsupported_patterns(file_name, tree):
-    """Identify common non-is_enabled flag checks for reporting limitations."""
+    """Identify common untracked or dynamic flag checks for reporting limitations."""
     findings = []
     seen = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    waffle_bindings = collect_waffle_bindings(tree)
+    for node, shadowed in _iter_calls_with_param_scopes(tree):
         lineno = getattr(node, "lineno", None)
         if _is_request_feature_target(node.func) and extract_request_feature_flag(node) is None:
             arg = _request_feature_argument(node)
@@ -469,6 +626,24 @@ def _detect_unsupported_patterns(file_name, tree):
                             "summary": (
                                 f"Call to 'request.feature(...)' at {file_name}:{lineno} "
                                 "uses a non-literal or unsupported argument and cannot be resolved statically."
+                            ),
+                        }
+                    )
+            continue
+        waffle_fn = classify_waffle_call(node, waffle_bindings, shadowed=shadowed)
+        if waffle_fn is not None and extract_waffle_flag(node, waffle_bindings, shadowed=shadowed) is None:
+            if node.args or node.keywords:
+                key = (file_name, lineno, f"waffle.{waffle_fn}")
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(
+                        {
+                            "file_name": file_name,
+                            "line_number": lineno,
+                            "pattern": f"waffle.{waffle_fn}(<dynamic>)",
+                            "summary": (
+                                f"Call to Django Waffle '{waffle_fn}(...)' at {file_name}:{lineno} "
+                                "uses a non-literal or unsupported flag argument and cannot be resolved statically."
                             ),
                         }
                     )

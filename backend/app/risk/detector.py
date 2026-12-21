@@ -19,7 +19,13 @@ from app.dependencies.analyzer import (
     _module_aliases,
     build_graph,
 )
-from app.discovery.scanner import discover_flags, extract_request_feature_flag
+from app.discovery.scanner import (
+    WaffleBindings,
+    collect_waffle_bindings,
+    discover_flags,
+    extract_request_feature_flag,
+    extract_waffle_flag,
+)
 from app.risk.models import RiskEvidence, RiskInteraction, RiskReport
 
 HIGH_RISK_THRESHOLD = 70
@@ -113,10 +119,11 @@ DEFAULT_RISK_LIMITATIONS = [
     "Risk scores (0-100) are static heuristic rankings, not proven probabilities of runtime failure.",
     "A LOW risk score does not guarantee that enabling a flag combination is safe at runtime.",
     (
-        "Only explicit is_enabled(...) and literal request.feature(...) / self.request.feature(...) "
+        "Only explicit is_enabled(...), literal request.feature(...) / self.request.feature(...), "
+        "and statically imported Django Waffle (switch_is_active, sample_is_active, flag_is_active) "
         "checks, top-level/module scopes, and statically resolvable class/instance/static methods are "
-        "modeled; dynamic flag names, arbitrary <obj>.feature(...) calls, dynamic dispatch, and "
-        "inherited MRO methods are not resolved."
+        "modeled; dynamic flag names, arbitrary <obj>.feature(...) calls, dynamic imports, dynamic "
+        "dispatch, and inherited MRO methods are not resolved."
     ),
 ]
 
@@ -484,6 +491,7 @@ def _analyze_functions(
     facts: dict[str, _FunctionFacts] = {}
     for file_name, tree in parsed_files:
         aliases = flag_aliases_by_file.get(file_name, {})
+        waffle_bindings = collect_waffle_bindings(tree)
         module_names = module_names_by_file.get(file_name, set())
         class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
         module_aliases = _module_aliases(tree, file_name, known_files)
@@ -538,6 +546,7 @@ def _analyze_functions(
                 class_aliases=class_aliases,
                 module_aliases=module_aliases,
                 call_target_ids=call_target_ids_by_fn.get(fn_id, set()),
+                waffle_bindings=waffle_bindings,
             )
             analyzer.analyze(fn_node)
             facts[fn_id] = analyzer.result()
@@ -558,6 +567,7 @@ def _analyze_functions(
                 class_aliases=class_aliases,
                 module_aliases=module_aliases,
                 call_target_ids=call_target_ids_by_fn.get(module_fn_id, set()),
+                waffle_bindings=waffle_bindings,
             )
             mod_analyzer.analyze_statements(tree.body)
             facts[module_fn_id] = mod_analyzer.result()
@@ -596,6 +606,7 @@ class _FunctionBodyAnalyzer:
         class_aliases: dict[str, tuple[str, str]] | None = None,
         module_aliases: dict[str, str] | None = None,
         call_target_ids: set[str] | None = None,
+        waffle_bindings: WaffleBindings | None = None,
     ) -> None:
         self.function_id = function_id
         self.file_name = file_name
@@ -610,6 +621,8 @@ class _FunctionBodyAnalyzer:
         self.classes_by_file = classes_by_file or {}
         self.class_aliases = class_aliases or {}
         self.module_aliases = module_aliases or {}
+        self.waffle_bindings = waffle_bindings
+        self._shadowed_names: set[str] = set()
 
         self.local_symbol_aliases: dict[str, str] = {}
         self.local_instance_types: dict[str, tuple[str, str]] = {}
@@ -625,6 +638,11 @@ class _FunctionBodyAnalyzer:
 
     def analyze(self, fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         all_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args) + list(fn_node.args.kwonlyargs)
+        if fn_node.args.vararg is not None:
+            all_args.append(fn_node.args.vararg)
+        if fn_node.args.kwarg is not None:
+            all_args.append(fn_node.args.kwarg)
+        self._shadowed_names = {arg.arg for arg in all_args}
         for arg in all_args:
             if arg.annotation is not None:
                 inferred = self._infer_class_ref(arg.annotation)
@@ -1070,6 +1088,8 @@ class _FunctionBodyAnalyzer:
                 if skip_flag_calls and (
                     callee_name == "is_enabled"
                     or extract_request_feature_flag(sub) is not None
+                    or extract_waffle_flag(sub, self.waffle_bindings, shadowed=self._shadowed_names)
+                    is not None
                 ):
                     continue
                 target_id = self._resolve_call_target(sub.func)
@@ -1341,6 +1361,13 @@ class _FunctionBodyAnalyzer:
         if req_flag is not None:
             if req_flag in self.known_flags:
                 return req_flag, True
+            return None
+        waffle_flag = extract_waffle_flag(
+            test, self.waffle_bindings, shadowed=self._shadowed_names
+        )
+        if waffle_flag is not None:
+            if waffle_flag in self.known_flags:
+                return waffle_flag, True
             return None
         func_name = _call_name(test.func)
         if func_name != "is_enabled":
@@ -1649,7 +1676,13 @@ class _FunctionBodyAnalyzer:
                 elif isinstance(sub, ast.Return):
                     has_return = True
                 elif isinstance(sub, ast.Call):
-                    if extract_request_feature_flag(sub) is not None:
+                    if (
+                        extract_request_feature_flag(sub) is not None
+                        or extract_waffle_flag(
+                            sub, self.waffle_bindings, shadowed=self._shadowed_names
+                        )
+                        is not None
+                    ):
                         continue
                     cname = _call_name(sub.func)
                     if cname and cname != "is_enabled":
