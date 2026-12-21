@@ -20,9 +20,14 @@ from app.dependencies.analyzer import (
     build_graph,
 )
 from app.discovery.scanner import (
+    FeatureRegistry,
+    FileFeatureBindings,
     WaffleBindings,
+    build_feature_registry,
+    collect_file_feature_bindings,
     collect_waffle_bindings,
     discover_flags,
+    extract_project_has_feature_flag,
     extract_request_feature_flag,
     extract_waffle_flag,
 )
@@ -120,10 +125,11 @@ DEFAULT_RISK_LIMITATIONS = [
     "A LOW risk score does not guarantee that enabling a flag combination is safe at runtime.",
     (
         "Only explicit is_enabled(...), literal request.feature(...) / self.request.feature(...), "
-        "and statically imported Django Waffle (switch_is_active, sample_is_active, flag_is_active) "
-        "checks, top-level/module scopes, and statically resolvable class/instance/static methods are "
-        "modeled; dynamic flag names, arbitrary <obj>.feature(...) calls, dynamic imports, dynamic "
-        "dispatch, and inherited MRO methods are not resolved."
+        "statically imported Django Waffle (switch_is_active, sample_is_active, flag_is_active), and "
+        "verified project.has_feature(Feature.<MEMBER>) checks, top-level/module scopes, and statically "
+        "resolvable class/instance/static methods are modeled; dynamic flag names/enum attributes, "
+        "arbitrary <obj>.feature(...) / <obj>.has_feature(...) calls, dynamic imports, dynamic dispatch, "
+        "and inherited MRO methods are not resolved."
     ),
 ]
 
@@ -488,10 +494,12 @@ def _analyze_functions(
             call_targets_by_fn.setdefault(source, {})[callee_label] = target
             call_target_ids_by_fn.setdefault(source, set()).add(target)
 
+    feature_registry = build_feature_registry(parsed_files)
     facts: dict[str, _FunctionFacts] = {}
     for file_name, tree in parsed_files:
         aliases = flag_aliases_by_file.get(file_name, {})
         waffle_bindings = collect_waffle_bindings(tree)
+        feature_bindings = collect_file_feature_bindings(file_name, tree, feature_registry)
         module_names = module_names_by_file.get(file_name, set())
         class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
         module_aliases = _module_aliases(tree, file_name, known_files)
@@ -547,6 +555,8 @@ def _analyze_functions(
                 module_aliases=module_aliases,
                 call_target_ids=call_target_ids_by_fn.get(fn_id, set()),
                 waffle_bindings=waffle_bindings,
+                feature_bindings=feature_bindings,
+                feature_registry=feature_registry,
             )
             analyzer.analyze(fn_node)
             facts[fn_id] = analyzer.result()
@@ -568,6 +578,8 @@ def _analyze_functions(
                 module_aliases=module_aliases,
                 call_target_ids=call_target_ids_by_fn.get(module_fn_id, set()),
                 waffle_bindings=waffle_bindings,
+                feature_bindings=feature_bindings,
+                feature_registry=feature_registry,
             )
             mod_analyzer.analyze_statements(tree.body)
             facts[module_fn_id] = mod_analyzer.result()
@@ -607,6 +619,8 @@ class _FunctionBodyAnalyzer:
         module_aliases: dict[str, str] | None = None,
         call_target_ids: set[str] | None = None,
         waffle_bindings: WaffleBindings | None = None,
+        feature_bindings: FileFeatureBindings | None = None,
+        feature_registry: FeatureRegistry | None = None,
     ) -> None:
         self.function_id = function_id
         self.file_name = file_name
@@ -622,6 +636,8 @@ class _FunctionBodyAnalyzer:
         self.class_aliases = class_aliases or {}
         self.module_aliases = module_aliases or {}
         self.waffle_bindings = waffle_bindings
+        self.feature_bindings = feature_bindings
+        self.feature_registry = feature_registry
         self._shadowed_names: set[str] = set()
 
         self.local_symbol_aliases: dict[str, str] = {}
@@ -1090,6 +1106,15 @@ class _FunctionBodyAnalyzer:
                     or extract_request_feature_flag(sub) is not None
                     or extract_waffle_flag(sub, self.waffle_bindings, shadowed=self._shadowed_names)
                     is not None
+                    or extract_project_has_feature_flag(
+                        sub,
+                        self.feature_bindings,
+                        current_file=self.file_name,
+                        current_class=self.class_name,
+                        registry=self.feature_registry,
+                        shadowed=self._shadowed_names,
+                    )
+                    is not None
                 ):
                     continue
                 target_id = self._resolve_call_target(sub.func)
@@ -1368,6 +1393,18 @@ class _FunctionBodyAnalyzer:
         if waffle_flag is not None:
             if waffle_flag in self.known_flags:
                 return waffle_flag, True
+            return None
+        has_feat_flag = extract_project_has_feature_flag(
+            test,
+            self.feature_bindings,
+            current_file=self.file_name,
+            current_class=self.class_name,
+            registry=self.feature_registry,
+            shadowed=self._shadowed_names,
+        )
+        if has_feat_flag is not None:
+            if has_feat_flag in self.known_flags:
+                return has_feat_flag, True
             return None
         func_name = _call_name(test.func)
         if func_name != "is_enabled":
@@ -1680,6 +1717,15 @@ class _FunctionBodyAnalyzer:
                         extract_request_feature_flag(sub) is not None
                         or extract_waffle_flag(
                             sub, self.waffle_bindings, shadowed=self._shadowed_names
+                        )
+                        is not None
+                        or extract_project_has_feature_flag(
+                            sub,
+                            self.feature_bindings,
+                            current_file=self.file_name,
+                            current_class=self.class_name,
+                            registry=self.feature_registry,
+                            shadowed=self._shadowed_names,
                         )
                         is not None
                     ):

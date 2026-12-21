@@ -57,15 +57,29 @@ def discover_flags_with_diagnostics(source_dir):
         source_dir,
         unreadable_files=unreadable_files,
     )
-    known_flags = _collect_flag_names(tree for _, tree in parsed_files)
+    feature_registry = build_feature_registry(parsed_files)
+    known_flags = _collect_flag_names(parsed_files, feature_registry=feature_registry)
 
     usages = []
     unsupported_patterns = []
     for file_name, tree in parsed_files:
-        scanner = _FlagCheckVisitor(file_name, known_flags)
+        feature_bindings = collect_file_feature_bindings(file_name, tree, feature_registry)
+        scanner = _FlagCheckVisitor(
+            file_name,
+            known_flags,
+            feature_bindings=feature_bindings,
+            feature_registry=feature_registry,
+        )
         scanner.visit(tree)
         usages.extend(scanner.usages)
-        unsupported_patterns.extend(_detect_unsupported_patterns(file_name, tree))
+        unsupported_patterns.extend(
+            _detect_unsupported_patterns(
+                file_name,
+                tree,
+                feature_bindings=feature_bindings,
+                feature_registry=feature_registry,
+            )
+        )
 
     definition_order = {name: index for index, name in enumerate(known_flags)}
     usages.sort(
@@ -91,11 +105,13 @@ def discover_flags_with_diagnostics(source_dir):
     if unsupported_patterns:
         warnings.append(
             f"Detected {len(unsupported_patterns)} potential unsupported or dynamic feature-flag check(s) "
-            "(FlagLens statically tracks is_enabled(...), literal request.feature(...), and Django Waffle checks)."
+            "(FlagLens statically tracks is_enabled(...), literal request.feature(...), Django Waffle, "
+            "and verified project.has_feature(Feature.<MEMBER>) checks)."
         )
     if not usages:
         warnings.append(
-            "No supported is_enabled(...), literal request.feature(...), or Django Waffle feature-flag checks were found in the analyzed Python files."
+            "No supported is_enabled(...), literal request.feature(...), Django Waffle, or "
+            "project.has_feature(Feature.<MEMBER>) feature-flag checks were found in the analyzed Python files."
         )
 
     diagnostics = DiscoveryDiagnostics(
@@ -120,11 +136,18 @@ def discover_flags(source_dir):
         raise FileNotFoundError(f"Folder not found: {source_dir}")
 
     parsed_files = _parse_python_files(source_dir)
-    known_flags = _collect_flag_names(tree for _, tree in parsed_files)
+    feature_registry = build_feature_registry(parsed_files)
+    known_flags = _collect_flag_names(parsed_files, feature_registry=feature_registry)
 
     usages = []
     for file_name, tree in parsed_files:
-        scanner = _FlagCheckVisitor(file_name, known_flags)
+        feature_bindings = collect_file_feature_bindings(file_name, tree, feature_registry)
+        scanner = _FlagCheckVisitor(
+            file_name,
+            known_flags,
+            feature_bindings=feature_bindings,
+            feature_registry=feature_registry,
+        )
         scanner.visit(tree)
         usages.extend(scanner.usages)
 
@@ -226,7 +249,7 @@ def _parse_python_files(source_dir):
     return parsed
 
 
-def _collect_flag_names(trees):
+def _collect_flag_names(parsed_files, feature_registry=None):
     """Find flag names before looking for checks.
 
     A definition looks like:  NEW_PAYMENT = "NEW_PAYMENT"
@@ -243,9 +266,22 @@ def _collect_flag_names(trees):
             seen.add(name)
             names.append(name)
 
-    for tree in trees:
+    file_items = list(parsed_files)
+    if feature_registry is None and file_items and isinstance(file_items[0], tuple):
+        feature_registry = build_feature_registry(file_items)
+
+    for item in file_items:
+        if isinstance(item, tuple):
+            file_name, tree = item
+        else:
+            file_name, tree = "<module>", item
         waffle_bindings = collect_waffle_bindings(tree)
-        for node, shadowed in _iter_nodes_with_param_scopes(tree):
+        feature_bindings = (
+            collect_file_feature_bindings(file_name, tree, feature_registry)
+            if feature_registry is not None
+            else None
+        )
+        for node, shadowed, active_class in _iter_nodes_with_param_scopes(tree):
             if isinstance(node, ast.Assign) and len(node.targets) == 1:
                 target = node.targets[0]
                 value = node.value
@@ -267,6 +303,16 @@ def _collect_flag_names(trees):
                 waffle_flag = extract_waffle_flag(node, waffle_bindings, shadowed=shadowed)
                 if waffle_flag:
                     add(waffle_flag)
+                has_feat_flag = extract_project_has_feature_flag(
+                    node,
+                    feature_bindings,
+                    current_file=file_name,
+                    current_class=active_class,
+                    registry=feature_registry,
+                    shadowed=shadowed,
+                )
+                if has_feat_flag:
+                    add(has_feat_flag)
     return names
 
 
@@ -372,26 +418,282 @@ def _function_param_names(fn_node):
     }
 
 
-def _iter_nodes_with_param_scopes(root, shadowed=frozenset()):
-    """Yield `(node, shadowed_param_names)` in BFS order like `ast.walk`, tracking params."""
-    queue = deque([(root, frozenset(shadowed))])
+def _iter_nodes_with_param_scopes(root, shadowed=frozenset(), active_class=None):
+    """Yield `(node, shadowed_param_names, active_class)` in BFS order, tracking scopes."""
+    queue = deque([(root, frozenset(shadowed), active_class)])
     while queue:
-        cur, active_shadowed = queue.popleft()
-        yield cur, active_shadowed
-        next_shadowed = (
-            active_shadowed | _function_param_names(cur)
-            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef))
-            else active_shadowed
-        )
+        cur, active_shadowed, cur_class = queue.popleft()
+        yield cur, active_shadowed, cur_class
+        if isinstance(cur, ast.ClassDef):
+            next_shadowed = active_shadowed
+            next_class = cur.name
+        elif isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            next_shadowed = active_shadowed | _function_param_names(cur)
+            next_class = cur_class
+        else:
+            next_shadowed = active_shadowed
+            next_class = cur_class
         for child in ast.iter_child_nodes(cur):
-            queue.append((child, next_shadowed))
+            queue.append((child, next_shadowed, next_class))
 
 
 def _iter_calls_with_param_scopes(root, shadowed=frozenset()):
-    """Yield `(ast.Call, shadowed_param_names)` in source-BFS order."""
-    for node, active_shadowed in _iter_nodes_with_param_scopes(root, shadowed=shadowed):
+    """Yield `(ast.Call, shadowed_param_names, active_class)` in source-BFS order."""
+    for node, active_shadowed, active_class in _iter_nodes_with_param_scopes(root, shadowed=shadowed):
         if isinstance(node, ast.Call):
-            yield node, active_shadowed
+            yield node, active_shadowed, active_class
+
+
+@dataclass(frozen=True)
+class FeatureDefinition:
+    """Verified `class Feature` definition extracted statically from source."""
+
+    file_name: str
+    class_name: str
+    members: frozenset[str]
+
+
+@dataclass(frozen=True)
+class FeatureRegistry:
+    """Project-wide statically verified `Feature` enum definitions and `Project` classes."""
+
+    file_to_feature: dict[str, FeatureDefinition] = field(default_factory=dict)
+    module_to_feature: dict[str, FeatureDefinition] = field(default_factory=dict)
+    classes_with_has_feature: frozenset[tuple[str, str]] = frozenset()
+
+
+@dataclass(frozen=True)
+class FileFeatureBindings:
+    """Per-file statically resolved `Feature` class aliases and module imports."""
+
+    class_aliases: dict[str, FeatureDefinition] = field(default_factory=dict)
+    module_aliases: dict[str, FeatureDefinition] = field(default_factory=dict)
+
+
+def _file_to_module_names(file_name):
+    posix = Path(file_name).as_posix()
+    if not posix.endswith(".py"):
+        return ()
+    mod = posix[:-3].replace("/", ".")
+    if mod.endswith(".__init__"):
+        pkg = mod[:-9]
+        return (mod, pkg) if pkg else (mod,)
+    return (mod,)
+
+
+def _resolve_import_module(current_file, module, level):
+    if level == 0:
+        return module
+    parts = Path(current_file).parts[:-1]
+    trim = level - 1
+    if trim > len(parts):
+        return None
+    base_parts = parts[: len(parts) - trim]
+    base = ".".join(base_parts)
+    if module:
+        return f"{base}.{module}" if base else module
+    return base or None
+
+
+def _is_verified_feature_member_value(expr):
+    if expr is None:
+        return False
+    if isinstance(expr, ast.Constant):
+        return isinstance(expr.value, (str, int)) and not isinstance(expr.value, bool)
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Name) and expr.func.id == "auto":
+            return True
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "auto":
+            return True
+    return False
+
+
+def _extract_feature_members(class_node):
+    members = set()
+    for stmt in class_node.body:
+        target_name = None
+        value = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target_name = stmt.targets[0].id
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name = stmt.target.id
+            value = stmt.value
+        if (
+            target_name
+            and not target_name.startswith("_")
+            and target_name.isidentifier()
+            and _is_verified_feature_member_value(value)
+        ):
+            members.add(target_name)
+    return frozenset(members)
+
+
+def build_feature_registry(parsed_files):
+    """Build project-wide index of statically defined `class Feature` and `class *Project`."""
+    file_to_feature = {}
+    module_to_feature = {}
+    classes_with_has_feature = set()
+
+    for file_name, tree in parsed_files:
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            if node.name == "Feature":
+                members = _extract_feature_members(node)
+                if members:
+                    defn = FeatureDefinition(
+                        file_name=file_name,
+                        class_name="Feature",
+                        members=members,
+                    )
+                    file_to_feature[file_name] = defn
+                    for mod_name in _file_to_module_names(file_name):
+                        module_to_feature[mod_name] = defn
+            if node.name == "Project" or node.name.endswith("Project"):
+                defines_has_feature = any(
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and item.name == "has_feature"
+                    for item in node.body
+                )
+                if defines_has_feature:
+                    classes_with_has_feature.add((file_name, node.name))
+
+    return FeatureRegistry(
+        file_to_feature=file_to_feature,
+        module_to_feature=module_to_feature,
+        classes_with_has_feature=frozenset(classes_with_has_feature),
+    )
+
+
+def collect_file_feature_bindings(file_name, tree, registry):
+    """Resolve `Feature` class aliases and module aliases imported or defined in `tree`."""
+    if registry is None:
+        return FileFeatureBindings()
+    class_aliases = {}
+    module_aliases = {}
+
+    if file_name in registry.file_to_feature:
+        class_aliases["Feature"] = registry.file_to_feature[file_name]
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            resolved_mod = _resolve_import_module(file_name, node.module, node.level)
+            if not resolved_mod or resolved_mod not in registry.module_to_feature:
+                continue
+            defn = registry.module_to_feature[resolved_mod]
+            for alias in node.names:
+                if alias.name == "Feature":
+                    class_aliases[alias.asname or "Feature"] = defn
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in registry.module_to_feature:
+                    defn = registry.module_to_feature[alias.name]
+                    bind_name = alias.asname or alias.name
+                    module_aliases[bind_name] = defn
+    return FileFeatureBindings(class_aliases=class_aliases, module_aliases=module_aliases)
+
+
+def _is_verified_project_receiver(receiver, current_file=None, current_class=None, registry=None):
+    """True only for conservative `project` / `*.project` / `*_project` / `Project.self` receivers."""
+    if isinstance(receiver, ast.Name):
+        name = receiver.id
+        if name == "project" or name.endswith("_project"):
+            return True
+        if (
+            name == "self"
+            and registry is not None
+            and current_file is not None
+            and current_class is not None
+            and (current_file, current_class) in registry.classes_with_has_feature
+        ):
+            return True
+        return False
+    if isinstance(receiver, ast.Attribute):
+        return receiver.attr == "project" or receiver.attr.endswith("_project")
+    return False
+
+
+def is_project_has_feature_call(node, current_file=None, current_class=None, registry=None):
+    """True when `node` calls `.has_feature(...)` on a statically verified project receiver."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if not isinstance(func, ast.Attribute) or func.attr != "has_feature":
+        return False
+    return _is_verified_project_receiver(
+        func.value,
+        current_file=current_file,
+        current_class=current_class,
+        registry=registry,
+    )
+
+
+def _has_feature_argument(call):
+    if len(call.args) == 1 and not call.keywords:
+        return call.args[0]
+    if not call.args and len(call.keywords) == 1:
+        kw = call.keywords[0]
+        if kw.arg in {"feature", "feature_id"}:
+            return kw.value
+    return None
+
+
+def _dotted_name(expr):
+    parts = []
+    cur = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def extract_project_has_feature_flag(
+    node,
+    feature_bindings,
+    current_file=None,
+    current_class=None,
+    registry=None,
+    shadowed=frozenset(),
+):
+    """Return canonical `Feature.<MEMBER>` for verified `project.has_feature(Feature.<MEMBER>)`.
+
+    Conservative rule: requires both (1) a project-scoped receiver (`project`,
+    `<obj>.project`, `*_project`, or `self` inside a `class *Project` defining
+    `has_feature`), and (2) an argument whose enum/class is statically verified from
+    a `class Feature` definition or import and whose member exists on that class.
+    """
+    if not is_project_has_feature_call(
+        node,
+        current_file=current_file,
+        current_class=current_class,
+        registry=registry,
+    ):
+        return None
+    if feature_bindings is None:
+        return None
+    arg = _has_feature_argument(node)
+    if not isinstance(arg, ast.Attribute):
+        return None
+    member_name = arg.attr
+    target = arg.value
+    if isinstance(target, ast.Name):
+        if target.id in shadowed:
+            return None
+        defn = feature_bindings.class_aliases.get(target.id)
+        if defn is not None and member_name in defn.members:
+            return f"{defn.class_name}.{member_name}"
+        return None
+    if isinstance(target, ast.Attribute) and target.attr == "Feature":
+        mod_ref = _dotted_name(target.value)
+        if mod_ref and mod_ref.split(".")[0] not in shadowed:
+            defn = feature_bindings.module_aliases.get(mod_ref)
+            if defn is not None and member_name in defn.members:
+                return f"{defn.class_name}.{member_name}"
+    return None
 
 
 def classify_waffle_call(node, bindings, shadowed=frozenset()):
@@ -479,10 +781,19 @@ def _flag_argument(call):
 class _FlagCheckVisitor(ast.NodeVisitor):
     """Walk one file and record is_enabled(...) checks inside functions and methods."""
 
-    def __init__(self, file_name, known_flags, waffle_bindings=None):
+    def __init__(
+        self,
+        file_name,
+        known_flags,
+        waffle_bindings=None,
+        feature_bindings=None,
+        feature_registry=None,
+    ):
         self.file_name = file_name
         self.known_flags = set(known_flags)
         self.waffle_bindings = waffle_bindings
+        self.feature_bindings = feature_bindings
+        self.feature_registry = feature_registry
         self.aliases = {}
         self._classes = []
         self._functions = []
@@ -558,6 +869,18 @@ class _FlagCheckVisitor(ast.NodeVisitor):
                 waffle_flag = extract_waffle_flag(node, self.waffle_bindings, shadowed=shadowed)
                 if waffle_flag:
                     self._record(waffle_flag, getattr(node, "lineno", None))
+                else:
+                    current_class = self._classes[-1] if self._classes else None
+                    has_feat_flag = extract_project_has_feature_flag(
+                        node,
+                        self.feature_bindings,
+                        current_file=self.file_name,
+                        current_class=current_class,
+                        registry=self.feature_registry,
+                        shadowed=shadowed,
+                    )
+                    if has_feat_flag:
+                        self._record(has_feat_flag, getattr(node, "lineno", None))
         self.generic_visit(node)
 
     def _resolve(self, name):
@@ -605,12 +928,16 @@ _UNSUPPORTED_CALL_NAMES = {
 }
 
 
-def _detect_unsupported_patterns(file_name, tree):
+def _detect_unsupported_patterns(file_name, tree, feature_bindings=None, feature_registry=None):
     """Identify common untracked or dynamic flag checks for reporting limitations."""
     findings = []
     seen = set()
     waffle_bindings = collect_waffle_bindings(tree)
-    for node, shadowed in _iter_calls_with_param_scopes(tree):
+    if feature_registry is None:
+        feature_registry = build_feature_registry([(file_name, tree)])
+    if feature_bindings is None:
+        feature_bindings = collect_file_feature_bindings(file_name, tree, feature_registry)
+    for node, shadowed, active_class in _iter_calls_with_param_scopes(tree):
         lineno = getattr(node, "lineno", None)
         if _is_request_feature_target(node.func) and extract_request_feature_flag(node) is None:
             arg = _request_feature_argument(node)
@@ -644,6 +971,51 @@ def _detect_unsupported_patterns(file_name, tree):
                             "summary": (
                                 f"Call to Django Waffle '{waffle_fn}(...)' at {file_name}:{lineno} "
                                 "uses a non-literal or unsupported flag argument and cannot be resolved statically."
+                            ),
+                        }
+                    )
+            continue
+        has_feature_context = bool(
+            feature_bindings.class_aliases
+            or feature_bindings.module_aliases
+            or (
+                feature_registry is not None
+                and active_class is not None
+                and (file_name, active_class) in feature_registry.classes_with_has_feature
+            )
+        )
+        if (
+            has_feature_context
+            and is_project_has_feature_call(
+                node,
+                current_file=file_name,
+                current_class=active_class,
+                registry=feature_registry,
+            )
+            and (
+                extract_project_has_feature_flag(
+                    node,
+                    feature_bindings,
+                    current_file=file_name,
+                    current_class=active_class,
+                    registry=feature_registry,
+                    shadowed=shadowed,
+                )
+                is None
+            )
+        ):
+            if node.args or node.keywords:
+                key = (file_name, lineno, "project.has_feature")
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(
+                        {
+                            "file_name": file_name,
+                            "line_number": lineno,
+                            "pattern": "project.has_feature(<dynamic>)",
+                            "summary": (
+                                f"Call to 'has_feature(...)' at {file_name}:{lineno} "
+                                "uses a dynamic or unverified feature reference and cannot be resolved statically."
                             ),
                         }
                     )
