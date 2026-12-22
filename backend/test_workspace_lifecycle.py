@@ -365,11 +365,31 @@ def check_symlink_escape_and_logged_failures() -> None:
                 assert any(e["project_id"] == nested_ws.name for e in res_sym["errors"]), res_sym
                 assert (outside_dir / "secret.txt").is_file()
 
+            # Create dedicated expired and unexpired workspaces *after* the symlink sweep
+            # so prior cleanup runs (e.g. on Linux where os.symlink succeeds) cannot pre-delete fail_ws.
+            fail_ws = ws_root / "proj_20250101_000000_faillock01"
+            fail_ws.mkdir()
+            (fail_ws / "metadata.json").write_text(
+                json.dumps({"project_id": fail_ws.name, "source_type": "uploaded", "uploaded_at": expired_time}),
+                encoding="utf-8",
+            )
+            fresh_time = datetime.now(timezone.utc).isoformat()
+            keep_ws = ws_root / "proj_20250101_000000_keepfresh1"
+            keep_ws.mkdir()
+            (keep_ws / "metadata.json").write_text(
+                json.dumps({"project_id": keep_ws.name, "source_type": "uploaded", "uploaded_at": fresh_time}),
+                encoding="utf-8",
+            )
+
             with patch("app.projects.manager._safe_delete_workspace_dir", side_effect=PermissionError("locked")):
-                res_err = mgr.cleanup_expired_workspaces()
-                assert any(e["project_id"] == mock_dir.name and "locked" in e["error"] for e in res_err["errors"])
-                assert any("Failed to delete expired workspace" in msg for msg in handler.messages)
-                assert mock_dir.exists()
+                res_err = mgr.cleanup_expired_workspaces(ttl_seconds=3600.0)
+                assert any(e["project_id"] == fail_ws.name and "locked" in e["error"] for e in res_err["errors"]), res_err
+                assert any("Failed to delete expired workspace" in msg and fail_ws.name in msg for msg in handler.messages)
+                assert fail_ws.exists()
+                assert keep_ws.name in res_err["skipped_unexpired"], res_err
+                assert keep_ws.exists()
+                assert (root / "sample_app").is_dir()
+                assert (outside_dir / "secret.txt").is_file()
         finally:
             mgr_logger.removeHandler(handler)
 
