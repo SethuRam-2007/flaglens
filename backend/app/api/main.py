@@ -17,11 +17,14 @@ from app.projects.jobs import (
     JobNotFoundError,
 )
 from app.projects.manager import (
+    JobExpiredError,
+    JobNotReadyError,
     ProjectExecutionForbiddenError,
     ProjectManager,
     ProjectNotFoundError,
     SAMPLE_PROJECT_ID,
 )
+from app.projects.queue import QueueUnavailableError
 from app.risk.detector import detect_risks, save_risks
 from app.testgen.generator import generate_tests, save_metadata
 from app.verification.verifier import run_verification, save_results
@@ -97,6 +100,7 @@ def create_app(
     project_root: str | Path | None = None,
     workspaces_root: str | Path | None = None,
     workspace_ttl_seconds: float | None = None,
+    job_queue: Any = None,
 ) -> FastAPI:
     """Create and configure the FlagLens FastAPI application."""
     root = (
@@ -111,6 +115,7 @@ def create_app(
         project_root=root,
         workspaces_root=workspaces_root,
         workspace_ttl_seconds=workspace_ttl_seconds,
+        job_queue=job_queue,
     )
 
     app = FastAPI(
@@ -266,6 +271,11 @@ def create_app(
                 source_dir_override=override_dir,
                 idempotency_key=effective_key,
             )
+        except QueueUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Analysis queue is currently unavailable.",
+            ) from exc
         except ProjectNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (InvalidJobIdError, ValueError) as exc:
@@ -284,6 +294,36 @@ def create_app(
             return manager.get_analysis_job(job_id, expected_project_id=project_id)
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CorruptedJobMetadataError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Job metadata is corrupted or unreadable.",
+            ) from exc
+        except (InvalidJobIdError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/jobs/{job_id}/results")
+    def get_analyze_job_results(
+        job_id: str,
+        http_request: Request,
+        project_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        _ensure_local_job_request(http_request)
+        try:
+            return manager.get_job_results(job_id, expected_project_id=project_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except JobExpiredError as exc:
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
+        except JobNotReadyError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": str(exc),
+                    "status": exc.status,
+                    "error": exc.error,
+                },
+            ) from exc
         except CorruptedJobMetadataError as exc:
             raise HTTPException(
                 status_code=500,

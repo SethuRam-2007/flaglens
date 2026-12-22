@@ -101,19 +101,41 @@ def check_compose_configuration() -> None:
         assert not svc.get("privileged", False)
         assert "/app/data" in "\n".join(svc["volumes"])
         assert "/app/generated_tests" in "\n".join(svc["volumes"])
+        assert "/var/lib/flaglens/workspaces" in "\n".join(svc["volumes"])
         assert "/health" in " ".join(svc["healthcheck"]["test"])
+
+        redis_svc = data["services"]["redis"]
+        assert "ALL" in redis_svc["cap_drop"]
+        assert "no-new-privileges:true" in redis_svc["security_opt"]
+        assert not redis_svc.get("ports")
+        assert redis_svc["networks"] == ["flaglens_internal"]
+
+        worker_svc = data["services"]["flaglens-worker"]
+        assert "ALL" in worker_svc["cap_drop"]
+        assert "no-new-privileges:true" in worker_svc["security_opt"]
+        assert worker_svc.get("read_only") is True
+        assert not worker_svc.get("privileged", False)
+        assert not worker_svc.get("ports")
+        assert worker_svc["networks"] == ["flaglens_internal"]
+        assert "/var/lib/flaglens/workspaces" in "\n".join(worker_svc["volumes"])
+        assert "/app/data" not in "\n".join(worker_svc["volumes"])
+        assert data["networks"]["flaglens_internal"].get("internal") is True
     except ImportError:
         pass
 
     assert "flaglens-backend:" in text
+    assert "redis:" in text
+    assert "flaglens-worker:" in text
     assert "dockerfile: Dockerfile" in text
     assert "127.0.0.1:8000:8000" in text
     assert "no-new-privileges:true" in text
     assert "ALL" in text
     assert "privileged: true" not in text
     assert "docker.sock" not in text
-    assert "postgres" not in text.lower() and "redis" not in text.lower()
+    assert "postgres" not in text.lower()
     assert "flaglens_data:/app/data" in text
+    assert "flaglens_workspaces:/var/lib/flaglens/workspaces" in text
+    assert "internal: true" in text
     assert "/health" in text
 
 

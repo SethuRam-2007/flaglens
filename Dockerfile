@@ -3,7 +3,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app/backend
 
 WORKDIR /app
 
@@ -20,9 +21,9 @@ RUN python -m pip install --upgrade pip \
 COPY backend/app /app/backend/app
 COPY sample_app /app/sample_app
 
-# Create writable runtime directories for sample_app outputs and temporary upload workspaces
-RUN mkdir -p /app/data /app/generated_tests /tmp/flaglens_workspaces \
-    && chown -R flaglens:flaglens /app /tmp/flaglens_workspaces
+# Create writable runtime directories for sample_app outputs, persistent upload workspaces, and scratch
+RUN mkdir -p /app/data /app/generated_tests /var/lib/flaglens/workspaces /tmp/flaglens_workspaces \
+    && chown -R flaglens:flaglens /app /var/lib/flaglens /tmp/flaglens_workspaces
 
 USER flaglens
 

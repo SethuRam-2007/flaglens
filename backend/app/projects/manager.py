@@ -23,13 +23,16 @@ from app.dependencies.analyzer import (
 from app.discovery.scanner import discover_flags_with_diagnostics
 from app.explainability.explainer import generate_explanations, save_explanations
 from app.projects.archive import ArchiveValidationError, extract_python_archive
-from app.projects.jobs import JobStore, _SAFE_PROJECT_ID_RE as _JOB_SAFE_PID_RE
+from app.projects.jobs import ACTIVE_JOB_STATES, JobStore, _SAFE_PROJECT_ID_RE as _JOB_SAFE_PID_RE
+from app.projects.leases import WorkspaceLeaseManager
+from app.projects.locks import CrossProcessFileLock
+from app.projects.queue import QueueUnavailableError, RedisAnalysisQueue
 from app.risk.detector import DEFAULT_RISK_LIMITATIONS, detect_risks, save_risks
 
 logger = logging.getLogger(__name__)
 
 SAMPLE_PROJECT_ID = "sample_app"
-_RESERVED_WORKSPACE_DIRS = frozenset({"jobs"})
+_RESERVED_WORKSPACE_DIRS = frozenset({"jobs", ".locks"})
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 DEFAULT_WORKSPACE_TTL_HOURS = 24.0
 DEFAULT_WORKSPACE_TTL_SECONDS = int(DEFAULT_WORKSPACE_TTL_HOURS * 3600)
@@ -41,6 +44,19 @@ class ProjectNotFoundError(FileNotFoundError):
 
 class ProjectExecutionForbiddenError(ValueError):
     """Raised when runtime execution is requested for an untrusted uploaded project."""
+
+
+class JobNotReadyError(ValueError):
+    """Raised when results are requested for a job that has not succeeded."""
+
+    def __init__(self, message: str, *, status: str, error: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.error = error
+
+
+class JobExpiredError(ValueError):
+    """Raised when a job or its associated workspace has expired."""
 
 
 def default_workspaces_root() -> Path:
@@ -104,6 +120,7 @@ class ProjectManager:
         project_root: Path,
         workspaces_root: Path | None = None,
         workspace_ttl_seconds: float | None = None,
+        job_queue: Any = None,
     ) -> None:
         self.project_root = project_root.resolve()
         self.workspaces_root = (
@@ -120,6 +137,16 @@ class ProjectManager:
             self.workspace_ttl_seconds = default_workspace_ttl_seconds()
         self.sample_source_dir = self.project_root / "sample_app"
         self.sample_data_dir = self.project_root / "data"
+        self.job_queue = job_queue if job_queue is not None else RedisAnalysisQueue()
+        redis_lease_client = (
+            getattr(job_queue, "client", None)
+            if job_queue is not None
+            else (self.job_queue.client if os.environ.get("FLAGLENS_REDIS_URL") else None)
+        )
+        self.lease_manager = WorkspaceLeaseManager(
+            self.workspaces_root,
+            redis_client=redis_lease_client,
+        )
         self.job_store = JobStore(self.workspaces_root / "jobs")
         self._state_lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
@@ -557,7 +584,8 @@ class ProjectManager:
         source_dir_override: Path | None = None,
         idempotency_key: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        """Persist a new queued static-analysis job without executing analysis."""
+        """Persist and reliably enqueue a new queued static-analysis job."""
+        self.job_queue.ping()
         self._run_opportunistic_cleanup()
         pid, default_source_dir, _data_dir, is_uploaded = self.resolve_dirs(project_id)
         if source_dir_override is not None:
@@ -579,6 +607,14 @@ class ProjectManager:
             raise ProjectNotFoundError("sample_app directory not found.")
 
         job, created = self.job_store.create_job(pid, idempotency_key=idempotency_key)
+        if created:
+            try:
+                self.job_queue.enqueue(job["job_id"])
+            except Exception as exc:
+                self.job_store.delete_unsubmitted_job(job["job_id"])
+                if isinstance(exc, QueueUnavailableError):
+                    raise
+                raise QueueUnavailableError("Failed to enqueue job in Redis.") from exc
         return self._format_job_response(job, deduplicated=not created), created
 
     def get_analysis_job(
@@ -593,6 +629,71 @@ class ProjectManager:
             raise ValueError("Invalid project identifier.")
         job = self.job_store.get_job(job_id, expected_project_id=expected_project_id)
         return self._format_job_response(job)
+
+    def get_job_results(
+        self,
+        job_id: str,
+        *,
+        expected_project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return completed static analysis summary for a succeeded job."""
+        if expected_project_id is not None and not _JOB_SAFE_PID_RE.match(expected_project_id):
+            raise ValueError("Invalid project identifier.")
+        job = self.job_store.get_job(job_id, expected_project_id=expected_project_id)
+        status = job["status"]
+        if status == "expired":
+            raise JobExpiredError(f"Analysis job '{job_id}' has expired.")
+        if status != "succeeded":
+            raise JobNotReadyError(
+                f"Job '{job_id}' is currently '{status}'; results are not available.",
+                status=status,
+                error=job.get("error"),
+            )
+
+        pid = job["project_id"]
+        _pid, _source_dir, data_dir, is_uploaded = self.resolve_dirs(pid)
+        if is_uploaded:
+            try:
+                self._resolve_uploaded_workspace(pid)
+            except ProjectNotFoundError as exc:
+                raise JobExpiredError(f"Workspace for job '{job_id}' is no longer available.") from exc
+
+        flags_data = self._read_json_optional(data_dir / "flags.json")
+        graph_data = self._read_json_optional(data_dir / "graph.json")
+        risks_data = self._read_json_optional(data_dir / "risks.json")
+        eval_data = self._read_json_optional(data_dir / "evaluation.json")
+        if not flags_data or not graph_data or not risks_data:
+            raise JobNotReadyError(
+                f"Persisted result artifacts for job '{job_id}' are incomplete.",
+                status=status,
+                error=job.get("error"),
+            )
+
+        project_meta = self.get_project(pid)
+        return {
+            "status": "analyzed",
+            "job_id": job["job_id"],
+            "project_id": pid,
+            "project_name": project_meta["project_name"],
+            "source_type": "uploaded" if is_uploaded else "sample",
+            "source_dir": f"workspace://{pid}/source" if is_uploaded else "sample_app",
+            "static_analysis_status": "Completed",
+            "runtime_verification_status": (
+                "Not Executed"
+                if is_uploaded
+                else ("Executed" if (data_dir / "test_results.json").is_file() else "Not Executed")
+            ),
+            "flags_discovered": int(flags_data.get("total", len(flags_data.get("flags", [])))),
+            "flags": list(flags_data.get("flags", [])),
+            "graph": {
+                "nodes": len(graph_data.get("nodes", [])),
+                "edges": len(graph_data.get("edges", [])),
+                "shared_variables": len(graph_data.get("shared_variables", [])),
+            },
+            "risks": dict(risks_data.get("summary", {})),
+            "warnings": list(flags_data.get("warnings", [])),
+            "evaluation": eval_data,
+        }
 
     @staticmethod
     def _format_job_response(
@@ -672,6 +773,20 @@ class ProjectManager:
         if not self.workspaces_root.exists() or not self.workspaces_root.is_dir():
             return summary
 
+        with CrossProcessFileLock(self.workspaces_root / ".locks" / ".cleanup.lock"):
+            return self._cleanup_scan_locked(
+                current_time=current_time,
+                effective_ttl=effective_ttl,
+                summary=summary,
+            )
+
+    def _cleanup_scan_locked(
+        self,
+        *,
+        current_time: datetime,
+        effective_ttl: float,
+        summary: dict[str, Any],
+    ) -> dict[str, Any]:
         resolved_root = self.workspaces_root.resolve()
         protected_paths = {
             resolved_root,
@@ -757,7 +872,23 @@ class ProjectManager:
                     continue
                 self._deleting_projects.add(name)
 
+            ws_lock = self.lease_manager.lock_for_workspace(name, timeout_seconds=0.1)
+            locked_ws = False
             try:
+                locked_ws = ws_lock.acquire(blocking=False)
+                if not locked_ws:
+                    summary["skipped_active"].append(name)
+                    continue
+                if self.lease_manager.is_lease_active(name, now=current_time):
+                    summary["skipped_active"].append(name)
+                    continue
+                if any(
+                    job.get("status") in ACTIVE_JOB_STATES
+                    for job in self.job_store.list_jobs(project_id=name)
+                ):
+                    summary["skipped_active"].append(name)
+                    continue
+
                 # Re-verify metadata right before deletion in case another worker started analysis.
                 latest_meta = self._read_verified_upload_metadata(entry_path, name)
                 if latest_meta is None:
@@ -783,6 +914,8 @@ class ProjectManager:
                 logger.warning("Failed to delete expired workspace %s: %s", name, exc)
                 summary["errors"].append({"project_id": name, "error": str(exc)})
             finally:
+                if locked_ws:
+                    ws_lock.release()
                 with self._state_lock:
                     self._deleting_projects.discard(name)
 

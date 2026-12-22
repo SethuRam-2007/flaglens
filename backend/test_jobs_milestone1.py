@@ -72,6 +72,37 @@ def _assert_no_paths_leaked(payload: dict, forbidden_fragments: list[str]) -> No
         assert frag not in serialized, f"Leaked filesystem path {frag!r} in {serialized}"
 
 
+class _InMemoryQueue:
+    """Minimal deterministic queue double for Milestone 1 API unit tests."""
+
+    def __init__(self) -> None:
+        self.pending: list[str] = []
+        self.processing: list[str] = []
+        self.client = None
+
+    def ping(self) -> bool:
+        return True
+
+    def enqueue(self, job_id: str) -> int:
+        self.pending.append(job_id)
+        return len(self.pending)
+
+    def dequeue(self, *, timeout_seconds: float = 1.0) -> str | None:
+        if not self.pending:
+            return None
+        jid = self.pending.pop(0)
+        self.processing.append(jid)
+        return jid
+
+    def ack(self, job_id: str) -> int:
+        before = len(self.processing)
+        self.processing = [x for x in self.processing if x != job_id]
+        return before - len(self.processing)
+
+    def list_processing(self) -> list[str]:
+        return list(self.processing)
+
+
 def check_job_creation_persistence_and_restart_recovery() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         root = Path(tmpdir)
@@ -79,7 +110,8 @@ def check_job_creation_persistence_and_restart_recovery() -> None:
         ws_root = root / "ws"
         trap = root / "should_never_execute.txt"
 
-        client1 = TestClient(create_app(project_root=root, workspaces_root=ws_root))
+        queue = _InMemoryQueue()
+        client1 = TestClient(create_app(project_root=root, workspaces_root=ws_root, job_queue=queue))
         up = client1.post(
             "/projects/upload",
             files={"file": ("svc.zip", _make_zip(trap_path=trap), "application/zip")},
@@ -103,7 +135,7 @@ def check_job_creation_persistence_and_restart_recovery() -> None:
         _assert_no_paths_leaked(job, [str(root), str(ws_root), "sample_app/"])
 
         # Simulate server restart: construct a brand-new FastAPI app over the same storage
-        client2 = TestClient(create_app(project_root=root, workspaces_root=ws_root))
+        client2 = TestClient(create_app(project_root=root, workspaces_root=ws_root, job_queue=queue))
         res_get = client2.get(f"/jobs/{job['job_id']}")
         assert res_get.status_code == 200, res_get.text
         recovered = res_get.json()
@@ -200,7 +232,8 @@ def check_duplicate_submissions_and_project_isolation() -> None:
         root = Path(tmpdir)
         shutil.copytree(SAMPLE_APP, root / "sample_app")
         ws_root = root / "ws"
-        client = TestClient(create_app(project_root=root, workspaces_root=ws_root))
+        queue = _InMemoryQueue()
+        client = TestClient(create_app(project_root=root, workspaces_root=ws_root, job_queue=queue))
 
         up_a = client.post("/projects/upload", files={"file": ("a.zip", _make_zip(), "application/zip")})
         up_b = client.post("/projects/upload", files={"file": ("b.zip", _make_zip(), "application/zip")})
@@ -234,12 +267,13 @@ def check_duplicate_submissions_and_project_isolation() -> None:
         r3 = client.post(f"/jobs/analyze?project_id={pid_a}", headers={"Idempotency-Key": "run-2"})
         assert r3.status_code == 202 and r3.json()["job_id"] != job_a["job_id"]
 
-        # Expiring workspace marks its persisted jobs expired
+        # Expiring a finished workspace marks its persisted jobs expired
+        store.transition_job(job_b["job_id"], "cancelled")
         mpath = ws_root / pid_b / "metadata.json"
         m = json.loads(mpath.read_text(encoding="utf-8"))
         m["uploaded_at"] = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
         mpath.write_text(json.dumps(m), encoding="utf-8")
-        mgr = ProjectManager(project_root=root, workspaces_root=ws_root)
+        mgr = ProjectManager(project_root=root, workspaces_root=ws_root, job_queue=queue)
         cleanup_res = mgr.cleanup_expired_workspaces()
         assert pid_b in cleanup_res["deleted"]
         exp_b = client.get(f"/jobs/{job_b['job_id']}")
@@ -251,7 +285,7 @@ def check_invalid_ids_corrupted_metadata_and_local_guard() -> None:
         root = Path(tmpdir)
         shutil.copytree(SAMPLE_APP, root / "sample_app")
         ws_root = root / "ws"
-        app = create_app(project_root=root, workspaces_root=ws_root)
+        app = create_app(project_root=root, workspaces_root=ws_root, job_queue=_InMemoryQueue())
         client = TestClient(app)
 
         # Invalid job IDs and source_dir overrides

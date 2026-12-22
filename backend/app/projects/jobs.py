@@ -9,9 +9,10 @@ import os
 from pathlib import Path
 import re
 import secrets
-import threading
 from typing import Any
 from uuid import uuid4
+
+from app.projects.locks import CrossProcessFileLock
 
 logger = logging.getLogger(__name__)
 
@@ -97,14 +98,19 @@ def validate_idempotency_key(key: str | None) -> str | None:
 
 
 class JobStore:
-    """Disk-backed durable store for analysis job manifests (zero global state)."""
+    """Cross-process file-locked durable store for analysis job manifests (zero global state)."""
 
     def __init__(self, jobs_dir: Path) -> None:
         raw_dir = Path(jobs_dir)
         if raw_dir.is_symlink():
             raise ValueError("jobs_dir must not be a symbolic link.")
         self.jobs_dir = raw_dir.resolve()
-        self._lock = threading.Lock()
+
+    def _index_lock(self) -> CrossProcessFileLock:
+        return CrossProcessFileLock(self.jobs_dir / ".jobs_index.lock")
+
+    def _job_lock(self, job_id: str) -> CrossProcessFileLock:
+        return CrossProcessFileLock(self.jobs_dir / f".{job_id}.lock")
 
     def create_job(
         self,
@@ -118,7 +124,7 @@ class JobStore:
             raise ValueError("Invalid project identifier.")
         cleaned_key = validate_idempotency_key(idempotency_key)
 
-        with self._lock:
+        with self._index_lock():
             self._ensure_jobs_dir()
             existing = self._find_matching_job_locked(
                 project_id=project_id,
@@ -147,8 +153,28 @@ class JobStore:
                 "error": None,
             }
             target_path = self._resolve_job_path(job_id)
-            self._atomic_write_json(target_path, record)
+            with self._job_lock(job_id):
+                self._atomic_write_json(target_path, record)
             return dict(record), True
+
+    def delete_unsubmitted_job(self, job_id: str) -> bool:
+        """Roll back a freshly created queued job if durable queue enqueue fails."""
+        validated_id = validate_job_id(job_id)
+        with self._index_lock(), self._job_lock(validated_id):
+            if not self.jobs_dir.exists() or self.jobs_dir.is_symlink():
+                return False
+            target_path = self._resolve_job_path(validated_id)
+            try:
+                current = self._read_job_locked(validated_id)
+            except (JobNotFoundError, CorruptedJobMetadataError, InvalidJobIdError):
+                return False
+            if current["status"] != "queued" or current["attempt"] != 0:
+                return False
+            try:
+                target_path.unlink()
+                return True
+            except FileNotFoundError:
+                return False
 
     def get_job(
         self,
@@ -158,7 +184,7 @@ class JobStore:
     ) -> dict[str, Any]:
         """Load a single job manifest safely from disk."""
         validated_id = validate_job_id(job_id)
-        with self._lock:
+        with self._job_lock(validated_id):
             record = self._read_job_locked(validated_id)
         if expected_project_id is not None and record["project_id"] != expected_project_id:
             raise JobNotFoundError(f"Job not found: {validated_id}")
@@ -166,7 +192,7 @@ class JobStore:
 
     def list_jobs(self, *, project_id: str | None = None) -> list[dict[str, Any]]:
         """List valid persisted jobs, optionally filtered by project_id."""
-        with self._lock:
+        with self._index_lock():
             if not self.jobs_dir.exists() or self.jobs_dir.is_symlink() or not self.jobs_dir.is_dir():
                 return []
             items: list[dict[str, Any]] = []
@@ -190,12 +216,12 @@ class JobStore:
         error: dict[str, Any] | None = None,
         expected_version: int | None = None,
     ) -> dict[str, Any]:
-        """Atomically transition a persisted job following ALLOWED_JOB_TRANSITIONS."""
+        """Atomically transition a persisted job across processes following ALLOWED_JOB_TRANSITIONS."""
         validated_id = validate_job_id(job_id)
         if new_state not in JOB_STATES:
             raise InvalidJobTransitionError(f"Unsupported job state: {new_state!r}")
 
-        with self._lock:
+        with self._job_lock(validated_id):
             current = self._read_job_locked(validated_id)
             if expected_version is not None and current["version"] != expected_version:
                 raise JobConflictError(
@@ -250,33 +276,34 @@ class JobStore:
         if not isinstance(project_id, str) or not _SAFE_PROJECT_ID_RE.match(project_id):
             return []
         expired_ids: list[str] = []
-        with self._lock:
+        with self._index_lock():
             if not self.jobs_dir.exists() or self.jobs_dir.is_symlink() or not self.jobs_dir.is_dir():
                 return []
             for entry_id in self._iter_job_ids_locked():
-                try:
-                    current = self._read_job_locked(entry_id)
-                except (CorruptedJobMetadataError, JobNotFoundError, InvalidJobIdError):
-                    continue
-                if current["project_id"] != project_id or current["status"] == "expired":
-                    continue
-                if "expired" not in ALLOWED_JOB_TRANSITIONS.get(current["status"], frozenset()):
-                    continue
-                now = _now_iso()
-                updated = dict(current)
-                updated["status"] = "expired"
-                updated["stage"] = "expired"
-                updated["updated_at"] = now
-                updated["completed_at"] = current.get("completed_at") or now
-                updated["version"] = int(current["version"]) + 1
-                if updated.get("error") is None:
-                    updated["error"] = sanitize_job_error(
-                        "WORKSPACE_EXPIRED",
-                        "Associated project workspace expired past retention TTL.",
-                        retryable=False,
-                    )
-                self._atomic_write_json(self._resolve_job_path(entry_id), updated)
-                expired_ids.append(entry_id)
+                with self._job_lock(entry_id):
+                    try:
+                        current = self._read_job_locked(entry_id)
+                    except (CorruptedJobMetadataError, JobNotFoundError, InvalidJobIdError):
+                        continue
+                    if current["project_id"] != project_id or current["status"] == "expired":
+                        continue
+                    if "expired" not in ALLOWED_JOB_TRANSITIONS.get(current["status"], frozenset()):
+                        continue
+                    now = _now_iso()
+                    updated = dict(current)
+                    updated["status"] = "expired"
+                    updated["stage"] = "expired"
+                    updated["updated_at"] = now
+                    updated["completed_at"] = current.get("completed_at") or now
+                    updated["version"] = int(current["version"]) + 1
+                    if updated.get("error") is None:
+                        updated["error"] = sanitize_job_error(
+                            "WORKSPACE_EXPIRED",
+                            "Associated project workspace expired past retention TTL.",
+                            retryable=False,
+                        )
+                    self._atomic_write_json(self._resolve_job_path(entry_id), updated)
+                    expired_ids.append(entry_id)
         return expired_ids
 
     def _ensure_jobs_dir(self) -> None:

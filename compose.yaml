@@ -6,19 +6,33 @@ services:
     container_name: flaglens-backend
     ports:
       - "127.0.0.1:8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
+      PYTHONPATH: /app/backend
+      FLAGLENS_REDIS_URL: redis://redis:6379/0
+      FLAGLENS_WORKSPACES_ROOT: /var/lib/flaglens/workspaces
+      FLAGLENS_WORKSPACE_TTL_HOURS: "24"
     restart: unless-stopped
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    read_only: true
     volumes:
       - flaglens_data:/app/data
       - flaglens_generated_tests:/app/generated_tests
+      - flaglens_workspaces:/var/lib/flaglens/workspaces
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=128m
+    networks:
+      - flaglens_edge
+      - flaglens_internal
+    mem_limit: 512m
+    cpus: "1.0"
     healthcheck:
       test:
         [
@@ -32,6 +46,66 @@ services:
       retries: 3
       start_period: 15s
 
+  redis:
+    image: redis:7-alpine
+    container_name: flaglens-redis
+    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - flaglens_internal
+    mem_limit: 128m
+    cpus: "0.5"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  flaglens-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: flaglens-worker
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      PYTHONPATH: /app/backend
+      FLAGLENS_REDIS_URL: redis://redis:6379/0
+      FLAGLENS_WORKSPACES_ROOT: /var/lib/flaglens/workspaces
+      FLAGLENS_WORKSPACE_TTL_HOURS: "24"
+      FLAGLENS_JOB_TIMEOUT_SECONDS: "120"
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    volumes:
+      - flaglens_workspaces:/var/lib/flaglens/workspaces
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    networks:
+      - flaglens_internal
+    mem_limit: 1024m
+    cpus: "1.0"
+
+networks:
+  flaglens_edge:
+    driver: bridge
+  flaglens_internal:
+    driver: bridge
+    internal: true
+
 volumes:
   flaglens_data:
   flaglens_generated_tests:
+  flaglens_workspaces:
