@@ -63,6 +63,7 @@ async def _read_bounded_upload(
 def create_app(
     project_root: str | Path | None = None,
     workspaces_root: str | Path | None = None,
+    workspace_ttl_seconds: float | None = None,
 ) -> FastAPI:
     """Create and configure the FlagLens FastAPI application."""
     root = (
@@ -73,7 +74,11 @@ def create_app(
     data_dir = root / "data"
     default_source_dir = root / "sample_app"
     generated_tests_dir = root / "generated_tests"
-    manager = ProjectManager(project_root=root, workspaces_root=workspaces_root)
+    manager = ProjectManager(
+        project_root=root,
+        workspaces_root=workspaces_root,
+        workspace_ttl_seconds=workspace_ttl_seconds,
+    )
 
     app = FastAPI(
         title="FlagLens API",
