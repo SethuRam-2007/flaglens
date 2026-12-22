@@ -292,7 +292,7 @@ def check_worker_execution_results_parity_and_non_execution() -> None:
             == client.get(f"/risks?project_id={pid_sync}").json()["risks"][0]["risk_score"]
         )
 
-        # Verify queued sample_app job runs identically and keeps /analyze intact
+        # Verify queued sample_app job runs identically into isolated job data dir and keeps /analyze intact
         sub_sample = client.post("/jobs/analyze")
         assert sub_sample.status_code == 202
         sample_jid = sub_sample.json()["job_id"]
@@ -300,6 +300,12 @@ def check_worker_execution_results_parity_and_non_execution() -> None:
         sample_res = client.get(f"/jobs/{sample_jid}/results").json()
         assert sample_res["flags_discovered"] == 4
         assert sample_res["risks"]["high"] == 1
+        assert (ws_root / "jobs" / f"{sample_jid}_data" / "flags.json").is_file()
+        assert not (root / "data").exists(), "Async worker must not write sample_app results into /app/data"
+        sync_sample = client.post("/analyze").json()
+        assert sample_res["flags"] == sync_sample["flags"]
+        assert sample_res["graph"] == sync_sample["graph"]
+        assert sample_res["risks"] == sync_sample["risks"]
 
 
 def check_redis_unavailable_and_rollback() -> None:

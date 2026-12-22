@@ -23,7 +23,12 @@ from app.dependencies.analyzer import (
 from app.discovery.scanner import discover_flags_with_diagnostics
 from app.explainability.explainer import generate_explanations, save_explanations
 from app.projects.archive import ArchiveValidationError, extract_python_archive
-from app.projects.jobs import ACTIVE_JOB_STATES, JobStore, _SAFE_PROJECT_ID_RE as _JOB_SAFE_PID_RE
+from app.projects.jobs import (
+    ACTIVE_JOB_STATES,
+    JobStore,
+    _SAFE_PROJECT_ID_RE as _JOB_SAFE_PID_RE,
+    validate_job_id,
+)
 from app.projects.leases import WorkspaceLeaseManager
 from app.projects.locks import CrossProcessFileLock
 from app.projects.queue import QueueUnavailableError, RedisAnalysisQueue
@@ -285,13 +290,34 @@ class ProjectManager:
         workspace_dir = self._resolve_uploaded_workspace(pid)
         return pid, workspace_dir / "source", workspace_dir / "data", True
 
+    def sample_job_data_dir(self, job_id: str) -> Path:
+        """Return isolated shared results directory for sample_app worker jobs."""
+        validated = validate_job_id(job_id)
+        jobs_root = self.job_store.jobs_dir
+        target = (jobs_root / f"{validated}_data").resolve()
+        if target.parent != jobs_root or not target.is_relative_to(jobs_root):
+            raise ValueError("Invalid job data directory.")
+        return target
+
     def analyze_project(
         self,
         project_id: str | None = None,
         source_dir_override: Path | None = None,
+        data_dir_override: Path | None = None,
     ) -> dict[str, Any]:
         """Run static Discovery -> Graph -> Risk -> Explanations in project isolation."""
         pid, default_source_dir, data_dir, is_uploaded = self.resolve_dirs(project_id)
+        if data_dir_override is not None:
+            resolved_data = Path(data_dir_override).resolve()
+            jobs_root = self.job_store.jobs_dir
+            if (
+                is_uploaded
+                or resolved_data.parent != jobs_root
+                or not resolved_data.is_relative_to(jobs_root)
+            ):
+                raise ValueError("Invalid data_dir_override for analysis.")
+            resolved_data.mkdir(parents=True, exist_ok=True)
+            data_dir = resolved_data
         if source_dir_override is not None:
             resolved_override = Path(source_dir_override).resolve()
             if is_uploaded or resolved_override != self.sample_source_dir.resolve():
@@ -657,6 +683,10 @@ class ProjectManager:
                 self._resolve_uploaded_workspace(pid)
             except ProjectNotFoundError as exc:
                 raise JobExpiredError(f"Workspace for job '{job_id}' is no longer available.") from exc
+        else:
+            job_sample_dir = self.sample_job_data_dir(job_id)
+            if job_sample_dir.is_dir():
+                data_dir = job_sample_dir
 
         flags_data = self._read_json_optional(data_dir / "flags.json")
         graph_data = self._read_json_optional(data_dir / "graph.json")

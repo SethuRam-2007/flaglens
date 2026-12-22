@@ -227,7 +227,7 @@ class AnalysisWorker:
                 job_id=validated_id,
                 lease_info=lease_info,
             )
-            if ok and self._verify_outputs_exist(pid):
+            if ok and self._verify_outputs_exist(pid, job_id=validated_id):
                 final_job = self.manager.job_store.transition_job(
                     validated_id,
                     "succeeded",
@@ -258,8 +258,12 @@ class AnalysisWorker:
         except ProjectNotFoundError:
             return False
 
-    def _verify_outputs_exist(self, project_id: str) -> bool:
-        _pid, _src, data_dir, _is_up = self.manager.resolve_dirs(project_id)
+    def _verify_outputs_exist(self, project_id: str, *, job_id: str | None = None) -> bool:
+        _pid, _src, data_dir, is_up = self.manager.resolve_dirs(project_id)
+        if not is_up and job_id is not None:
+            sample_job_dir = self.manager.sample_job_data_dir(job_id)
+            if sample_job_dir.is_dir():
+                data_dir = sample_job_dir
         for name in ("flags.json", "graph.json", "risks.json", "explanations.json"):
             p = data_dir / name
             if not p.is_file():
@@ -305,12 +309,17 @@ class AnalysisWorker:
         hb_thread = threading.Thread(target=_hb_loop, daemon=True)
         hb_thread.start()
         try:
-            return self._execute_subprocess(pid)
+            return self._execute_subprocess(pid, job_id=job_id)
         finally:
             stop_hb.set()
             hb_thread.join(timeout=2.0)
 
-    def _execute_subprocess(self, project_id: str) -> tuple[bool, str | None, str | None]:
+    def _execute_subprocess(
+        self,
+        project_id: str,
+        *,
+        job_id: str | None = None,
+    ) -> tuple[bool, str | None, str | None]:
         cmd = [
             sys.executable,
             "-m",
@@ -323,6 +332,8 @@ class AnalysisWorker:
             "--project-id",
             project_id,
         ]
+        if job_id is not None:
+            cmd.extend(["--job-id", job_id])
         env = dict(os.environ)
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{BACKEND_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(BACKEND_DIR)
@@ -364,9 +375,15 @@ def _run_isolated_analysis_task(
     project_root: Path,
     workspaces_root: Path,
     project_id: str,
+    job_id: str | None = None,
 ) -> int:
     mgr = ProjectManager(project_root=project_root, workspaces_root=workspaces_root)
-    mgr.analyze_project(project_id=project_id)
+    data_override = (
+        mgr.sample_job_data_dir(job_id)
+        if project_id == SAMPLE_PROJECT_ID and job_id is not None
+        else None
+    )
+    mgr.analyze_project(project_id=project_id, data_dir_override=data_override)
     return 0
 
 
@@ -377,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", type=Path, default=None)
     parser.add_argument("--workspaces-root", type=Path, default=None)
     parser.add_argument("--project-id", type=str, default=None)
+    parser.add_argument("--job-id", type=str, default=None)
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -391,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
             project_root=args.project_root,
             workspaces_root=args.workspaces_root,
             project_id=args.project_id,
+            job_id=args.job_id,
         )
 
     worker = AnalysisWorker(

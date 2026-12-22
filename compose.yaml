@@ -97,6 +97,18 @@ services:
       - flaglens_internal
     mem_limit: 1024m
     cpus: "1.0"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, sys, redis; r = redis.Redis.from_url(os.environ['FLAGLENS_REDIS_URL'], socket_timeout=2); sys.exit(0 if r.ping() else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
 networks:
   flaglens_edge:

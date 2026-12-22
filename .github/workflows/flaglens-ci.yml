@@ -143,3 +143,78 @@ jobs:
           docker stop flaglens-ci-smoke || true
           docker rm -f flaglens-ci-smoke || true
           docker image rm -f flaglens-backend:ci || true
+
+  docker-compose-e2e:
+    name: Docker Compose E2E Pipeline (API -> Redis -> Worker)
+    needs: flaglens-ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Build and start Compose services (API, Redis, single Worker)
+        run: |
+          docker compose build
+          docker compose up -d --wait
+
+      - name: Verify non-root worker, read-only rootfs, capabilities, and isolated network
+        run: |
+          api_uid=$(docker compose exec -T flaglens-backend id -u)
+          worker_uid=$(docker compose exec -T flaglens-worker id -u)
+          if [ "$api_uid" = "0" ] || [ "$worker_uid" = "0" ]; then
+            echo "Unexpected root UID (api=$api_uid worker=$worker_uid)"
+            exit 1
+          fi
+
+          if docker compose exec -T flaglens-worker touch /app/ro_probe 2>/dev/null; then
+            echo "Worker rootfs is unexpectedly writable"
+            exit 1
+          fi
+
+          cap_eff=$(docker compose exec -T flaglens-worker awk '/CapEff/ {print $2}' /proc/self/status)
+          echo "Worker CapEff=$cap_eff"
+          if [ "$cap_eff" != "0000000000000000" ]; then
+            echo "Worker retains unexpected Linux capabilities: $cap_eff"
+            exit 1
+          fi
+
+          if docker compose exec -T flaglens-worker python -c "import socket; socket.create_connection(('1.1.1.1', 80), timeout=2)" 2>/dev/null; then
+            echo "Worker unexpectedly reached external internet"
+            exit 1
+          fi
+
+      - name: Verify host-bridge non-loopback /jobs access is blocked (HTTP 403)
+        run: |
+          code_post=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8000/jobs/analyze)
+          code_get=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/jobs/job_20261222_000000_abcd12345678)
+          code_fwd=$(curl -s -o /dev/null -w "%{http_code}" -H "X-Forwarded-For: 203.0.113.5" -X POST http://127.0.0.1:8000/jobs/analyze)
+          echo "External bridge status codes: post=$code_post get=$code_get fwd=$code_fwd"
+          if [ "$code_post" != "403" ] || [ "$code_get" != "403" ] || [ "$code_fwd" != "403" ]; then
+            echo "Expected HTTP 403 for non-loopback/forwarded /jobs access"
+            exit 1
+          fi
+
+      - name: Run real API -> Redis -> Worker end-to-end integration checks
+        run: |
+          docker compose exec -T flaglens-backend python - < backend/verify_compose_e2e.py
+          docker compose exec -T flaglens-worker test ! -e /tmp/flaglens_compose_trap.txt
+
+      - name: Verify safe HTTP 503 degradation when Redis is unavailable
+        run: |
+          docker compose stop redis
+          docker compose exec -T flaglens-backend python - --redis-down < backend/verify_compose_e2e.py
+          docker compose start redis
+          docker compose up -d --wait
+
+      - name: Capture Compose logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Clean up Compose services, volumes, and images
+        if: always()
+        run: |
+          docker compose down -v --remove-orphans || true
+          docker image rm -f flaglens-flaglens-backend flaglens-flaglens-worker 2>/dev/null || true
