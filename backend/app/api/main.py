@@ -4,12 +4,18 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.explainability.explainer import generate_explanations, save_explanations
 from app.projects.archive import ArchiveValidationError, MAX_UPLOAD_BYTES
+from app.projects.jobs import (
+    CorruptedJobMetadataError,
+    InvalidJobIdError,
+    JobNotFoundError,
+)
 from app.projects.manager import (
     ProjectExecutionForbiddenError,
     ProjectManager,
@@ -26,6 +32,33 @@ class AnalyzeRequest(BaseModel):
 
     source_dir: str | None = None
     project_id: str | None = None
+
+
+class AnalyzeJobRequest(BaseModel):
+    """Optional request payload to create a persistent queued analysis job."""
+
+    source_dir: str | None = None
+    project_id: str | None = None
+    idempotency_key: str | None = None
+
+
+_LOCAL_JOB_CLIENT_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+def _ensure_local_job_request(request: Request) -> None:
+    """Restrict /jobs/* routes to local loopback clients until auth is enabled."""
+    forwarded = request.headers.get("x-forwarded-for") or request.headers.get("forwarded")
+    if forwarded:
+        raise HTTPException(
+            status_code=403,
+            detail="Job management endpoints are restricted to local requests without forwarded headers.",
+        )
+    client_host = request.client.host if request.client else None
+    if client_host not in _LOCAL_JOB_CLIENT_HOSTS:
+        raise HTTPException(
+            status_code=403,
+            detail="Job management endpoints are restricted to local requests until authentication is enabled.",
+        )
 
 
 _UPLOAD_CHUNK_SIZE = 64 * 1024
@@ -203,6 +236,60 @@ def create_app(
         except ProjectNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/jobs/analyze", status_code=202)
+    def create_analyze_job(
+        http_request: Request,
+        request: AnalyzeJobRequest | None = None,
+        project_id: str | None = Query(default=None),
+        idempotency_key_header: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> JSONResponse:
+        _ensure_local_job_request(http_request)
+        target_project = project_id or (request.project_id if request else None)
+        if request and request.source_dir:
+            if target_project and target_project != SAMPLE_PROJECT_ID:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Arbitrary source_dir overrides are not permitted for uploaded projects.",
+                )
+            override_dir = _resolve_approved_sample_dir(request.source_dir)
+        else:
+            override_dir = None
+        if override_dir is not None and not override_dir.is_dir():
+            raise HTTPException(status_code=400, detail="Approved source directory not found.")
+
+        effective_key = idempotency_key_header or (request.idempotency_key if request else None)
+        try:
+            payload, created = manager.create_analysis_job(
+                project_id=target_project,
+                source_dir_override=override_dir,
+                idempotency_key=effective_key,
+            )
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (InvalidJobIdError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return JSONResponse(status_code=202 if created else 200, content=payload)
+
+    @app.get("/jobs/{job_id}")
+    def get_analyze_job(
+        job_id: str,
+        http_request: Request,
+        project_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        _ensure_local_job_request(http_request)
+        try:
+            return manager.get_analysis_job(job_id, expected_project_id=project_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CorruptedJobMetadataError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Job metadata is corrupted or unreadable.",
+            ) from exc
+        except (InvalidJobIdError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/flags")

@@ -23,11 +23,13 @@ from app.dependencies.analyzer import (
 from app.discovery.scanner import discover_flags_with_diagnostics
 from app.explainability.explainer import generate_explanations, save_explanations
 from app.projects.archive import ArchiveValidationError, extract_python_archive
+from app.projects.jobs import JobStore, _SAFE_PROJECT_ID_RE as _JOB_SAFE_PID_RE
 from app.risk.detector import DEFAULT_RISK_LIMITATIONS, detect_risks, save_risks
 
 logger = logging.getLogger(__name__)
 
 SAMPLE_PROJECT_ID = "sample_app"
+_RESERVED_WORKSPACE_DIRS = frozenset({"jobs"})
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 DEFAULT_WORKSPACE_TTL_HOURS = 24.0
 DEFAULT_WORKSPACE_TTL_SECONDS = int(DEFAULT_WORKSPACE_TTL_HOURS * 3600)
@@ -118,6 +120,7 @@ class ProjectManager:
             self.workspace_ttl_seconds = default_workspace_ttl_seconds()
         self.sample_source_dir = self.project_root / "sample_app"
         self.sample_data_dir = self.project_root / "data"
+        self.job_store = JobStore(self.workspaces_root / "jobs")
         self._state_lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._active_projects: dict[str, int] = {}
@@ -184,7 +187,7 @@ class ProjectManager:
         if self.workspaces_root.is_dir() and not self.workspaces_root.is_symlink():
             uploaded: list[dict[str, Any]] = []
             for entry in self.workspaces_root.iterdir():
-                if entry.is_symlink() or not entry.is_dir():
+                if entry.name in _RESERVED_WORKSPACE_DIRS or entry.is_symlink() or not entry.is_dir():
                     continue
                 meta_path = entry / "metadata.json"
                 if meta_path.is_symlink() or not meta_path.is_file():
@@ -548,6 +551,70 @@ class ProjectManager:
         save_explanations(report, explanations_path)
         return report.to_dict()
 
+    def create_analysis_job(
+        self,
+        project_id: str | None = None,
+        source_dir_override: Path | None = None,
+        idempotency_key: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist a new queued static-analysis job without executing analysis."""
+        self._run_opportunistic_cleanup()
+        pid, default_source_dir, _data_dir, is_uploaded = self.resolve_dirs(project_id)
+        if source_dir_override is not None:
+            resolved_override = Path(source_dir_override).resolve()
+            if is_uploaded or resolved_override != self.sample_source_dir.resolve():
+                raise ValueError(
+                    "Arbitrary source_dir overrides are not permitted; only approved project workspaces may be analyzed."
+                )
+
+        if is_uploaded:
+            with self._state_lock:
+                if pid in self._deleting_projects:
+                    raise ProjectNotFoundError(f"Project not found: {pid}")
+            workspace_dir = self._resolve_uploaded_workspace(pid)
+            meta = self._read_verified_upload_metadata(workspace_dir, pid)
+            if meta is None:
+                raise ProjectNotFoundError(f"Project metadata is invalid or missing: {pid}")
+        elif not default_source_dir.is_dir():
+            raise ProjectNotFoundError("sample_app directory not found.")
+
+        job, created = self.job_store.create_job(pid, idempotency_key=idempotency_key)
+        return self._format_job_response(job, deduplicated=not created), created
+
+    def get_analysis_job(
+        self,
+        job_id: str,
+        *,
+        expected_project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve persisted status for an analysis job without exposing host paths."""
+        self._run_opportunistic_cleanup()
+        if expected_project_id is not None and not _JOB_SAFE_PID_RE.match(expected_project_id):
+            raise ValueError("Invalid project identifier.")
+        job = self.job_store.get_job(job_id, expected_project_id=expected_project_id)
+        return self._format_job_response(job)
+
+    @staticmethod
+    def _format_job_response(
+        job: dict[str, Any],
+        *,
+        deduplicated: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "job_id": job["job_id"],
+            "project_id": job["project_id"],
+            "status": job["status"],
+            "stage": job.get("stage"),
+            "attempt": job["attempt"],
+            "created_at": job["created_at"],
+            "updated_at": job["updated_at"],
+            "started_at": job.get("started_at"),
+            "completed_at": job.get("completed_at"),
+            "error": job.get("error"),
+            "deduplicated": deduplicated,
+            "status_url": f"/jobs/{job['job_id']}",
+        }
+
     def ensure_execution_allowed(self, project_id: str | None) -> None:
         pid = project_id or SAMPLE_PROJECT_ID
         if pid != SAMPLE_PROJECT_ID:
@@ -622,6 +689,8 @@ class ProjectManager:
 
         for entry in entries:
             name = entry.name
+            if name in _RESERVED_WORKSPACE_DIRS:
+                continue
             if entry.is_symlink():
                 logger.warning("Skipping symlink workspace entry during cleanup: %s", name)
                 summary["skipped_unsafe"].append(name)
@@ -699,6 +768,7 @@ class ProjectManager:
                     continue
 
                 _safe_delete_workspace_dir(entry_path, resolved_root)
+                self.job_store.expire_jobs_for_project(name)
                 logger.info(
                     "Expired and deleted uploaded workspace %s (age=%.1fs, ttl=%.1fs).",
                     name,

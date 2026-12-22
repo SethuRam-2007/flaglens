@@ -70,6 +70,7 @@ jobs:
           python backend/test_waffle_recognition.py
           python backend/test_readthedocs_recognition.py
           python backend/test_workspace_lifecycle.py
+          python backend/test_jobs_milestone1.py
 
       - name: Run static feature-flag analysis and quality gate
         id: flaglens_gate
