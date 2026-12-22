@@ -105,6 +105,7 @@ def check_compose_configuration() -> None:
         assert "/health" in " ".join(svc["healthcheck"]["test"])
 
         redis_svc = data["services"]["redis"]
+        assert redis_svc.get("user") in {"redis", "999:1000"}
         assert "ALL" in redis_svc["cap_drop"]
         assert "no-new-privileges:true" in redis_svc["security_opt"]
         assert not redis_svc.get("ports")
@@ -125,6 +126,7 @@ def check_compose_configuration() -> None:
 
     assert "flaglens-backend:" in text
     assert "redis:" in text
+    assert "user: redis" in text
     assert "flaglens-worker:" in text
     assert "dockerfile: Dockerfile" in text
     assert "127.0.0.1:8000:8000" in text
