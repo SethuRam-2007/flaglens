@@ -15,6 +15,7 @@ import zipfile
 from fastapi.testclient import TestClient
 
 from app.api.main import create_app
+from auth_test_utils import TEST_AUTH_SECRET, authenticated_client
 from app.dependencies.analyzer import (
     build_graph,
     collect_unsupported_constructs,
@@ -264,7 +265,13 @@ def check_oop_zip_upload_workflow_and_no_code_execution() -> None:
                     content += f'\nopen(r"{trap_file}", "w").write("EXECUTED")\n'
                 zf.writestr(f"oop_services/{path.name}", content.encode("utf-8"))
 
-        client = TestClient(create_app(project_root=workspace, workspaces_root=workspaces_root))
+        client = authenticated_client(
+            create_app(
+                project_root=workspace,
+                workspaces_root=workspaces_root,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
         up = client.post(
             "/projects/upload",
             files={"file": ("oop_services.zip", buf.getvalue(), "application/zip")},

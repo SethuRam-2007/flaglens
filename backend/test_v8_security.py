@@ -31,6 +31,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.api.main import _read_bounded_upload, create_app  # noqa: E402
+from auth_test_utils import TEST_AUTH_SECRET, authenticated_client  # noqa: E402
 from app.dependencies.analyzer import _parse_python_files as dep_parse  # noqa: E402
 from app.discovery.scanner import _parse_python_files_safe as disc_parse_safe  # noqa: E402
 from app.projects.archive import MAX_UPLOAD_BYTES  # noqa: E402
@@ -65,7 +66,13 @@ def check_analyze_source_dir_and_poisoning_blocked() -> None:
             encoding="utf-8",
         )
         workspaces_root = workspace / "workspaces"
-        client = TestClient(create_app(project_root=workspace, workspaces_root=workspaces_root))
+        client = authenticated_client(
+            create_app(
+                project_root=workspace,
+                workspaces_root=workspaces_root,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
 
         # Baseline sample_app analysis succeeds (no body and explicit "sample_app")
         r_ok = client.post("/analyze")
@@ -142,8 +149,12 @@ def check_archive_unc_drive_backslash_and_reserved_names() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         workspace = Path(tmpdir)
         shutil.copytree(SAMPLE_APP, workspace / "sample_app")
-        client = TestClient(
-            create_app(project_root=workspace, workspaces_root=workspace / "workspaces")
+        client = authenticated_client(
+            create_app(
+                project_root=workspace,
+                workspaces_root=workspace / "workspaces",
+                auth_secret=TEST_AUTH_SECRET,
+            )
         )
         bad_entries = [
             "\\\\server\\share\\evil.py",
@@ -329,7 +340,13 @@ def check_verifier_untrusted_test_rejection_and_trusted_demo() -> None:
         assert all(item.exception_type == "SecurityError" for item in ver.results), ver.results
 
         # 3. Trusted bundled sample_app end-to-end API flow still works cleanly
-        client = TestClient(create_app(project_root=base, workspaces_root=base / "ws"))
+        client = authenticated_client(
+            create_app(
+                project_root=base,
+                workspaces_root=base / "ws",
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
         assert client.post("/analyze").status_code == 200
         assert client.post("/generate-tests").json()["total_tests"] == 5
         run_res = client.post("/run-tests").json()
@@ -390,7 +407,13 @@ def check_upload_size_limits_and_cleanup() -> None:
         base = Path(tmpdir)
         shutil.copytree(SAMPLE_APP, base / "sample_app")
         ws_root = base / "workspaces"
-        client = TestClient(create_app(project_root=base, workspaces_root=ws_root))
+        client = authenticated_client(
+            create_app(
+                project_root=base,
+                workspaces_root=ws_root,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
         trap_file = base / "should_not_execute.txt"
 
         valid_source = (

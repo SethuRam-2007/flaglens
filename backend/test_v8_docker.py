@@ -15,7 +15,9 @@ From the flaglens folder:
 
 from io import BytesIO
 import json
+import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import subprocess
@@ -158,110 +160,156 @@ def check_live_uvicorn_startup_and_endpoints() -> None:
     """Boot uvicorn with the container entrypoint locally and verify HTTP endpoints & static-only uploads."""
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "app.api.main:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--app-dir",
-            str(BACKEND_DIR),
-        ],
-        cwd=PROJECT_ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        # Run the exact HTTP probe pattern used in Dockerfile HEALTHCHECK
-        deadline = time.time() + 15.0
-        healthy = False
-        while time.time() < deadline:
+    with tempfile.TemporaryDirectory() as ws_tmpdir:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "app.api.main:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--app-dir",
+                str(BACKEND_DIR),
+            ],
+            cwd=PROJECT_ROOT,
+            env={
+                **os.environ,
+                "FLAGLENS_AUTH_SECRET": "flaglens-test-secret-key-minimum-32-chars!",
+                "FLAGLENS_WORKSPACES_ROOT": ws_tmpdir,
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Run the exact HTTP probe pattern used in Dockerfile HEALTHCHECK
+            deadline = time.time() + 15.0
+            healthy = False
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"{base_url}/health", timeout=2) as resp:
+                        if resp.status == 200 and json.loads(resp.read().decode("utf-8")) == {"status": "ok"}:
+                            healthy = True
+                            break
+                except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+                    time.sleep(0.25)
+            assert healthy, "Uvicorn /health check failed to return HTTP 200"
+
+            with urllib.request.urlopen(f"{base_url}/docs", timeout=5) as resp:
+                assert resp.status == 200
+                docs_html = resp.read().decode("utf-8")
+                assert "FlagLens API" in docs_html
+
+            # Unauthenticated POST /analyze must fail closed with HTTP 401
+            req_unauth = urllib.request.Request(f"{base_url}/analyze", method="POST")
             try:
-                with urllib.request.urlopen(f"{base_url}/health", timeout=2) as resp:
-                    if resp.status == 200 and json.loads(resp.read().decode("utf-8")) == {"status": "ok"}:
-                        healthy = True
-                        break
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
-                time.sleep(0.25)
-        assert healthy, "Uvicorn /health check failed to return HTTP 200"
+                urllib.request.urlopen(req_unauth, timeout=5)
+                raise AssertionError("Expected HTTP 401 for unauthenticated POST /analyze")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 401
 
-        with urllib.request.urlopen(f"{base_url}/docs", timeout=5) as resp:
-            assert resp.status == 200
-            docs_html = resp.read().decode("utf-8")
-            assert "FlagLens API" in docs_html
-
-        # Analyze bundled demo
-        req_analyze = urllib.request.Request(f"{base_url}/analyze", method="POST")
-        with urllib.request.urlopen(req_analyze, timeout=15) as resp:
-            assert resp.status == 200
-            analyzed = json.loads(resp.read().decode("utf-8"))
-            assert analyzed["flags_discovered"] == 4
-
-        # Secure ZIP upload with side-effect trap proving static-only execution
-        with tempfile.TemporaryDirectory() as tmpdir:
-            trap_path = Path(tmpdir) / "container_trap.txt"
-            buf = BytesIO()
-            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr(
-                    "app.py",
-                    (
-                        f'open(r"{trap_path}", "w").write("RAN")\n'
-                        'def is_enabled(f): return False\n'
-                        'def prod(d):\n'
-                        '    if is_enabled("FAST_OFF"):\n'
-                        '        d["alt"] = 1\n'
-                        '    else:\n'
-                        '        d["tok"] = "ok"\n'
-                        'def cons(d):\n'
-                        '    if is_enabled("STRICT_ON"):\n'
-                        '        if not d.get("tok"):\n'
-                        '            raise RuntimeError("Missing tok")\n'
-                        'def run(d):\n'
-                        '    prod(d)\n'
-                        '    cons(d)\n'
-                    ),
-                )
-            body, ctype = _build_multipart_zip("file", "trap_demo.zip", buf.getvalue())
-            req_up = urllib.request.Request(
-                f"{base_url}/projects/upload",
-                data=body,
-                headers={"Content-Type": ctype},
+            # Authenticate ephemeral test user before calling protected endpoints
+            reg_req = urllib.request.Request(
+                f"{base_url}/auth/register",
+                data=json.dumps(
+                    {
+                        "username": f"docker_user_{secrets.token_hex(4)}",
+                        "password": f"DockerTest_{secrets.token_urlsafe(12)}",
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req_up, timeout=15) as resp:
-                assert resp.status == 200
-                pid = json.loads(resp.read().decode("utf-8"))["project_id"]
+            with urllib.request.urlopen(reg_req, timeout=10) as resp:
+                assert resp.status == 201
+                token = json.loads(resp.read().decode("utf-8"))["access_token"]
+            auth_headers = {"Authorization": f"Bearer {token}"}
 
-            req_up_analyze = urllib.request.Request(
-                f"{base_url}/analyze?project_id={pid}", method="POST"
+            # Analyze bundled demo
+            req_analyze = urllib.request.Request(
+                f"{base_url}/analyze",
+                headers=auth_headers,
+                method="POST",
             )
-            with urllib.request.urlopen(req_up_analyze, timeout=15) as resp:
+            with urllib.request.urlopen(req_analyze, timeout=15) as resp:
                 assert resp.status == 200
+                analyzed = json.loads(resp.read().decode("utf-8"))
+                assert analyzed["flags_discovered"] == 4
 
-            with urllib.request.urlopen(f"{base_url}/flags?project_id={pid}", timeout=5) as resp:
-                assert set(json.loads(resp.read().decode("utf-8"))["flags"]) == {"FAST_OFF", "STRICT_ON"}
+            # Secure ZIP upload with side-effect trap proving static-only execution
+            with tempfile.TemporaryDirectory() as tmpdir:
+                trap_path = Path(tmpdir) / "container_trap.txt"
+                buf = BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr(
+                        "app.py",
+                        (
+                            f'open(r"{trap_path}", "w").write("RAN")\n'
+                            'def is_enabled(f): return False\n'
+                            'def prod(d):\n'
+                            '    if is_enabled("FAST_OFF"):\n'
+                            '        d["alt"] = 1\n'
+                            '    else:\n'
+                            '        d["tok"] = "ok"\n'
+                            'def cons(d):\n'
+                            '    if is_enabled("STRICT_ON"):\n'
+                            '        if not d.get("tok"):\n'
+                            '            raise RuntimeError("Missing tok")\n'
+                            'def run(d):\n'
+                            '    prod(d)\n'
+                            '    cons(d)\n'
+                        ),
+                    )
+                body, ctype = _build_multipart_zip("file", "trap_demo.zip", buf.getvalue())
+                req_up = urllib.request.Request(
+                    f"{base_url}/projects/upload",
+                    data=body,
+                    headers={"Content-Type": ctype, **auth_headers},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_up, timeout=15) as resp:
+                    assert resp.status == 200
+                    pid = json.loads(resp.read().decode("utf-8"))["project_id"]
 
-            with urllib.request.urlopen(f"{base_url}/risks?project_id={pid}", timeout=5) as resp:
-                risks = json.loads(resp.read().decode("utf-8"))["risks"]
-                assert any(r["risk_level"] == "HIGH" for r in risks)
+                req_up_analyze = urllib.request.Request(
+                    f"{base_url}/analyze?project_id={pid}",
+                    headers=auth_headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_up_analyze, timeout=15) as resp:
+                    assert resp.status == 200
 
-            with urllib.request.urlopen(f"{base_url}/explanations?project_id={pid}", timeout=5) as resp:
-                exps = json.loads(resp.read().decode("utf-8"))["explanations"]
-                assert len(exps) == 1
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base_url}/flags?project_id={pid}", headers=auth_headers),
+                    timeout=5,
+                ) as resp:
+                    assert set(json.loads(resp.read().decode("utf-8"))["flags"]) == {"FAST_OFF", "STRICT_ON"}
 
-            assert not trap_path.exists(), "Uploaded Python code must never be executed!"
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base_url}/risks?project_id={pid}", headers=auth_headers),
+                    timeout=5,
+                ) as resp:
+                    risks = json.loads(resp.read().decode("utf-8"))["risks"]
+                    assert any(r["risk_level"] == "HIGH" for r in risks)
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base_url}/explanations?project_id={pid}", headers=auth_headers),
+                    timeout=5,
+                ) as resp:
+                    exps = json.loads(resp.read().decode("utf-8"))["explanations"]
+                    assert len(exps) == 1
+
+                assert not trap_path.exists(), "Uploaded Python code must never be executed!"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 def check_docker_container_if_available() -> bool:

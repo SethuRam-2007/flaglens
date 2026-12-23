@@ -1,0 +1,151 @@
+# Hardened deployment Compose template for FlagLens (requires TLS-terminating reverse proxy).
+# Usage:
+#   Provide required secrets & explicit HTTPS origin in environment / .env file, then:
+#   docker compose -f compose.prod.yaml up -d --wait
+
+services:
+  flaglens-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: flaglens-backend-prod
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      PYTHONPATH: /app/backend
+      FLAGLENS_ENV: production
+      FLAGLENS_STRICT_CONFIG: "true"
+      FLAGLENS_AUTH_SECRET: ${FLAGLENS_AUTH_SECRET:?FLAGLENS_AUTH_SECRET (>=32 chars) must be set}
+      FLAGLENS_SESSION_TTL_SECONDS: ${FLAGLENS_SESSION_TTL_SECONDS:-3600}
+      FLAGLENS_ALLOW_REGISTRATION: ${FLAGLENS_ALLOW_REGISTRATION:-false}
+      FLAGLENS_BOOTSTRAP_USERS_JSON: ${FLAGLENS_BOOTSTRAP_USERS_JSON:-}
+      FLAGLENS_CORS_ORIGINS: ${FLAGLENS_CORS_ORIGINS:?FLAGLENS_CORS_ORIGINS (explicit HTTPS origins) must be set}
+      FLAGLENS_REDIS_URL: redis://:${FLAGLENS_REDIS_PASSWORD:?FLAGLENS_REDIS_PASSWORD must be set}@redis:6379/0
+      FLAGLENS_WORKSPACES_ROOT: /var/lib/flaglens/workspaces
+      FLAGLENS_WORKSPACE_TTL_HOURS: ${FLAGLENS_WORKSPACE_TTL_HOURS:-24}
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 128
+    volumes:
+      - flaglens_data:/app/data
+      - flaglens_generated_tests:/app/generated_tests
+      - flaglens_workspaces:/var/lib/flaglens/workspaces
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    networks:
+      - flaglens_edge
+      - flaglens_internal
+    mem_limit: 512m
+    cpus: "1.0"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    container_name: flaglens-redis-prod
+    user: redis
+    environment:
+      REDIS_PASSWORD: ${FLAGLENS_REDIS_PASSWORD:?FLAGLENS_REDIS_PASSWORD must be set}
+    command:
+      [
+        "sh",
+        "-c",
+        "exec redis-server --requirepass \"$REDIS_PASSWORD\" --appendonly yes --save 60 1 --loglevel warning",
+      ]
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 64
+    volumes:
+      - flaglens_redis_data:/data
+    networks:
+      - flaglens_internal
+    mem_limit: 128m
+    cpus: "0.5"
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  flaglens-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: flaglens-worker-prod
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      PYTHONPATH: /app/backend
+      FLAGLENS_ENV: production
+      FLAGLENS_REDIS_URL: redis://:${FLAGLENS_REDIS_PASSWORD:?FLAGLENS_REDIS_PASSWORD must be set}@redis:6379/0
+      FLAGLENS_WORKSPACES_ROOT: /var/lib/flaglens/workspaces
+      FLAGLENS_WORKSPACE_TTL_HOURS: ${FLAGLENS_WORKSPACE_TTL_HOURS:-24}
+      FLAGLENS_JOB_TIMEOUT_SECONDS: ${FLAGLENS_JOB_TIMEOUT_SECONDS:-120}
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 256
+    volumes:
+      - flaglens_workspaces:/var/lib/flaglens/workspaces
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    networks:
+      - flaglens_internal
+    mem_limit: 1024m
+    cpus: "1.0"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, sys, redis; r = redis.Redis.from_url(os.environ['FLAGLENS_REDIS_URL'], socket_timeout=2); sys.exit(0 if r.ping() else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+networks:
+  flaglens_edge:
+    driver: bridge
+  flaglens_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  flaglens_data:
+  flaglens_generated_tests:
+  flaglens_workspaces:
+  flaglens_redis_data:

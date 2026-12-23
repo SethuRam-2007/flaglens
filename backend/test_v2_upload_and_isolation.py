@@ -17,6 +17,7 @@ import zipfile
 from fastapi.testclient import TestClient
 
 from app.api.main import create_app
+from auth_test_utils import TEST_AUTH_SECRET, authenticated_client
 from app.projects.archive import (
     MAX_DIR_DEPTH,
     MAX_EXTRACTED_BYTES,
@@ -386,7 +387,13 @@ def main() -> int:
         shutil.copytree(SAMPLE_APP, workspace / "sample_app")
         workspaces_root = workspace / "uploaded_workspaces"
 
-        client = TestClient(create_app(project_root=workspace, workspaces_root=workspaces_root))
+        client = authenticated_client(
+            create_app(
+                project_root=workspace,
+                workspaces_root=workspaces_root,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
         assert check_security_rejections(client)
         assert check_no_flags_project(client)
         assert check_independent_projects_and_isolation(client)

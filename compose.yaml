@@ -16,12 +16,16 @@ services:
       FLAGLENS_REDIS_URL: redis://redis:6379/0
       FLAGLENS_WORKSPACES_ROOT: /var/lib/flaglens/workspaces
       FLAGLENS_WORKSPACE_TTL_HOURS: "24"
+      FLAGLENS_ENV: development
+      FLAGLENS_AUTH_SECRET: ${FLAGLENS_AUTH_SECRET:-}
+      FLAGLENS_CORS_ORIGINS: ${FLAGLENS_CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173,http://127.0.0.1:5173}
     restart: unless-stopped
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     read_only: true
+    pids_limit: 128
     volumes:
       - flaglens_data:/app/data
       - flaglens_generated_tests:/app/generated_tests
@@ -90,6 +94,7 @@ services:
     security_opt:
       - no-new-privileges:true
     read_only: true
+    pids_limit: 256
     volumes:
       - flaglens_workspaces:/var/lib/flaglens/workspaces
     tmpfs:

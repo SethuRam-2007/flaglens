@@ -37,6 +37,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.api.main import create_app  # noqa: E402
+from auth_test_utils import TEST_AUTH_SECRET, authenticated_client  # noqa: E402
 from app.projects.manager import (  # noqa: E402
     DEFAULT_WORKSPACE_TTL_HOURS,
     DEFAULT_WORKSPACE_TTL_SECONDS,
@@ -105,11 +106,12 @@ def check_expired_and_non_expired_and_api_preservation() -> None:
         ws_root = root / "ws"
         trap = root / "trap_never_exec.txt"
 
-        client = TestClient(
+        client = authenticated_client(
             create_app(
                 project_root=root,
                 workspaces_root=ws_root,
                 workspace_ttl_seconds=3600.0,
+                auth_secret=TEST_AUTH_SECRET,
             )
         )
         zip_payload = _make_zip_bytes(trap_path=trap)

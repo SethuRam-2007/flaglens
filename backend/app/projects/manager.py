@@ -1,6 +1,7 @@
 """Isolated workspace management and static-analysis orchestration for FlagLens."""
 
 from datetime import datetime, timedelta, timezone
+import hmac
 import json
 import logging
 import math
@@ -25,7 +26,9 @@ from app.explainability.explainer import generate_explanations, save_explanation
 from app.projects.archive import ArchiveValidationError, extract_python_archive
 from app.projects.jobs import (
     ACTIVE_JOB_STATES,
+    JobAccessDeniedError,
     JobStore,
+    _SAFE_OWNER_ID_RE,
     _SAFE_PROJECT_ID_RE as _JOB_SAFE_PID_RE,
     validate_job_id,
 )
@@ -37,7 +40,7 @@ from app.risk.detector import DEFAULT_RISK_LIMITATIONS, detect_risks, save_risks
 logger = logging.getLogger(__name__)
 
 SAMPLE_PROJECT_ID = "sample_app"
-_RESERVED_WORKSPACE_DIRS = frozenset({"jobs", ".locks"})
+_RESERVED_WORKSPACE_DIRS = frozenset({"jobs", ".locks", "auth"})
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 DEFAULT_WORKSPACE_TTL_HOURS = 24.0
 DEFAULT_WORKSPACE_TTL_SECONDS = int(DEFAULT_WORKSPACE_TTL_HOURS * 3600)
@@ -49,6 +52,14 @@ class ProjectNotFoundError(FileNotFoundError):
 
 class ProjectExecutionForbiddenError(ValueError):
     """Raised when runtime execution is requested for an untrusted uploaded project."""
+
+
+class ProjectAccessDeniedError(PermissionError):
+    """Raised when an authenticated user lacks ownership permissions for a project."""
+
+
+class ProjectConflictError(ValueError):
+    """Raised when a workspace mutation conflicts with an active job or lease."""
 
 
 class JobNotReadyError(ValueError):
@@ -163,8 +174,12 @@ class ProjectManager:
         archive_bytes: bytes,
         filename: str | None,
         project_name: str | None = None,
+        *,
+        owner_id: str | None = None,
     ) -> dict[str, Any]:
         """Validate a ZIP upload and create an isolated analysis workspace."""
+        if owner_id is not None and (not isinstance(owner_id, str) or not _SAFE_OWNER_ID_RE.match(owner_id)):
+            raise ValueError("Invalid owner identifier.")
         self._run_opportunistic_cleanup()
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         project_id = f"proj_{stamp}_{uuid4().hex[:8]}"
@@ -190,6 +205,7 @@ class ProjectManager:
         metadata: dict[str, Any] = {
             "project_id": project_id,
             "project_name": derived_name,
+            "owner_id": owner_id,
             "archive_filename": filename or f"{derived_name}.zip",
             "source_type": "uploaded",
             "execution_allowed": False,
@@ -212,8 +228,43 @@ class ProjectManager:
         self._save_metadata(workspace_dir, metadata)
         return metadata
 
-    def list_projects(self) -> list[dict[str, Any]]:
-        """List the bundled sample_app and all isolated uploaded projects."""
+    def ensure_project_access(
+        self,
+        project_id: str | None,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
+    ) -> str:
+        """Verify project existence and enforce owner authorization on uploaded workspaces."""
+        pid = project_id or SAMPLE_PROJECT_ID
+        if pid == SAMPLE_PROJECT_ID:
+            return SAMPLE_PROJECT_ID
+
+        workspace_dir = self._resolve_uploaded_workspace(pid)
+        meta = self._read_verified_upload_metadata(workspace_dir, pid)
+        if meta is None:
+            raise ProjectNotFoundError(f"Project not found: {pid}")
+        if require_owner_match or owner_id is not None:
+            meta_owner = meta.get("owner_id")
+            if (
+                not isinstance(meta_owner, str)
+                or not meta_owner
+                or not isinstance(owner_id, str)
+                or not owner_id
+                or not hmac.compare_digest(meta_owner, owner_id)
+            ):
+                raise ProjectAccessDeniedError(
+                    "You do not have permission to access this project workspace."
+                )
+        return pid
+
+    def list_projects(
+        self,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List the bundled sample_app and isolated uploaded projects owned by the user."""
         self._run_opportunistic_cleanup()
         items: list[dict[str, Any]] = [self.get_project(SAMPLE_PROJECT_ID)]
         if self.workspaces_root.is_dir() and not self.workspaces_root.is_symlink():
@@ -225,16 +276,37 @@ class ProjectManager:
                 if meta_path.is_symlink() or not meta_path.is_file():
                     continue
                 try:
-                    uploaded.append(json.loads(meta_path.read_text(encoding="utf-8")))
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     continue
+                if require_owner_match or owner_id is not None:
+                    meta_owner = meta.get("owner_id")
+                    if (
+                        not isinstance(meta_owner, str)
+                        or not meta_owner
+                        or not isinstance(owner_id, str)
+                        or not owner_id
+                        or not hmac.compare_digest(meta_owner, owner_id)
+                    ):
+                        continue
+                uploaded.append(meta)
             uploaded.sort(key=lambda item: item.get("uploaded_at", ""), reverse=True)
             items.extend(uploaded)
         return items
 
-    def get_project(self, project_id: str | None) -> dict[str, Any]:
-        """Return metadata for sample_app or an uploaded project."""
-        pid = project_id or SAMPLE_PROJECT_ID
+    def get_project(
+        self,
+        project_id: str | None,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
+    ) -> dict[str, Any]:
+        """Return metadata for sample_app or an owned uploaded project."""
+        pid = self.ensure_project_access(
+            project_id,
+            owner_id=owner_id,
+            require_owner_match=require_owner_match,
+        )
         if pid == SAMPLE_PROJECT_ID:
             py_files = (
                 sorted(
@@ -299,13 +371,88 @@ class ProjectManager:
             raise ValueError("Invalid job data directory.")
         return target
 
+    def delete_uploaded_project(
+        self,
+        project_id: str,
+        *,
+        owner_id: str,
+    ) -> dict[str, Any]:
+        """Delete an owned uploaded project workspace when no analysis job is active."""
+        if not project_id or project_id == SAMPLE_PROJECT_ID:
+            raise ProjectAccessDeniedError("The bundled sample_app demonstration cannot be deleted.")
+        pid = self.ensure_project_access(
+            project_id,
+            owner_id=owner_id,
+            require_owner_match=True,
+        )
+        with self._cleanup_lock:
+            workspace_dir = self._resolve_uploaded_workspace(pid)
+            with self.lease_manager.lock_for_workspace(pid):
+                if self.lease_manager.is_lease_active(pid):
+                    raise ProjectConflictError("Cannot delete project while an active analysis lease exists.")
+                active_jobs = [
+                    job
+                    for job in self.job_store.list_jobs(project_id=pid)
+                    if job.get("status") in ACTIVE_JOB_STATES
+                ]
+                if active_jobs:
+                    raise ProjectConflictError("Cannot delete project while an analysis job is queued or running.")
+                with self._state_lock:
+                    if self._active_projects.get(pid, 0) > 0:
+                        raise ProjectConflictError("Cannot delete project while analysis or reads are active.")
+                    self._deleting_projects.add(pid)
+                try:
+                    self.job_store.expire_jobs_for_project(pid)
+                    _safe_delete_workspace_dir(workspace_dir, self.workspaces_root)
+                finally:
+                    with self._state_lock:
+                        self._deleting_projects.discard(pid)
+        return {"status": "deleted", "project_id": pid}
+
+    def migrate_legacy_workspaces(
+        self,
+        *,
+        target_owner_id: str,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Explicit admin helper attributing legacy unowned workspaces when requested."""
+        if not isinstance(target_owner_id, str) or not _SAFE_OWNER_ID_RE.match(target_owner_id):
+            raise ValueError("Invalid target_owner_id.")
+        migrated: list[str] = []
+        skipped_owned: list[str] = []
+        if not self.workspaces_root.is_dir() or self.workspaces_root.is_symlink():
+            return {"migrated": migrated, "skipped_owned": skipped_owned, "dry_run": dry_run}
+        for entry in sorted(self.workspaces_root.iterdir(), key=lambda p: p.name):
+            if entry.name in _RESERVED_WORKSPACE_DIRS or entry.is_symlink() or not entry.is_dir():
+                continue
+            meta = self._read_verified_upload_metadata(entry, entry.name)
+            if meta is None:
+                continue
+            if meta.get("owner_id"):
+                skipped_owned.append(entry.name)
+                continue
+            if not dry_run:
+                updated = dict(meta)
+                updated["owner_id"] = target_owner_id
+                self._save_metadata(entry, updated)
+            migrated.append(entry.name)
+        return {"migrated": migrated, "skipped_owned": skipped_owned, "dry_run": dry_run}
+
     def analyze_project(
         self,
         project_id: str | None = None,
         source_dir_override: Path | None = None,
         data_dir_override: Path | None = None,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
     ) -> dict[str, Any]:
         """Run static Discovery -> Graph -> Risk -> Explanations in project isolation."""
+        self.ensure_project_access(
+            project_id,
+            owner_id=owner_id,
+            require_owner_match=require_owner_match,
+        )
         pid, default_source_dir, data_dir, is_uploaded = self.resolve_dirs(project_id)
         if data_dir_override is not None:
             resolved_data = Path(data_dir_override).resolve()
@@ -480,7 +627,18 @@ class ProjectManager:
         finally:
             self._release_project(pid)
 
-    def get_flags_payload(self, project_id: str | None) -> dict[str, Any]:
+    def get_flags_payload(
+        self,
+        project_id: str | None,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
+    ) -> dict[str, Any]:
+        self.ensure_project_access(
+            project_id,
+            owner_id=owner_id,
+            require_owner_match=require_owner_match,
+        )
         pid, source_dir, data_dir, is_uploaded = self.resolve_dirs(project_id)
         if is_uploaded:
             self._acquire_project(pid)
@@ -517,7 +675,18 @@ class ProjectManager:
             "unsupported_patterns": diagnostics.unsupported_patterns,
         }
 
-    def get_graph_payload(self, project_id: str | None) -> dict[str, Any]:
+    def get_graph_payload(
+        self,
+        project_id: str | None,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
+    ) -> dict[str, Any]:
+        self.ensure_project_access(
+            project_id,
+            owner_id=owner_id,
+            require_owner_match=require_owner_match,
+        )
         pid, source_dir, data_dir, is_uploaded = self.resolve_dirs(project_id)
         if is_uploaded:
             self._acquire_project(pid)
@@ -538,7 +707,18 @@ class ProjectManager:
         save_graph(graph, graph_path)
         return graph_to_dict(graph)
 
-    def get_risks_payload(self, project_id: str | None) -> dict[str, Any]:
+    def get_risks_payload(
+        self,
+        project_id: str | None,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
+    ) -> dict[str, Any]:
+        self.ensure_project_access(
+            project_id,
+            owner_id=owner_id,
+            require_owner_match=require_owner_match,
+        )
         pid, source_dir, data_dir, is_uploaded = self.resolve_dirs(project_id)
         if is_uploaded:
             self._acquire_project(pid)
@@ -563,7 +743,18 @@ class ProjectManager:
         save_risks(report, risks_path)
         return report.to_dict()
 
-    def get_explanations_payload(self, project_id: str | None) -> dict[str, Any]:
+    def get_explanations_payload(
+        self,
+        project_id: str | None,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
+    ) -> dict[str, Any]:
+        self.ensure_project_access(
+            project_id,
+            owner_id=owner_id,
+            require_owner_match=require_owner_match,
+        )
         pid, _source_dir, data_dir, is_uploaded = self.resolve_dirs(project_id)
         if is_uploaded:
             self._acquire_project(pid)
@@ -609,11 +800,19 @@ class ProjectManager:
         project_id: str | None = None,
         source_dir_override: Path | None = None,
         idempotency_key: str | None = None,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         """Persist and reliably enqueue a new queued static-analysis job."""
         self.job_queue.ping()
         self._run_opportunistic_cleanup()
-        pid, default_source_dir, _data_dir, is_uploaded = self.resolve_dirs(project_id)
+        pid = self.ensure_project_access(
+            project_id,
+            owner_id=owner_id,
+            require_owner_match=require_owner_match,
+        )
+        pid, default_source_dir, _data_dir, is_uploaded = self.resolve_dirs(pid)
         if source_dir_override is not None:
             resolved_override = Path(source_dir_override).resolve()
             if is_uploaded or resolved_override != self.sample_source_dir.resolve():
@@ -632,7 +831,11 @@ class ProjectManager:
         elif not default_source_dir.is_dir():
             raise ProjectNotFoundError("sample_app directory not found.")
 
-        job, created = self.job_store.create_job(pid, idempotency_key=idempotency_key)
+        job, created = self.job_store.create_job(
+            pid,
+            owner_id=owner_id,
+            idempotency_key=idempotency_key,
+        )
         if created:
             try:
                 self.job_queue.enqueue(job["job_id"])
@@ -648,12 +851,19 @@ class ProjectManager:
         job_id: str,
         *,
         expected_project_id: str | None = None,
+        expected_owner_id: str | None = None,
+        require_owner_match: bool = False,
     ) -> dict[str, Any]:
         """Retrieve persisted status for an analysis job without exposing host paths."""
         self._run_opportunistic_cleanup()
         if expected_project_id is not None and not _JOB_SAFE_PID_RE.match(expected_project_id):
             raise ValueError("Invalid project identifier.")
-        job = self.job_store.get_job(job_id, expected_project_id=expected_project_id)
+        job = self.job_store.get_job(
+            job_id,
+            expected_project_id=expected_project_id,
+            expected_owner_id=expected_owner_id,
+            require_owner_match=require_owner_match,
+        )
         return self._format_job_response(job)
 
     def get_job_results(
@@ -661,11 +871,18 @@ class ProjectManager:
         job_id: str,
         *,
         expected_project_id: str | None = None,
+        expected_owner_id: str | None = None,
+        require_owner_match: bool = False,
     ) -> dict[str, Any]:
         """Return completed static analysis summary for a succeeded job."""
         if expected_project_id is not None and not _JOB_SAFE_PID_RE.match(expected_project_id):
             raise ValueError("Invalid project identifier.")
-        job = self.job_store.get_job(job_id, expected_project_id=expected_project_id)
+        job = self.job_store.get_job(
+            job_id,
+            expected_project_id=expected_project_id,
+            expected_owner_id=expected_owner_id,
+            require_owner_match=require_owner_match,
+        )
         status = job["status"]
         if status == "expired":
             raise JobExpiredError(f"Analysis job '{job_id}' has expired.")
@@ -680,7 +897,11 @@ class ProjectManager:
         _pid, _source_dir, data_dir, is_uploaded = self.resolve_dirs(pid)
         if is_uploaded:
             try:
-                self._resolve_uploaded_workspace(pid)
+                self.ensure_project_access(
+                    pid,
+                    owner_id=expected_owner_id,
+                    require_owner_match=require_owner_match,
+                )
             except ProjectNotFoundError as exc:
                 raise JobExpiredError(f"Workspace for job '{job_id}' is no longer available.") from exc
         else:
@@ -734,6 +955,7 @@ class ProjectManager:
         return {
             "job_id": job["job_id"],
             "project_id": job["project_id"],
+            "owner_id": job.get("owner_id"),
             "status": job["status"],
             "stage": job.get("stage"),
             "attempt": job["attempt"],
@@ -746,8 +968,18 @@ class ProjectManager:
             "status_url": f"/jobs/{job['job_id']}",
         }
 
-    def ensure_execution_allowed(self, project_id: str | None) -> None:
-        pid = project_id or SAMPLE_PROJECT_ID
+    def ensure_execution_allowed(
+        self,
+        project_id: str | None,
+        *,
+        owner_id: str | None = None,
+        require_owner_match: bool = False,
+    ) -> None:
+        pid = self.ensure_project_access(
+            project_id,
+            owner_id=owner_id,
+            require_owner_match=require_owner_match,
+        )
         if pid != SAMPLE_PROJECT_ID:
             self._resolve_uploaded_workspace(pid)
             raise ProjectExecutionForbiddenError(

@@ -1,8 +1,10 @@
 # FlagLens External Evaluation Status
 
-**Overall Status**: **`PENDING`** *(Independent human ground-truth labels required)*  
+**Overall Status**: **`PENDING`** *(Human ground-truth labels unavailable — exploratory AI-assisted stage closed)*  
 **Last Verified**: `2026-12-23`  
 **Evaluation Gate Check**: `python backend/evaluate_external.py` prints `Independent external evaluation pending: human ground-truth labels required.` (`completed_reviews = 0 / 11`).
+
+> **Research Stage Notice**: No human review is planned for this stage. The `11` candidate pairs below were investigated exclusively through an **AI-Assisted Exploratory External Evaluation** ([`AI_ASSISTED_EXPLORATORY_EXTERNAL_EVALUATION.md`](./AI_ASSISTED_EXPLORATORY_EXTERNAL_EVALUATION.md) and [`independent_ai_source_review.csv`](./independent_ai_source_review.csv)). Because independent human ground-truth labels are unavailable, **quantitative external accuracy (precision, recall, F1-score) is unverified** and remains uncomputed. Synthetic `v5`/`v6` benchmark artifacts and historical SHA-256 hashes remain completely separate and unchanged.
 
 ---
 
@@ -26,14 +28,13 @@ All `11` candidate pairs across the `3` pinned external open-source consumer app
 
 ---
 
-## 2. Review Readiness Summary
+## 2. Review Readiness & Exploratory Closure Summary
 
-- **Current candidate count**: `11`
+- **Candidate pairs investigated (AI-assisted exploratory stage)**: `11 / 11` (`ext_h_01`–`ext_h_04`, `ext_kitsune_01`–`ext_kitsune_02`, `ext_readthedocs_01`–`ext_readthedocs_05`) across `3` pinned external repositories plus companion frontends/builders; consolidated findings and Review A vs. Review B comparison are documented in [`AI_ASSISTED_EXPLORATORY_EXTERNAL_EVALUATION.md`](./AI_ASSISTED_EXPLORATORY_EXTERNAL_EVALUATION.md).
 - **Verified evidence coverage**: `11 / 11` pinned commit SHAs, file paths, function/class scopes, and exact source line numbers verified against real checkouts.
-- **Completed human reviews**: `0 / 11`
-- **Unresolved cases**: `11 / 11` (`ext_h_01`–`ext_h_04`, `ext_kitsune_01`–`ext_kitsune_02`, `ext_readthedocs_01`–`ext_readthedocs_05`)
-- **Evaluation readiness**: **`PENDING`** — Blind review sheet ([`external_review_blind.csv`](./external_review_blind.csv)), protocol ([`EXTERNAL_LABELING_PROTOCOL.md`](./EXTERNAL_LABELING_PROTOCOL.md)), frozen pre-existing predictions ([`external_existing_predictions.json`](./external_existing_predictions.json)), comparison CLI ([`backend/evaluate_external.py`](../backend/evaluate_external.py)), and automated script tests ([`backend/test_external_evaluation.py`](../backend/test_external_evaluation.py)) are in place.
-- **Accuracy metrics status**: Intentionally **uncalculated (`None`)** until dual independent human annotation and adjudication freeze ground-truth labels.
+- **Completed independent human reviews**: `0 / 11` (human ground truth is unavailable, and **no human review is planned for this stage**).
+- **Prepared labeling artifacts (preserved)**: Blind review sheet ([`external_review_blind.csv`](./external_review_blind.csv)), protocol ([`EXTERNAL_LABELING_PROTOCOL.md`](./EXTERNAL_LABELING_PROTOCOL.md)), frozen pre-existing predictions ([`external_existing_predictions.json`](./external_existing_predictions.json)), separate AI-assisted CSV ([`independent_ai_source_review.csv`](./independent_ai_source_review.csv)), comparison CLI ([`backend/evaluate_external.py`](../backend/evaluate_external.py)), and automated script tests ([`backend/test_external_evaluation.py`](../backend/test_external_evaluation.py)).
+- **Accuracy metrics status**: Intentionally **unverified and uncomputed (`None`)** because human ground-truth labels are unavailable; AI-assisted reviews do not substitute for human ground truth, and existing synthetic `v5` / `v6` benchmarks remain strictly separate.
 
 ---
 

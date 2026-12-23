@@ -12,6 +12,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import sys
 import time
@@ -28,6 +29,7 @@ REDIS_URL = os.environ.get("FLAGLENS_REDIS_URL", "redis://redis:6379/0")
 PROJECT_ROOT = Path(os.environ.get("FLAGLENS_PROJECT_ROOT", "/app"))
 WORKSPACES_ROOT = Path(os.environ.get("FLAGLENS_WORKSPACES_ROOT", "/var/lib/flaglens/workspaces"))
 TRAP_PATH = Path(os.environ.get("FLAGLENS_TRAP_PATH", "/tmp/flaglens_compose_trap.txt"))
+_AUTH_HEADERS: dict[str, str] = {}
 
 
 def _safe_diag(
@@ -77,11 +79,15 @@ def _http_json(
     body: bytes | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 30.0,
+    include_auth: bool = True,
 ) -> tuple[int, dict]:
+    merged_headers = dict(_AUTH_HEADERS) if include_auth else {}
+    if headers:
+        merged_headers.update(headers)
     req = urllib.request.Request(
         f"{API_BASE}{path}",
         data=body,
-        headers=headers or {},
+        headers=merged_headers,
         method=method,
     )
     try:
@@ -162,7 +168,42 @@ def _lrem_calls(r: redis.Redis) -> int:
     return int(entry.get("calls", 0))
 
 
+def _register_ephemeral_user() -> tuple[str, str, dict[str, str]]:
+    uname = f"e2e_{secrets.token_hex(4)}"
+    pw = f"E2E_{secrets.token_urlsafe(12)}"
+    payload = json.dumps({"username": uname, "password": pw}).encode("utf-8")
+    st, reg = _http_json(
+        "POST",
+        "/auth/register",
+        body=payload,
+        headers={"Content-Type": "application/json"},
+        include_auth=False,
+    )
+    assert st == 201 and "access_token" in reg, f"E2E auth register failed: HTTP {st}"
+    return uname, pw, {"Authorization": f"Bearer {reg['access_token']}"}
+
+
+def _ensure_e2e_auth() -> None:
+    if _AUTH_HEADERS:
+        return
+    st_unauth, _ = _http_json("GET", "/projects", include_auth=False)
+    assert st_unauth == 401, f"Expected 401 for unauthenticated /projects, got {st_unauth}"
+    uname, pw, _ = _register_ephemeral_user()
+    # Explicitly verify POST /auth/login issues a usable session token without exposing secrets
+    login_body = json.dumps({"username": uname, "password": pw}).encode("utf-8")
+    st_login, login_res = _http_json(
+        "POST",
+        "/auth/login",
+        body=login_body,
+        headers={"Content-Type": "application/json"},
+        include_auth=False,
+    )
+    assert st_login == 200 and "access_token" in login_res, f"E2E auth login failed: HTTP {st_login}"
+    _AUTH_HEADERS["Authorization"] = f"Bearer {login_res['access_token']}"
+
+
 def verify_full_pipeline() -> None:
+    _ensure_e2e_auth()
     if TRAP_PATH.exists():
         TRAP_PATH.unlink()
 
@@ -258,6 +299,28 @@ def verify_full_pipeline() -> None:
     assert up_results["graph"] == up_sync_res["graph"]
     assert up_results["risks"] == up_sync_res["risks"]
 
+    # 2b. Cross-user ownership isolation and logout session revocation
+    _, _, user_b_hdrs = _register_ephemeral_user()
+    st_blist, blist_res = _http_json("GET", "/projects", headers=user_b_hdrs, include_auth=False)
+    assert st_blist == 200
+    assert pid not in {p["project_id"] for p in blist_res.get("projects", [])}, "User B listed User A project"
+
+    for method, path in (
+        ("GET", f"/projects/{pid}"),
+        ("POST", f"/analyze?project_id={pid}"),
+        ("GET", f"/jobs/{up_jid}"),
+        ("GET", f"/jobs/{up_jid}/results"),
+        ("DELETE", f"/projects/{pid}"),
+    ):
+        st_deny, _ = _http_json(method, path, headers=user_b_hdrs, include_auth=False)
+        assert st_deny == 403, f"Expected 403 cross-user denial on {method} {path}, got {st_deny}"
+
+    st_logout, _ = _http_json("POST", "/auth/logout", headers=user_b_hdrs, include_auth=False)
+    assert st_logout == 200, f"Expected 200 on logout, got {st_logout}"
+    for path in ("/projects", f"/jobs/{up_jid}"):
+        st_revoked, _ = _http_json("GET", path, headers=user_b_hdrs, include_auth=False)
+        assert st_revoked == 401, f"Expected 401 after logout revocation on {path}, got {st_revoked}"
+
     # 3. Failure paths: invalid job ID, missing project, non-succeeded results (409), real worker failure
     st_bad, bad_payload = _http_json("GET", "/jobs/bad$id")
     assert st_bad == 400, f"Expected 400 for invalid job_id: {_safe_diag(http_status=st_bad, payload=bad_payload)}"
@@ -311,6 +374,7 @@ def verify_full_pipeline() -> None:
 
 
 def verify_redis_unavailable() -> None:
+    _ensure_e2e_auth()
     jobs_dir = WORKSPACES_ROOT / "jobs"
     before = {p.name for p in jobs_dir.glob("job_*.json")} if jobs_dir.exists() else set()
     st, payload = _http_json("POST", "/jobs/analyze")

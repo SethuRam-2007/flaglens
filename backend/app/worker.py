@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import logging
 import os
@@ -201,6 +202,28 @@ class AnalysisWorker:
             self._safe_ack(validated_id)
             return updated
 
+        if pid != SAMPLE_PROJECT_ID and not self._verify_ownership_match(pid, job.get("owner_id")):
+            logger.warning(
+                "Ownership mismatch for queued job %s (project=%s).",
+                validated_id,
+                pid,
+            )
+            try:
+                updated = self.manager.job_store.transition_job(
+                    validated_id,
+                    "failed",
+                    stage="failed",
+                    error={
+                        "code": "OWNERSHIP_MISMATCH",
+                        "message": "Workspace ownership does not match job owner.",
+                        "retryable": False,
+                    },
+                )
+            except InvalidJobTransitionError:
+                updated = self.manager.job_store.get_job(validated_id)
+            self._safe_ack(validated_id)
+            return updated
+
         lease_info: dict[str, Any] | None = None
         if pid != SAMPLE_PROJECT_ID:
             try:
@@ -257,6 +280,24 @@ class AnalysisWorker:
             return self.manager._read_verified_upload_metadata(ws_dir, project_id) is not None
         except ProjectNotFoundError:
             return False
+
+    def _verify_ownership_match(self, project_id: str, job_owner: Any) -> bool:
+        try:
+            ws_dir = self.manager._resolve_uploaded_workspace(project_id)
+        except ProjectNotFoundError:
+            return False
+        meta = self.manager._read_verified_upload_metadata(ws_dir, project_id)
+        if meta is None:
+            return False
+        meta_owner = meta.get("owner_id")
+        if (
+            not isinstance(job_owner, str)
+            or not job_owner
+            or not isinstance(meta_owner, str)
+            or not meta_owner
+        ):
+            return False
+        return hmac.compare_digest(job_owner, meta_owner)
 
     def _verify_outputs_exist(self, project_id: str, *, job_id: str | None = None) -> bool:
         _pid, _src, data_dir, is_up = self.manager.resolve_dirs(project_id)

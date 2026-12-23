@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hmac
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ ACTIVE_JOB_STATES = frozenset({"queued", "running"})
 TERMINAL_JOB_STATES = frozenset({"succeeded", "failed", "cancelled", "expired"})
 
 ALLOWED_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
-    "queued": frozenset({"running", "cancelled", "expired"}),
+    "queued": frozenset({"running", "failed", "cancelled", "expired"}),
     "running": frozenset({"succeeded", "failed", "cancelled", "queued", "expired"}),
     "succeeded": frozenset({"expired"}),
     "failed": frozenset({"expired"}),
@@ -31,6 +32,7 @@ ALLOWED_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
 
 _SAFE_JOB_ID_RE = re.compile(r"^job_[A-Za-z0-9_-]{8,72}$")
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_SAFE_OWNER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 _SAFE_IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
 _PATH_SCRUB_RE = re.compile(
     r"(?:[A-Za-z]:[/\\][^\s'\",;]+|\\\\[^\s'\",;]+|(?<!\w)/(?:app|tmp|var|home|Users|etc)/[^\s'\",;]+)"
@@ -55,6 +57,10 @@ class CorruptedJobMetadataError(RuntimeError):
 
 class JobConflictError(ValueError):
     """Raised when expected job version conflicts with persisted state."""
+
+
+class JobAccessDeniedError(PermissionError):
+    """Raised when an authenticated user requests a job they do not own."""
 
 
 def sanitize_job_error(
@@ -116,18 +122,22 @@ class JobStore:
         self,
         project_id: str,
         *,
+        owner_id: str | None = None,
         idempotency_key: str | None = None,
         deduplicate_active: bool = True,
     ) -> tuple[dict[str, Any], bool]:
         """Persist a new queued job atomically, or return an existing active/idempotent match."""
         if not isinstance(project_id, str) or not _SAFE_PROJECT_ID_RE.match(project_id):
             raise ValueError("Invalid project identifier.")
+        if owner_id is not None and (not isinstance(owner_id, str) or not _SAFE_OWNER_ID_RE.match(owner_id)):
+            raise ValueError("Invalid owner identifier.")
         cleaned_key = validate_idempotency_key(idempotency_key)
 
         with self._index_lock():
             self._ensure_jobs_dir()
             existing = self._find_matching_job_locked(
                 project_id=project_id,
+                owner_id=owner_id,
                 idempotency_key=cleaned_key,
                 deduplicate_active=deduplicate_active,
             )
@@ -138,9 +148,10 @@ class JobStore:
             job_id = f"job_{stamp}_{secrets.token_hex(6)}"
             now = _now_iso()
             record: dict[str, Any] = {
-                "schema_version": "1.0",
+                "schema_version": "1.1",
                 "job_id": job_id,
                 "project_id": project_id,
+                "owner_id": owner_id,
                 "status": "queued",
                 "stage": "queued",
                 "attempt": 0,
@@ -181,17 +192,36 @@ class JobStore:
         job_id: str,
         *,
         expected_project_id: str | None = None,
+        expected_owner_id: str | None = None,
+        require_owner_match: bool = False,
     ) -> dict[str, Any]:
-        """Load a single job manifest safely from disk."""
+        """Load a single job manifest safely from disk with optional owner authorization."""
         validated_id = validate_job_id(job_id)
         with self._job_lock(validated_id):
             record = self._read_job_locked(validated_id)
+        if require_owner_match:
+            record_owner = record.get("owner_id")
+            if (
+                not isinstance(record_owner, str)
+                or not record_owner
+                or not isinstance(expected_owner_id, str)
+                or not expected_owner_id
+                or not hmac.compare_digest(record_owner, expected_owner_id)
+            ):
+                raise JobAccessDeniedError("You do not have permission to access this analysis job.")
+        elif expected_owner_id is not None and record.get("owner_id") != expected_owner_id:
+            raise JobAccessDeniedError("You do not have permission to access this analysis job.")
         if expected_project_id is not None and record["project_id"] != expected_project_id:
             raise JobNotFoundError(f"Job not found: {validated_id}")
         return record
 
-    def list_jobs(self, *, project_id: str | None = None) -> list[dict[str, Any]]:
-        """List valid persisted jobs, optionally filtered by project_id."""
+    def list_jobs(
+        self,
+        *,
+        project_id: str | None = None,
+        owner_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List valid persisted jobs, optionally filtered by project_id and owner_id."""
         with self._index_lock():
             if not self.jobs_dir.exists() or self.jobs_dir.is_symlink() or not self.jobs_dir.is_dir():
                 return []
@@ -203,9 +233,43 @@ class JobStore:
                     continue
                 if project_id is not None and record["project_id"] != project_id:
                     continue
+                if owner_id is not None and record.get("owner_id") != owner_id:
+                    continue
                 items.append(record)
             items.sort(key=lambda item: (item["created_at"], item["job_id"]), reverse=True)
             return items
+
+    def migrate_legacy_ownership(
+        self,
+        *,
+        target_owner_id: str,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Explicit admin migration assigning an owner_id to legacy unowned job manifests."""
+        if not isinstance(target_owner_id, str) or not _SAFE_OWNER_ID_RE.match(target_owner_id):
+            raise ValueError("Invalid target_owner_id.")
+        migrated: list[str] = []
+        skipped_owned: list[str] = []
+        with self._index_lock():
+            if not self.jobs_dir.exists() or self.jobs_dir.is_symlink() or not self.jobs_dir.is_dir():
+                return {"migrated": migrated, "skipped_owned": skipped_owned, "dry_run": dry_run}
+            for entry_id in self._iter_job_ids_locked():
+                with self._job_lock(entry_id):
+                    try:
+                        current = self._read_job_locked(entry_id)
+                    except (CorruptedJobMetadataError, JobNotFoundError, InvalidJobIdError):
+                        continue
+                    if current.get("owner_id"):
+                        skipped_owned.append(entry_id)
+                        continue
+                    if not dry_run:
+                        updated = dict(current)
+                        updated["owner_id"] = target_owner_id
+                        updated["schema_version"] = "1.1"
+                        updated["updated_at"] = _now_iso()
+                        self._atomic_write_json(self._resolve_job_path(entry_id), updated)
+                    migrated.append(entry_id)
+        return {"migrated": migrated, "skipped_owned": skipped_owned, "dry_run": dry_run}
 
     def transition_job(
         self,
@@ -370,6 +434,7 @@ class JobStore:
         self,
         *,
         project_id: str,
+        owner_id: str | None,
         idempotency_key: str | None,
         deduplicate_active: bool,
     ) -> dict[str, Any] | None:
@@ -380,7 +445,7 @@ class JobStore:
                 record = self._read_job_locked(entry_id)
             except (CorruptedJobMetadataError, JobNotFoundError, InvalidJobIdError):
                 continue
-            if record["project_id"] != project_id:
+            if record["project_id"] != project_id or record.get("owner_id") != owner_id:
                 continue
             if (
                 idempotency_key is not None
@@ -424,6 +489,9 @@ def _is_valid_job_record(payload: Any, *, expected_job_id: str) -> bool:
     if not _SAFE_PROJECT_ID_RE.match(payload["project_id"]):
         return False
     if payload["status"] not in JOB_STATES:
+        return False
+    owner_id = payload.get("owner_id")
+    if owner_id is not None and (not isinstance(owner_id, str) or not _SAFE_OWNER_ID_RE.match(owner_id)):
         return False
     attempt = payload.get("attempt")
     version = payload.get("version")

@@ -72,6 +72,7 @@ jobs:
           python backend/test_workspace_lifecycle.py
           python backend/test_jobs_milestone1.py
           python backend/test_worker_milestone2.py
+          python backend/test_auth_and_cloud_security.py
           python backend/test_external_evaluation.py
 
       - name: Run static feature-flag analysis and quality gate
@@ -110,10 +111,12 @@ jobs:
 
       - name: Start container and verify health check & non-root user
         run: |
+          AUTH_SECRET="$(openssl rand -hex 32)"
           docker run -d \
             --name flaglens-ci-smoke \
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
+            -e FLAGLENS_AUTH_SECRET="$AUTH_SECRET" \
             -p 127.0.0.1:8000:8000 \
             flaglens-backend:ci
 
@@ -136,7 +139,18 @@ jobs:
           done
 
           curl -fsS http://127.0.0.1:8000/docs > /dev/null
-          curl -fsS -X POST http://127.0.0.1:8000/analyze | grep -q '"analyzed"'
+          unauth_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8000/analyze)
+          if [ "$unauth_code" != "401" ]; then
+            echo "Expected 401 for unauthenticated /analyze, got $unauth_code"
+            exit 1
+          fi
+          SMOKE_PASS="SmokePass_$(openssl rand -hex 8)"
+          token=$(curl -fsS -X POST http://127.0.0.1:8000/auth/register \
+            -H "Content-Type: application/json" \
+            -d "{\"username\":\"ci_smoke\",\"password\":\"$SMOKE_PASS\"}" \
+            | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
+          curl -fsS -X POST http://127.0.0.1:8000/analyze \
+            -H "Authorization: Bearer $token" | grep -q '"analyzed"'
 
       - name: Clean up smoke-test container and image
         if: always()
@@ -158,6 +172,8 @@ jobs:
 
       - name: Build and start Compose services (API, Redis, single Worker)
         run: |
+          export FLAGLENS_AUTH_SECRET="$(openssl rand -hex 32)"
+          FLAGLENS_REDIS_PASSWORD="ci_dummy_redis_pw" FLAGLENS_CORS_ORIGINS="https://flaglens.example.com" docker compose -f compose.prod.yaml config -q
           docker compose build
           docker compose up -d --wait
 
@@ -210,6 +226,52 @@ jobs:
           docker compose start redis
           docker compose up -d --wait
 
+      - name: Verify production configuration fail-closed startup & hardened Compose
+        run: |
+          docker compose down -v --remove-orphans || true
+
+          if docker compose -f compose.prod.yaml config -q 2>/dev/null; then
+            echo "compose.prod.yaml unexpectedly validated without required secrets"
+            exit 1
+          fi
+
+          if docker run --rm \
+            -e FLAGLENS_ENV=production \
+            -e FLAGLENS_STRICT_CONFIG=true \
+            -e FLAGLENS_CORS_ORIGINS=https://flaglens.example.com \
+            flaglens-flaglens-backend python -c "import app.api.main" 2>/dev/null; then
+            echo "Production mode unexpectedly started without FLAGLENS_AUTH_SECRET"
+            exit 1
+          fi
+
+          if docker run --rm \
+            -e FLAGLENS_ENV=production \
+            -e FLAGLENS_STRICT_CONFIG=true \
+            -e FLAGLENS_AUTH_SECRET="$(openssl rand -hex 32)" \
+            -e FLAGLENS_CORS_ORIGINS="*" \
+            flaglens-flaglens-backend python -c "import app.api.main" 2>/dev/null; then
+            echo "Production mode unexpectedly allowed wildcard CORS '*'"
+            exit 1
+          fi
+
+          export FLAGLENS_AUTH_SECRET="$(openssl rand -hex 32)"
+          export FLAGLENS_REDIS_PASSWORD="$(openssl rand -hex 24)"
+          export FLAGLENS_CORS_ORIGINS="https://flaglens.example.com"
+          docker compose -f compose.prod.yaml config -q
+          docker compose -f compose.prod.yaml up -d --wait
+
+          unauth_redis=$(docker compose -f compose.prod.yaml exec -T redis redis-cli ping 2>&1 || true)
+          echo "Unauthenticated Redis response: $unauth_redis"
+          echo "$unauth_redis" | grep -qi "NOAUTH"
+
+          cors_ok=$(curl -s -I -H "Origin: https://flaglens.example.com" http://127.0.0.1:8000/health | grep -i "access-control-allow-origin" || true)
+          cors_bad=$(curl -s -I -H "Origin: https://evil.example.com" http://127.0.0.1:8000/health | grep -i "access-control-allow-origin" || true)
+          echo "$cors_ok" | grep -q "https://flaglens.example.com"
+          if [ -n "$cors_bad" ]; then
+            echo "Unexpected CORS allow header for untrusted origin: $cors_bad"
+            exit 1
+          fi
+
       - name: Capture Compose logs and Redis diagnostics on failure
         if: failure()
         run: |
@@ -226,5 +288,6 @@ jobs:
       - name: Clean up Compose services, volumes, and images
         if: always()
         run: |
+          docker compose -f compose.prod.yaml down -v --remove-orphans || true
           docker compose down -v --remove-orphans || true
           docker image rm -f flaglens-flaglens-backend flaglens-flaglens-worker 2>/dev/null || true

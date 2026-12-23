@@ -364,9 +364,9 @@ Thresholds: **FlagLens `MEDIUM+`** triggers at `risk_score >= 35`; **FlagLens `H
 
 *(Note the small positive sample counts: `4`, `7`, and `4` true interactions per split.)*
 
-### B. External Open-Source Compatibility Evaluation
+### B. External Open-Source Compatibility & AI-Assisted Exploratory Evaluation
 
-Measured read-only on three pinned real-world Python repositories ([`benchmark/FINAL_COMPATIBILITY_REPORT.md`](benchmark/FINAL_COMPATIBILITY_REPORT.md)):
+FlagLens separates quantitative synthetic accuracy (`v5` / `v6`) from external real-world compatibility testing and exploratory source analysis ([`benchmark/FINAL_COMPATIBILITY_REPORT.md`](benchmark/FINAL_COMPATIBILITY_REPORT.md), [`benchmark/AI_ASSISTED_EXPLORATORY_EXTERNAL_EVALUATION.md`](benchmark/AI_ASSISTED_EXPLORATORY_EXTERNAL_EVALUATION.md), [`benchmark/EXTERNAL_EVALUATION_STATUS.md`](benchmark/EXTERNAL_EVALUATION_STATUS.md)):
 
 | Repository (Pinned Commit) | Scanned `.py` Files / LOC | Recognized Call Sites (Core Non-Test / Full) | Unique Flags | Pairs (`H / M / L`) | Runtime / Peak RSS |
 | :--- | :---: | :---: | ---: | :---: | :---: |
@@ -375,7 +375,13 @@ Measured read-only on three pinned real-world Python repositories ([`benchmark/F
 | `readthedocs/readthedocs.org` (`6bf28791`) | `996` / `147,912` | `28 / 31` (`90.3%`) / `31 / 40` (`77.5%`) | `18` | `153` (`0 / 0 / 153`) | `37.0 s` / `379.1 MB` |
 | **Combined Totals** | **`3,055` / `451,965`** | **`56 / 63` (`88.9%`) / `59 / 73` (`80.8%`)** | **`41`** | **`276` (`0 / 0 / 276`)** | — |
 
-- **Critical distinction**: Flag-check recognition reached `80.8%` overall (`88.9%` core non-test), **all `276` generated pairs scored `LOW` (`0` `MEDIUM`/`HIGH`)** because cross-request HTTP, Celery tasks, Django ORM state, and decorators lie outside FlagLens's direct Python call graph, and **`benchmark/external_review_template.csv` remains unpopulated**—so precision/recall/F1 on external OSS interactions is **unmeasured**.
+- **Static Analyzer Baseline**: Flag-check recognition reached `80.8%` overall (`88.9%` core non-test), while **all `276` generated pairs scored `LOW` (`0` `MEDIUM`/`HIGH`)** because cross-request HTTP exports, Celery task queues, ORM tables, and remote builders lie outside FlagLens's intra-Python call graph.
+- **AI-Assisted Exploratory External Evaluation (`11` Candidate Pairs)**: Two independent AI-assisted static audits ([`benchmark/independent_ai_source_review.csv`](benchmark/independent_ai_source_review.csv) vs. a deep multi-file & companion-repo trace inspecting `hypothesis/client` and `readthedocs/readthedocs-builder`) examined `11` pairs across the three pinned repositories (`5 / 11` matches, `6 / 11` disagreements documented in [`benchmark/AI_ASSISTED_EXPLORATORY_EXTERNAL_EVALUATION.md`](benchmark/AI_ASSISTED_EXPLORATORY_EXTERNAL_EVALUATION.md)). Key source-level findings include:
+  - `ext_readthedocs_04` (`SKIP_SYNC_BRANCHES` + `SKIP_SYNC_TAGS`): `readthedocs-builder` short-circuits when both skip flags are enabled, whereas the legacy `SyncRepositoryMixin` path lacks that guard and passes empty branch and tag lists together into `delete_versions_from_db`.
+  - `ext_kitsune_02` (`cleanup-expired-users` + `enable-account-deletion`): `cleanup_expired_users` schedules `delete_user_pipeline` directly for inactive users without consulting `enable-account-deletion`, while `anonymize_user` preserves `User.last_login`.
+  - `ext_readthedocs_01` (`BUILD_NO_ACKS_LATE` + `USE_BUILD_ISOLATED`): `prepare_build` sets `acks_late=False` only on legacy tasks and `submit_to_build_isolated` drops it before dispatching to `readthedocs-builder` (which configures `task_acks_late = True`).
+  - `ext_h_02`–`ext_h_04`: Cross-repo / in-repo React TSX traces showed mostly independent or additive UI/OIDC behaviors (aside from a minor Group Settings **Moderation** tab hiding asymmetry under `ext_h_03` `OFF/ON` and a single-flag mid-session `inert` UI hazard under `ext_h_01`).
+- **Why External Precision/Recall/F1 Cannot Currently Be Established**: Both source audits are **AI-assisted exploratory analyses** without runtime execution or domain-maintainer ground truth. `benchmark/external_review_blind.csv` remains unpopulated (`0 / 11` human labels, with no human review planned for this stage), so `python backend/evaluate_external.py` intentionally withholds external accuracy metrics rather than computing precision, recall, or F1 from unvalidated AI labels.
 
 ---
 
@@ -396,7 +402,7 @@ Measured read-only on three pinned real-world Python repositories ([`benchmark/F
    - Risk weights and `CONDITIONAL_PRECEDENCE` cues (`FALLBACK`, `AUDIT`, `REVIEW`, `CACHE`, etc.) are uncalibrated heuristics.
    - Pairwise analysis cannot resolve $k \ge 3$ conditional interactions (producing false positives in `release_orchestrator`).
    - Instance attributes are keyed by class (`ClassName.attr`) rather than per-object points-to identity, conflating two distinct instances of the same class.
-3. **Limited Benchmark Generalizability**: Synthetic benchmarks (`28`/`58`/`56` pairs) have small positive counts, and external OSS interaction ground truth (`benchmark/external_review_template.csv`) is still awaiting independent human labeling (`0/276 MEDIUM/HIGH` observed on the 3 OSS web apps).
+3. **Limited Benchmark & External Ground-Truth Coverage**: Synthetic benchmarks (`28`/`58`/`56` pairs) have small positive counts, and external OSS interaction evaluation remains exploratory only—human ground truth is unavailable (`0 / 11` human labels in [`benchmark/external_review_blind.csv`](benchmark/external_review_blind.csv), with no human review planned for this stage), leaving external precision/recall/F1 unverified (`0/276 MEDIUM/HIGH` observed statically across the 3 OSS web apps).
 4. **Deployment & Auth Boundaries**:
    - Single-worker deployment only (horizontal worker scaling is not yet implemented; JSON files serve as workspace/job storage rather than a transactional database).
    - No user authentication or tenant authorization on `/jobs/*` (mitigated strictly by loopback-only `HTTP 403` enforcement; general dev API routes still use `allow_origins=["*"]` for local frontend convenience).
@@ -407,7 +413,7 @@ Measured read-only on three pinned real-world Python repositories ([`benchmark/F
 
 ## 18. Future Improvements
 
-- Complete independent human annotation of [`benchmark/external_review_template.csv`](benchmark/external_review_template.csv) to measure precision/recall on real OSS applications.
+- Optionally gather independent human ground-truth annotation on [`benchmark/external_review_blind.csv`](benchmark/external_review_blind.csv) under [`benchmark/EXTERNAL_LABELING_PROTOCOL.md`](benchmark/EXTERNAL_LABELING_PROTOCOL.md) if future work measures quantitative external precision and recall on real OSS interactions.
 - Implement single-pass AST + discovery caching ([`benchmark/AST_REUSE_DESIGN.md`](benchmark/AST_REUSE_DESIGN.md)) to cut redundant parsing and peak RSS on `100k+` LOC projects.
 - Add token/session authentication and project ownership checks before relaxing `/jobs/*` loopback restrictions or scaling beyond a single worker.
 - Extend analysis toward lifecycle hygiene (dead/stale/write-only flags) and framework-aware interprocedural dataflow (decorators, Celery tasks, $k \ge 3$ conjunctions).

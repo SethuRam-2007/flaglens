@@ -44,6 +44,7 @@ from app.projects.jobs import (  # noqa: E402
     sanitize_job_error,
 )
 from app.projects.manager import ProjectManager  # noqa: E402
+from auth_test_utils import TEST_AUTH_SECRET, authenticated_client  # noqa: E402
 
 SAMPLE_APP = PROJECT_ROOT / "sample_app"
 
@@ -111,7 +112,14 @@ def check_job_creation_persistence_and_restart_recovery() -> None:
         trap = root / "should_never_execute.txt"
 
         queue = _InMemoryQueue()
-        client1 = TestClient(create_app(project_root=root, workspaces_root=ws_root, job_queue=queue))
+        client1 = authenticated_client(
+            create_app(
+                project_root=root,
+                workspaces_root=ws_root,
+                job_queue=queue,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
         up = client1.post(
             "/projects/upload",
             files={"file": ("svc.zip", _make_zip(trap_path=trap), "application/zip")},
@@ -135,7 +143,15 @@ def check_job_creation_persistence_and_restart_recovery() -> None:
         _assert_no_paths_leaked(job, [str(root), str(ws_root), "sample_app/"])
 
         # Simulate server restart: construct a brand-new FastAPI app over the same storage
-        client2 = TestClient(create_app(project_root=root, workspaces_root=ws_root, job_queue=queue))
+        client2 = TestClient(
+            create_app(
+                project_root=root,
+                workspaces_root=ws_root,
+                job_queue=queue,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
+        client2.headers.update(client1.headers)
         res_get = client2.get(f"/jobs/{job['job_id']}")
         assert res_get.status_code == 200, res_get.text
         recovered = res_get.json()
@@ -233,7 +249,14 @@ def check_duplicate_submissions_and_project_isolation() -> None:
         shutil.copytree(SAMPLE_APP, root / "sample_app")
         ws_root = root / "ws"
         queue = _InMemoryQueue()
-        client = TestClient(create_app(project_root=root, workspaces_root=ws_root, job_queue=queue))
+        client = authenticated_client(
+            create_app(
+                project_root=root,
+                workspaces_root=ws_root,
+                job_queue=queue,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
 
         up_a = client.post("/projects/upload", files={"file": ("a.zip", _make_zip(), "application/zip")})
         up_b = client.post("/projects/upload", files={"file": ("b.zip", _make_zip(), "application/zip")})
@@ -285,8 +308,13 @@ def check_invalid_ids_corrupted_metadata_and_local_guard() -> None:
         root = Path(tmpdir)
         shutil.copytree(SAMPLE_APP, root / "sample_app")
         ws_root = root / "ws"
-        app = create_app(project_root=root, workspaces_root=ws_root, job_queue=_InMemoryQueue())
-        client = TestClient(app)
+        app = create_app(
+            project_root=root,
+            workspaces_root=ws_root,
+            job_queue=_InMemoryQueue(),
+            auth_secret=TEST_AUTH_SECRET,
+        )
+        client = authenticated_client(app)
 
         # Invalid job IDs and source_dir overrides
         for bad_jid in ("../escape", "bad$job_id", "not_a_job_prefix"):
@@ -311,7 +339,11 @@ def check_invalid_ids_corrupted_metadata_and_local_guard() -> None:
 
         async def _check_remote_ip() -> None:
             transport = httpx.ASGITransport(app=app, client=("203.0.113.9", 44321))
-            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+                headers=dict(client.headers),
+            ) as ac:
                 post_res = await ac.post("/jobs/analyze")
                 assert post_res.status_code == 403
                 get_res = await ac.get("/jobs/job_20261222_000000_abcd12345678")
@@ -343,7 +375,13 @@ def check_existing_sync_analyze_compatibility() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         root = Path(tmpdir)
         shutil.copytree(SAMPLE_APP, root / "sample_app")
-        client = TestClient(create_app(project_root=root, workspaces_root=root / "ws"))
+        client = authenticated_client(
+            create_app(
+                project_root=root,
+                workspaces_root=root / "ws",
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
 
         # Existing synchronous /analyze must continue functioning identically
         an = client.post("/analyze")

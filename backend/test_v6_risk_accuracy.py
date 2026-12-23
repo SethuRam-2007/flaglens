@@ -29,6 +29,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.api.main import create_app  # noqa: E402
+from auth_test_utils import TEST_AUTH_SECRET, authenticated_client  # noqa: E402
 from app.explainability.explainer import generate_explanations  # noqa: E402
 from app.risk.detector import detect_risks, report_to_dict  # noqa: E402
 from evaluate_v6 import run_v6_evaluation  # noqa: E402
@@ -387,8 +388,12 @@ def check_upload_api_compatibility_and_no_execution() -> None:
                     content += f'\nopen(r"{trap}", "w").write("RAN")\n'
                 zf.writestr(f"webhook_router/{p.name}", content.encode("utf-8"))
 
-        client = TestClient(
-            create_app(project_root=workspace, workspaces_root=workspace / "workspaces")
+        client = authenticated_client(
+            create_app(
+                project_root=workspace,
+                workspaces_root=workspace / "workspaces",
+                auth_secret=TEST_AUTH_SECRET,
+            )
         )
         up = client.post(
             "/projects/upload",

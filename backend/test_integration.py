@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.api.main import create_app
+from auth_test_utils import TEST_AUTH_SECRET, authenticated_client
 from app.dependencies.analyzer import build_graph, save_graph
 from app.discovery.scanner import discover_flags
 from app.explainability.explainer import generate_explanations, save_explanations
@@ -94,7 +95,9 @@ def check_fastapi_endpoints():
         workspace = Path(folder)
         shutil.copytree(SAMPLE_APP, workspace / "sample_app")
 
-        client = TestClient(create_app(project_root=workspace))
+        client = authenticated_client(
+            create_app(project_root=workspace, auth_secret=TEST_AUTH_SECRET)
+        )
 
         health = client.get("/health")
         if health.status_code != 200 or health.json().get("status") != "ok":

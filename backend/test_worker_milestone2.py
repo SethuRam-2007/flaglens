@@ -45,6 +45,7 @@ from app.projects.leases import WorkspaceLeaseManager  # noqa: E402
 from app.projects.manager import ProjectManager  # noqa: E402
 from app.projects.queue import QueueUnavailableError, RedisAnalysisQueue  # noqa: E402
 from app.worker import AnalysisWorker  # noqa: E402
+from auth_test_utils import TEST_AUTH_SECRET, authenticated_client  # noqa: E402
 
 SAMPLE_APP = PROJECT_ROOT / "sample_app"
 
@@ -242,7 +243,14 @@ def check_worker_execution_results_parity_and_non_execution() -> None:
         trap = root / "worker_never_exec.txt"
 
         queue = RedisAnalysisQueue(redis_url=srv.url)
-        client = TestClient(create_app(project_root=root, workspaces_root=ws_root, job_queue=queue))
+        client = authenticated_client(
+            create_app(
+                project_root=root,
+                workspaces_root=ws_root,
+                job_queue=queue,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
 
         up = client.post(
             "/projects/upload",
@@ -315,11 +323,12 @@ def check_redis_unavailable_and_rollback() -> None:
         ws_root = root / "ws"
         dead_url = f"redis://127.0.0.1:{_unused_port()}/0"
 
-        client = TestClient(
+        client = authenticated_client(
             create_app(
                 project_root=root,
                 workspaces_root=ws_root,
                 job_queue=RedisAnalysisQueue(redis_url=dead_url, socket_timeout=0.3),
+                auth_secret=TEST_AUTH_SECRET,
             )
         )
         res_503 = client.post("/jobs/analyze")
@@ -337,8 +346,13 @@ def check_redis_unavailable_and_rollback() -> None:
             def enqueue(self, job_id: str) -> int:
                 raise QueueUnavailableError("Simulated RPUSH drop")
 
-        client_rb = TestClient(
-            create_app(project_root=root, workspaces_root=ws_root, job_queue=_FailEnqueueQueue())
+        client_rb = authenticated_client(
+            create_app(
+                project_root=root,
+                workspaces_root=ws_root,
+                job_queue=_FailEnqueueQueue(),
+                auth_secret=TEST_AUTH_SECRET,
+            )
         )
         res_rb = client_rb.post("/jobs/analyze")
         assert res_rb.status_code == 503
@@ -392,7 +406,14 @@ def check_duplicate_delivery_and_crash_timeout_recovery() -> None:
         shutil.copytree(SAMPLE_APP, root / "sample_app")
         ws_root = root / "ws"
         queue = RedisAnalysisQueue(redis_url=srv.url)
-        client = TestClient(create_app(project_root=root, workspaces_root=ws_root, job_queue=queue))
+        client = authenticated_client(
+            create_app(
+                project_root=root,
+                workspaces_root=ws_root,
+                job_queue=queue,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
 
         up = client.post("/projects/upload", files={"file": ("dup.zip", _make_conflict_zip(), "application/zip")})
         pid = up.json()["project_id"]
@@ -442,7 +463,14 @@ def check_fail_closed_ttl_protection_for_active_worker() -> None:
         shutil.copytree(SAMPLE_APP, root / "sample_app")
         ws_root = root / "ws"
         queue = RedisAnalysisQueue(redis_url=srv.url)
-        client = TestClient(create_app(project_root=root, workspaces_root=ws_root, job_queue=queue))
+        client = authenticated_client(
+            create_app(
+                project_root=root,
+                workspaces_root=ws_root,
+                job_queue=queue,
+                auth_secret=TEST_AUTH_SECRET,
+            )
+        )
 
         up = client.post("/projects/upload", files={"file": ("lease.zip", _make_conflict_zip(), "application/zip")})
         pid = up.json()["project_id"]
