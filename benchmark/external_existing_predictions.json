@@ -1,0 +1,339 @@
+{
+  "schema_version": "1.0",
+  "source_reference": "benchmark/FINAL_COMPATIBILITY_REPORT.md (post-v8 OSS compatibility run)",
+  "note": "Pre-existing FlagLens static predictions kept strictly separate from benchmark/external_review_blind.csv for post-annotation comparison only.",
+  "thresholds": {
+    "medium_plus": 35,
+    "high": 70
+  },
+  "predictions": {
+    "ext_h_01": {
+      "pair_id": "ext_h_01",
+      "repository": "hypothesis/h",
+      "commit_sha": "30ef997a35b1570748e4b015cecba707727a1f15",
+      "flag_pair": "instructor_survey+instructor_survey_ask_again",
+      "flags": [
+        "instructor_survey",
+        "instructor_survey_ask_again"
+      ],
+      "risk_score": 20,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "h/session.py"
+      ],
+      "affected_functions": [
+        "can_answer_edu_role_survey",
+        "show_edu_role_survey"
+      ]
+    },
+    "ext_h_02": {
+      "pair_id": "ext_h_02",
+      "repository": "hypothesis/h",
+      "commit_sha": "30ef997a35b1570748e4b015cecba707727a1f15",
+      "flag_pair": "group_members+group_type",
+      "flags": [
+        "group_type",
+        "group_members"
+      ],
+      "risk_score": 30,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 10,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "h/views/api/helpers/url_template.py",
+        "h/views/api/links.py",
+        "h/views/groups.py"
+      ],
+      "affected_functions": [
+        "GroupCreateEditController._js_config",
+        "links",
+        "route_url_template"
+      ]
+    },
+    "ext_h_03": {
+      "pair_id": "ext_h_03",
+      "repository": "hypothesis/h",
+      "commit_sha": "30ef997a35b1570748e4b015cecba707727a1f15",
+      "flag_pair": "group_moderation+pre_moderation",
+      "flags": [
+        "pre_moderation",
+        "group_moderation"
+      ],
+      "risk_score": 30,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 10,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "h/schemas/api/group.py",
+        "h/util/group.py",
+        "h/views/api/helpers/url_template.py",
+        "h/views/api/links.py",
+        "h/views/groups.py"
+      ],
+      "affected_functions": [
+        "GroupCreateEditController._js_config",
+        "links",
+        "route_url_template"
+      ]
+    },
+    "ext_h_04": {
+      "pair_id": "ext_h_04",
+      "repository": "hypothesis/h",
+      "commit_sha": "30ef997a35b1570748e4b015cecba707727a1f15",
+      "flag_pair": "log_in_with_google+log_in_with_orcid",
+      "flags": [
+        "log_in_with_orcid",
+        "log_in_with_google"
+      ],
+      "risk_score": 30,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 10,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "h/views/account_signup.py",
+        "h/views/accounts.py"
+      ],
+      "affected_functions": [
+        "AuthController._js_config",
+        "SignupViews.js_config",
+        "_pop_flash_messages",
+        "inject_login_urls"
+      ]
+    },
+    "ext_kitsune_01": {
+      "pair_id": "ext_kitsune_01",
+      "repository": "mozilla/kitsune",
+      "commit_sha": "b17e2457a9e6e875f7524dbd0605a2880a3b7a23",
+      "flag_pair": "auto-question-classifier+flagit-spam-autoflag",
+      "flags": [
+        "auto-question-classifier",
+        "flagit-spam-autoflag"
+      ],
+      "risk_score": 30,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 10,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "kitsune/customercare/utils.py",
+        "kitsune/llm/categorization/classifiers.py",
+        "kitsune/llm/categorization/prompt.py",
+        "kitsune/llm/spam/classifier.py",
+        "kitsune/llm/spam/prompt.py",
+        "kitsune/llm/support/classifiers.py",
+        "kitsune/llm/tasks.py",
+        "kitsune/llm/utils.py",
+        "kitsune/products/utils.py",
+        "kitsune/users/models.py"
+      ],
+      "affected_functions": [
+        "Profile.get_sumo_bot",
+        "process_zendesk_classification_result",
+        "question_classifier"
+      ]
+    },
+    "ext_kitsune_02": {
+      "pair_id": "ext_kitsune_02",
+      "repository": "mozilla/kitsune",
+      "commit_sha": "b17e2457a9e6e875f7524dbd0605a2880a3b7a23",
+      "flag_pair": "cleanup-expired-users+enable-account-deletion",
+      "flags": [
+        "enable-account-deletion",
+        "cleanup-expired-users"
+      ],
+      "risk_score": 20,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "kitsune/users/handlers.py",
+        "kitsune/users/tasks.py",
+        "kitsune/users/utils.py"
+      ],
+      "affected_functions": [
+        "UserDeletionPublisher.publish",
+        "UserDeletionPublisher.register_listener",
+        "cleanup_expired_users",
+        "delete_user_pipeline"
+      ]
+    },
+    "ext_readthedocs_01": {
+      "pair_id": "ext_readthedocs_01",
+      "repository": "readthedocs/readthedocs.org",
+      "commit_sha": "6bf287910ec97e59e3afed4451555150bd8c28c1",
+      "flag_pair": "Feature.BUILD_NO_ACKS_LATE+Feature.USE_BUILD_ISOLATED",
+      "flags": [
+        "Feature.USE_BUILD_ISOLATED",
+        "Feature.BUILD_NO_ACKS_LATE"
+      ],
+      "risk_score": 30,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 10,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "readthedocs/api/v2/views/model_views.py",
+        "readthedocs/builds/views.py",
+        "readthedocs/core/utils/__init__.py",
+        "readthedocs/core/views/hooks.py",
+        "readthedocs/projects/views/mixins.py",
+        "readthedocs/rtd_tests/tests/test_api.py"
+      ],
+      "affected_functions": [
+        "BuildDetail.post",
+        "cancel_build",
+        "prepare_build"
+      ]
+    },
+    "ext_readthedocs_02": {
+      "pair_id": "ext_readthedocs_02",
+      "repository": "readthedocs/readthedocs.org",
+      "commit_sha": "6bf287910ec97e59e3afed4451555150bd8c28c1",
+      "flag_pair": "Feature.KEEP_BUILD_ISOLATED_INSTANCE+Feature.USE_BUILD_ISOLATED",
+      "flags": [
+        "Feature.USE_BUILD_ISOLATED",
+        "Feature.KEEP_BUILD_ISOLATED_INSTANCE"
+      ],
+      "risk_score": 20,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 0,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "readthedocs/api/v2/views/model_views.py",
+        "readthedocs/builds/ec2.py",
+        "readthedocs/core/utils/__init__.py",
+        "readthedocs/core/views/hooks.py",
+        "readthedocs/projects/views/mixins.py",
+        "readthedocs/rtd_tests/tests/test_api.py"
+      ],
+      "affected_functions": [
+        "admit_project_builds",
+        "build_isolated_environment",
+        "submit_to_build_isolated"
+      ]
+    },
+    "ext_readthedocs_03": {
+      "pair_id": "ext_readthedocs_03",
+      "repository": "readthedocs/readthedocs.org",
+      "commit_sha": "6bf287910ec97e59e3afed4451555150bd8c28c1",
+      "flag_pair": "Feature.BUILD_FULL_CLEAN+Feature.TERMINATE_INSTANCE_ON_BUILD_FINISH",
+      "flags": [
+        "Feature.BUILD_FULL_CLEAN",
+        "Feature.TERMINATE_INSTANCE_ON_BUILD_FINISH"
+      ],
+      "risk_score": 30,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 10,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "readthedocs/api/v2/client.py",
+        "readthedocs/core/utils/filesystem.py",
+        "readthedocs/projects/tasks/builds.py",
+        "readthedocs/projects/tasks/utils.py"
+      ],
+      "affected_functions": [
+        "UpdateDocsTask.after_return",
+        "UpdateDocsTask.save_build_data",
+        "UpdateDocsTask.update_build",
+        "_remove_as_root",
+        "assert_path_is_inside_docroot",
+        "clean_build",
+        "retire_builder",
+        "safe_copytree",
+        "safe_rmtree",
+        "stop_consuming_tasks_and_terminate"
+      ]
+    },
+    "ext_readthedocs_04": {
+      "pair_id": "ext_readthedocs_04",
+      "repository": "readthedocs/readthedocs.org",
+      "commit_sha": "6bf287910ec97e59e3afed4451555150bd8c28c1",
+      "flag_pair": "Feature.SKIP_SYNC_BRANCHES+Feature.SKIP_SYNC_TAGS",
+      "flags": [
+        "Feature.SKIP_SYNC_TAGS",
+        "Feature.SKIP_SYNC_BRANCHES"
+      ],
+      "risk_score": 30,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 10,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "readthedocs/projects/tasks/mixins.py"
+      ],
+      "affected_functions": [
+        "SyncRepositoryMixin.sync_versions",
+        "SyncRepositoryMixin.validate_duplicate_reserved_versions"
+      ]
+    },
+    "ext_readthedocs_05": {
+      "pair_id": "ext_readthedocs_05",
+      "repository": "readthedocs/readthedocs.org",
+      "commit_sha": "6bf287910ec97e59e3afed4451555150bd8c28c1",
+      "flag_pair": "Feature.SKIP_SYNC_VERSIONS+Feature.USE_BUILD_ISOLATED",
+      "flags": [
+        "Feature.USE_BUILD_ISOLATED",
+        "Feature.SKIP_SYNC_VERSIONS"
+      ],
+      "risk_score": 30,
+      "risk_level": "LOW",
+      "score_breakdown": {
+        "shared_function": 20,
+        "shared_state": 0,
+        "conditional_path": 10,
+        "exception_path": 0
+      },
+      "affected_modules": [
+        "readthedocs/api/v2/views/integrations.py",
+        "readthedocs/api/v2/views/model_views.py",
+        "readthedocs/core/utils/__init__.py",
+        "readthedocs/core/views/hooks.py",
+        "readthedocs/projects/views/mixins.py",
+        "readthedocs/rtd_tests/tests/test_api.py"
+      ],
+      "affected_functions": [
+        "WebhookMixin.sync_versions_response",
+        "trigger_sync_versions"
+      ]
+    }
+  }
+}

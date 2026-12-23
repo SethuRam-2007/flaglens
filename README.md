@@ -56,6 +56,7 @@ Manual review across large codebases misses indirect cross-function interactions
 - **Explainable Heuristic Risk Detection** (`backend/app/risk/detector.py`, `backend/app/explainability/explainer.py`): Tracks branch polarity, conditional omission, nested `event_id` ownership, non-raising defensive guards (`is not None`, `.get(...)`, `in`), `if/elif` precedence (`CONDITIONAL_PRECEDENCE`), and exception guards.
 - **Targeted `pytest` Verification (Trusted Demo Only)** (`backend/app/testgen/generator.py`, `backend/app/verification/verifier.py`): Generates AST-validated tests for `sample_app` (`HIGH` candidates + baselines) and records pass/fail evidence. Blocked (`HTTP 403`) on uploaded ZIPs.
 - **Hardened ZIP Uploads & TTL Workspaces** (`backend/app/projects/archive.py`, `backend/app/projects/manager.py`): Bounded streaming upload (`5 MiB`), ZIP-slip/symlink/binary rejection, workspace isolation, and fail-closed `24h` TTL cleanup.
+- **Upload hardening & test coverage**: Implemented and verified across 23 backend regression suites.
 - **Asynchronous Queue + Single Worker Pipeline** (`backend/app/projects/jobs.py`, `backend/app/projects/queue.py`, `backend/app/worker.py`): Durable job manifests backed by Redis lists, cross-process file locks, workspace leases with heartbeats, and timeout-bounded subprocess execution.
 - **Static CI/CD Quality Gate** (`backend/flaglens_ci.py`, `.github/workflows/flaglens-ci.yml`): Produces JSON/Markdown reports and enforces opt-in `--fail-on` thresholds without executing target code.
 
@@ -145,7 +146,7 @@ flaglens/
 │   ├── run_server.py                   # Local Uvicorn dev launcher (127.0.0.1:8000)
 │   ├── verify_compose_e2e.py           # Docker Compose loopback E2E verification script
 │   ├── requirements.txt                # Backend Python dependencies
-│   └── test_*.py                       # 22 backend regression & security test suites
+│   └── test_*.py                       # 23 backend regression, security, & evaluation test suites
 ├── benchmark/                          # Dev, held-out, v6 blind datasets, results, & reports
 ├── docs/                               # CI_CD_INTEGRATION.md & DOCKER_DEPLOYMENT.md
 ├── sample_app/                         # Trusted bundled e-commerce demo application
@@ -297,7 +298,7 @@ npm run build      # Production Vite build (vite build)
 
 ## 14. Running Tests & CI Verification
 
-All **22** backend test suites live under `backend/` and match [`.github/workflows/flaglens-ci.yml`](.github/workflows/flaglens-ci.yml):
+All **23** backend test suites live under `backend/` and match [`.github/workflows/flaglens-ci.yml`](.github/workflows/flaglens-ci.yml):
 
 ```bash
 python backend/test_discovery.py
@@ -322,6 +323,7 @@ python backend/test_readthedocs_recognition.py
 python backend/test_workspace_lifecycle.py
 python backend/test_jobs_milestone1.py
 python backend/test_worker_milestone2.py
+python backend/test_external_evaluation.py
 ```
 
 ### Coverage Breakdown
@@ -329,13 +331,13 @@ python backend/test_worker_milestone2.py
 - **Core Pipeline & Integration**: `test_discovery.py`, `test_dependencies.py`, `test_risks.py`, `test_generator_tests.py`, `test_verification.py`, `test_explainability.py`, `test_integration.py`.
 - **Branch, OOP, Scope, & Pattern Accuracy**: `test_v3_branch_aware_risks.py`, `test_v4_class_aware.py`, `test_v6_risk_accuracy.py`, `test_v8_module_scope.py`, `test_request_feature_recognition.py`, `test_waffle_recognition.py`, `test_readthedocs_recognition.py`.
 - **Security & Lifecycle Hardening**: `test_v2_upload_and_isolation.py` (ZIP bombs/traversal/isolation), `test_v8_security.py` (413 streaming cap, `source_dir` containment, generated-test AST injection/execution blocks), `test_workspace_lifecycle.py` (24h TTL expiry, symlink safety).
-- **CI, Benchmarks, Containers, & Async Queue**: `test_v5_benchmark.py` & `test_v6_risk_accuracy.py` (enforce SHA-256 immutability of historical benchmark artifacts), `test_v7_ci.py`, `test_v8_docker.py`, `test_jobs_milestone1.py`, `test_worker_milestone2.py` (simulated RESP queue + `AnalysisWorker` + lease safety).
+- **CI, Benchmarks, Containers, & Async Queue**: `test_v5_benchmark.py`, `test_v6_risk_accuracy.py`, `test_external_evaluation.py` (external blind-review validation, zero-denominator guards, & SHA-256 immutability checks), `test_v7_ci.py`, `test_v8_docker.py`, `test_jobs_milestone1.py`, `test_worker_milestone2.py` (simulated RESP queue + `AnalysisWorker` + lease safety).
 
 ### Local vs. Hosted GitHub Actions Testing
 
-- **Local Windows checks**: All `22 / 22` backend suites pass locally with Python; `test_v8_docker.py` validates Compose/Dockerfile structure and Uvicorn runtime behavior, while live `docker` container execution is skipped locally when Docker CLI is absent, and `test_worker_milestone2.py` uses an in-process minimal RESP server (`MiniRespServer`) plus `AnalysisWorker`. `backend/verify_compose_e2e.py` has also been exercised locally against live Uvicorn + `MiniRespServer` + `AnalysisWorker` (with Redis `info`/`lrange` stats stubbed).
+- **Local Windows checks**: All `23 / 23` backend suites pass locally with Python; `test_v8_docker.py` validates Compose/Dockerfile structure and Uvicorn runtime behavior, while live `docker` container execution is skipped locally when Docker CLI is absent, and `test_worker_milestone2.py` uses an in-process minimal RESP server (`MiniRespServer`) plus `AnalysisWorker`. `backend/verify_compose_e2e.py` has also been exercised locally against live Uvicorn + `MiniRespServer` + `AnalysisWorker` (with Redis `info`/`lrange` stats stubbed).
 - **Hosted GitHub Actions (`ubuntu-latest`)**: [`.github/workflows/flaglens-ci.yml`](.github/workflows/flaglens-ci.yml) defines three jobs:
-  1. `flaglens-ci`: Runs all `22` suites, runs `flaglens_ci.py`, and uploads `flaglens-ci-reports`.
+  1. `flaglens-ci`: Runs all `23` suites, runs `flaglens_ci.py`, and uploads `flaglens-ci-reports`.
   2. `docker-smoke`: Builds the image, verifies non-root UID, `cap_drop=ALL`, `/health`, `/docs`, and `POST /analyze`.
   3. `docker-compose-e2e`: Starts real `flaglens-backend`, `redis:7-alpine`, and `flaglens-worker` via `docker compose up -d --wait`, verifies worker non-root UID / read-only rootfs / `CapEff == 0000000000000000` / isolated network / `HTTP 403` on non-loopback `/jobs/*`, and executes `backend/verify_compose_e2e.py` (including real Redis `RPUSH`/`LREM` checks and `--redis-down` `HTTP 503` check). Always verify these hosted jobs directly in GitHub Actions after pushing.
 
