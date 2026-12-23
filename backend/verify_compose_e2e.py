@@ -25,8 +25,49 @@ from app.projects.manager import ProjectManager
 
 API_BASE = os.environ.get("FLAGLENS_E2E_API_URL", "http://127.0.0.1:8000").rstrip("/")
 REDIS_URL = os.environ.get("FLAGLENS_REDIS_URL", "redis://redis:6379/0")
+PROJECT_ROOT = Path(os.environ.get("FLAGLENS_PROJECT_ROOT", "/app"))
 WORKSPACES_ROOT = Path(os.environ.get("FLAGLENS_WORKSPACES_ROOT", "/var/lib/flaglens/workspaces"))
-TRAP_PATH = Path("/tmp/flaglens_compose_trap.txt")
+TRAP_PATH = Path(os.environ.get("FLAGLENS_TRAP_PATH", "/tmp/flaglens_compose_trap.txt"))
+
+
+def _safe_diag(
+    *,
+    job_id: str | None = None,
+    job: dict | None = None,
+    http_status: int | None = None,
+    payload: dict | None = None,
+) -> str:
+    """Format safe diagnostics for CI assertion failures without secrets or host paths."""
+    parts: list[str] = []
+    if job_id:
+        parts.append(f"job_id={job_id}")
+    if job is not None:
+        parts.append(f"status={job.get('status')}")
+        parts.append(f"attempt={job.get('attempt')}")
+        if job.get("stage") is not None:
+            parts.append(f"stage={job.get('stage')}")
+        if job.get("error") is not None:
+            parts.append(f"worker_error={job.get('error')}")
+    if http_status is not None:
+        parts.append(f"http_status={http_status}")
+    if payload is not None:
+        safe_keys = {
+            k: payload[k]
+            for k in (
+                "status",
+                "detail",
+                "source_type",
+                "flags_discovered",
+                "graph",
+                "risks",
+                "error",
+                "deduplicated",
+            )
+            if k in payload
+        }
+        parts.append(f"results_available={'flags' in payload and 'risks' in payload}")
+        parts.append(f"response={safe_keys}")
+    return " | ".join(parts)
 
 
 def _http_json(
@@ -91,14 +132,22 @@ def _make_zip(trap_path: Path | None = None) -> bytes:
 
 def _poll_until_terminal(job_id: str, *, timeout_seconds: float = 45.0) -> dict:
     deadline = time.monotonic() + timeout_seconds
+    last_payload: dict | None = None
+    last_code: int | None = None
     while time.monotonic() < deadline:
         code, payload = _http_json("GET", f"/jobs/{job_id}")
-        assert code == 200, f"GET /jobs/{job_id} returned {code}: {payload}"
+        last_code, last_payload = code, payload
+        assert code == 200, (
+            f"Unexpected status polling job: {_safe_diag(job_id=job_id, http_status=code, payload=payload)}"
+        )
         status = payload["status"]
         if status in {"succeeded", "failed", "cancelled", "expired"}:
             return payload
         time.sleep(0.25)
-    raise AssertionError(f"Timed out polling job {job_id} after {timeout_seconds}s")
+    raise AssertionError(
+        f"Timed out polling job after {timeout_seconds}s: "
+        f"{_safe_diag(job_id=job_id, job=last_payload, http_status=last_code, payload=last_payload)}"
+    )
 
 
 def _rpush_calls(r: redis.Redis) -> int:
@@ -136,14 +185,21 @@ def verify_full_pipeline() -> None:
     assert rpush_after > rpush_before, "Redis did not receive RPUSH for queued job"
 
     final_sample = _poll_until_terminal(sample_jid, timeout_seconds=45.0)
-    assert final_sample["status"] == "succeeded", f"sample_app job failed: {final_sample}"
-    assert final_sample["attempt"] == 1
+    assert final_sample["status"] == "succeeded", (
+        f"sample_app job did not succeed: {_safe_diag(job_id=sample_jid, job=final_sample)}"
+    )
+    assert final_sample["attempt"] == 1, _safe_diag(job_id=sample_jid, job=final_sample)
     assert _lrem_calls(r) > lrem_before, "Worker did not ACK completed job via Redis LREM"
     assert r.lrange("flaglens:queue:processing", 0, -1) == []
 
     st_res, async_res = _http_json("GET", f"/jobs/{sample_jid}/results")
-    assert st_res == 200, f"GET /jobs/{sample_jid}/results failed: {st_res} {async_res}"
-    assert async_res["flags_discovered"] == sync_res["flags_discovered"] == 4
+    assert st_res == 200, (
+        f"Failed fetching sample_app job results: "
+        f"{_safe_diag(job_id=sample_jid, job=final_sample, http_status=st_res, payload=async_res)}"
+    )
+    assert async_res["flags_discovered"] == sync_res["flags_discovered"] == 4, _safe_diag(
+        job_id=sample_jid, job=final_sample, http_status=st_res, payload=async_res
+    )
     assert async_res["flags"] == sync_res["flags"]
     assert async_res["graph"] == sync_res["graph"]
     assert async_res["risks"] == sync_res["risks"]
@@ -151,7 +207,7 @@ def verify_full_pipeline() -> None:
     # 2. Uploaded project static-only worker execution + duplicate submission idempotency
     body_up, hdr_up = _multipart_zip("compose_upload.zip", _make_zip(trap_path=TRAP_PATH))
     st_up, up_res = _http_json("POST", "/projects/upload", body=body_up, headers=hdr_up)
-    assert st_up == 200, f"Upload failed: {st_up} {up_res}"
+    assert st_up == 200, f"Upload failed: {_safe_diag(http_status=st_up, payload=up_res)}"
     pid = up_res["project_id"]
 
     st_u1, j_u1 = _http_json(
@@ -159,7 +215,7 @@ def verify_full_pipeline() -> None:
         f"/jobs/analyze?project_id={pid}",
         headers={"Idempotency-Key": "compose-e2e-dup"},
     )
-    assert st_u1 == 202, f"Uploaded job submit failed: {st_u1} {j_u1}"
+    assert st_u1 == 202, f"Uploaded job submit failed: {_safe_diag(http_status=st_u1, payload=j_u1)}"
     up_jid = j_u1["job_id"]
 
     st_u2, j_u2 = _http_json(
@@ -167,52 +223,89 @@ def verify_full_pipeline() -> None:
         f"/jobs/analyze?project_id={pid}",
         headers={"Idempotency-Key": "compose-e2e-dup"},
     )
-    assert st_u2 == 200 and j_u2["job_id"] == up_jid and j_u2["deduplicated"] is True
+    assert st_u2 == 200 and j_u2["job_id"] == up_jid and j_u2["deduplicated"] is True, (
+        f"Duplicate submission mismatch: {_safe_diag(job_id=up_jid, http_status=st_u2, payload=j_u2)}"
+    )
 
     final_up = _poll_until_terminal(up_jid, timeout_seconds=45.0)
-    assert final_up["status"] == "succeeded", final_up
-    assert final_up["attempt"] == 1
+    assert final_up["status"] == "succeeded", (
+        f"Uploaded job did not succeed: {_safe_diag(job_id=up_jid, job=final_up)}"
+    )
+    assert final_up["attempt"] == 1, _safe_diag(job_id=up_jid, job=final_up)
     assert not TRAP_PATH.exists(), "Uploaded Python code must NEVER execute in API container!"
 
     st_up_res, up_results = _http_json("GET", f"/jobs/{up_jid}/results")
-    assert st_up_res == 200 and up_results["source_type"] == "uploaded"
-    assert up_results["risks"]["high"] == 1
+    assert st_up_res == 200 and up_results.get("source_type") == "uploaded", (
+        f"Unexpected uploaded job results response: "
+        f"{_safe_diag(job_id=up_jid, job=final_up, http_status=st_up_res, payload=up_results)}"
+    )
+    # _make_zip places both FLAG_ALPHA and FLAG_BETA in one function (run_flow),
+    # which FlagLens heuristically scores at 65/100 (MEDIUM, test_candidates=1).
+    expected_up_risks = {"high": 0, "medium": 1, "low": 0, "test_candidates": 1}
+    assert up_results.get("flags_discovered") == 2 and up_results.get("flags") == ["FLAG_ALPHA", "FLAG_BETA"], (
+        f"Unexpected uploaded flags: "
+        f"{_safe_diag(job_id=up_jid, job=final_up, http_status=st_up_res, payload=up_results)}"
+    )
+    assert up_results.get("risks") == expected_up_risks, (
+        f"Uploaded job risk summary mismatch (expected {expected_up_risks}): "
+        f"{_safe_diag(job_id=up_jid, job=final_up, http_status=st_up_res, payload=up_results)}"
+    )
+    st_up_sync, up_sync_res = _http_json("POST", f"/analyze?project_id={pid}")
+    assert st_up_sync == 200, (
+        f"Sync /analyze parity check failed: {_safe_diag(job_id=up_jid, http_status=st_up_sync, payload=up_sync_res)}"
+    )
+    assert up_results["flags"] == up_sync_res["flags"]
+    assert up_results["graph"] == up_sync_res["graph"]
+    assert up_results["risks"] == up_sync_res["risks"]
 
     # 3. Failure paths: invalid job ID, missing project, non-succeeded results (409), real worker failure
-    st_bad, _ = _http_json("GET", "/jobs/bad$id")
-    assert st_bad == 400, f"Expected 400 for invalid job_id, got {st_bad}"
-    st_miss, _ = _http_json("POST", "/jobs/analyze?project_id=proj_missing_999999")
-    assert st_miss == 404, f"Expected 404 for missing project, got {st_miss}"
+    st_bad, bad_payload = _http_json("GET", "/jobs/bad$id")
+    assert st_bad == 400, f"Expected 400 for invalid job_id: {_safe_diag(http_status=st_bad, payload=bad_payload)}"
+    st_miss, miss_payload = _http_json("POST", "/jobs/analyze?project_id=proj_missing_999999")
+    assert st_miss == 404, (
+        f"Expected 404 for missing project: {_safe_diag(http_status=st_miss, payload=miss_payload)}"
+    )
 
     body_fail, hdr_fail = _multipart_zip("fail_case.zip", _make_zip())
     st_fup, fup_res = _http_json("POST", "/projects/upload", body=body_fail, headers=hdr_fail)
-    assert st_fup == 200
+    assert st_fup == 200, _safe_diag(http_status=st_fup, payload=fup_res)
     fail_pid = fup_res["project_id"]
     # Remove source/ on shared volume after upload validation so worker hits real ANALYSIS_FAILED
     shutil.rmtree(WORKSPACES_ROOT / fail_pid / "source")
     st_fsub, fsub_res = _http_json("POST", f"/jobs/analyze?project_id={fail_pid}")
-    assert st_fsub == 202
+    assert st_fsub == 202, _safe_diag(http_status=st_fsub, payload=fsub_res)
     fail_jid = fsub_res["job_id"]
     final_fail = _poll_until_terminal(fail_jid, timeout_seconds=45.0)
-    assert final_fail["status"] == "failed", f"Expected failed job, got {final_fail}"
-    assert final_fail["error"] and final_fail["error"]["code"] == "ANALYSIS_FAILED"
-    st_409, _ = _http_json("GET", f"/jobs/{fail_jid}/results")
-    assert st_409 == 409, f"Expected 409 for failed job results, got {st_409}"
+    assert final_fail["status"] == "failed", (
+        f"Expected failed job: {_safe_diag(job_id=fail_jid, job=final_fail)}"
+    )
+    assert final_fail["error"] and final_fail["error"]["code"] == "ANALYSIS_FAILED", _safe_diag(
+        job_id=fail_jid, job=final_fail
+    )
+    st_409, res_409 = _http_json("GET", f"/jobs/{fail_jid}/results")
+    assert st_409 == 409, (
+        f"Expected 409 for failed job results: "
+        f"{_safe_diag(job_id=fail_jid, job=final_fail, http_status=st_409, payload=res_409)}"
+    )
 
     # 4. Safe TTL workspace cleanup removes expired finished workspace while keeping sample_app
     meta_path = WORKSPACES_ROOT / pid / "metadata.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["uploaded_at"] = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+    meta["analysis_started_at"] = meta["uploaded_at"]
     meta["analyzed_at"] = meta["uploaded_at"]
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
-    mgr = ProjectManager(project_root=Path("/app"), workspaces_root=WORKSPACES_ROOT)
+    mgr = ProjectManager(project_root=PROJECT_ROOT, workspaces_root=WORKSPACES_ROOT)
     clean = mgr.cleanup_expired_workspaces()
     assert pid in clean["deleted"], clean
-    assert Path("/app/sample_app").is_dir()
+    assert (PROJECT_ROOT / "sample_app").is_dir()
 
-    st_gone, _ = _http_json("GET", f"/jobs/{up_jid}/results")
-    assert st_gone == 410, f"Expected 410 Gone after workspace TTL expiry, got {st_gone}"
+    st_gone, gone_payload = _http_json("GET", f"/jobs/{up_jid}/results")
+    assert st_gone == 410, (
+        f"Expected 410 Gone after workspace TTL expiry: "
+        f"{_safe_diag(job_id=up_jid, job=final_up, http_status=st_gone, payload=gone_payload)}"
+    )
 
     print("Docker Compose end-to-end API -> Redis -> Worker verification: PASSED.")
 
