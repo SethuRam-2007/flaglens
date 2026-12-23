@@ -16,12 +16,11 @@ This guide explains how to build, run, verify, and manage the containerized Flag
 
 1. Install **Docker Desktop for Windows** (with the **WSL 2** backend enabled recommended on Windows 10/11).
 2. Start **Docker Desktop** and wait until the status indicator reports **Engine running**.
-3. Open **Windows Command Prompt (`cmd.exe`)** and confirm Docker is ready:
+3. Navigate to your cloned `flaglens` repository root and confirm Docker is ready:
 
 ```bat
 docker version
 docker compose version
-cd /d C:\Users\aseth\OneDrive\Desktop\flaglens
 ```
 
 ---
@@ -118,15 +117,18 @@ If running the React frontend locally (`http://localhost:8080`), ensure `.env` s
 
 ---
 
-## 9. Persistent Data vs. Ephemeral Uploads
+## 9. Persistent Data vs. Scratch Temp Storage
 
-`compose.yaml` separates persistent sample outputs from temporary uploaded source archives:
+[`compose.yaml`](../compose.yaml) defines three Docker named volumes and container-local `tmpfs` mounts:
 
 - **Persisted named volumes**:
-  - `flaglens_data` → `/app/data`: Stores analysis outputs (`graph.json`, `risks.json`, `explanations.json`, `flags.json`, `evaluation.json`, `test_results.json`) for the bundled `sample_app`.
-  - `flaglens_generated_tests` → `/app/generated_tests`: Stores generated pytest files for `sample_app`.
+  - `flaglens_data` -> `/app/data` (`flaglens-backend` only): Stores synchronous analysis outputs (`graph.json`, `risks.json`, `explanations.json`, `flags.json`, `evaluation.json`, `test_results.json`) for the bundled `sample_app`.
+  - `flaglens_generated_tests` -> `/app/generated_tests` (`flaglens-backend` only): Stores generated pytest files for `sample_app`.
+  - `flaglens_workspaces` -> `/var/lib/flaglens/workspaces` (`flaglens-backend` + `flaglens-worker`): Stores per-upload workspaces, durable job manifests (`jobs/job_*.json`), and isolated async `sample_app` worker outputs (`jobs/<job_id>_data/`), subject to fail-closed `24h` TTL workspace cleanup.
 - **Ephemeral memory-backed temp filesystem (`tmpfs`)**:
-  - `/tmp` (`rw,noexec,nosuid,nodev,size=128m`): Stores temporary isolated upload workspaces (`/tmp/flaglens_workspaces`). Uploaded ZIP contents are **not** persisted across container restarts or mounted to the host filesystem.
+  - `/tmp` (`rw,noexec,nosuid,nodev,size=128m`): Container scratch space.
+
+> **Job Endpoint Access Note**: Asynchronous `/jobs/*` endpoints are restricted to local loopback requests (`127.0.0.1`, `::1`, `localhost`) without forwarded headers (`HTTP 403` from external hosts or Docker bridge NAT). Do not expose unauthenticated `/jobs/*` endpoints publicly.
 
 ---
 
