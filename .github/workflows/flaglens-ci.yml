@@ -235,6 +235,16 @@ jobs:
             exit 1
           fi
 
+          if (unset FLAGLENS_REDIS_PASSWORD; FLAGLENS_AUTH_SECRET="$(openssl rand -hex 32)" FLAGLENS_CORS_ORIGINS="https://flaglens.example.com" docker compose -f compose.prod.yaml config -q 2>/dev/null); then
+            echo "compose.prod.yaml unexpectedly validated with missing FLAGLENS_REDIS_PASSWORD"
+            exit 1
+          fi
+
+          if FLAGLENS_AUTH_SECRET="$(openssl rand -hex 32)" FLAGLENS_REDIS_PASSWORD="" FLAGLENS_CORS_ORIGINS="https://flaglens.example.com" docker compose -f compose.prod.yaml config -q 2>/dev/null; then
+            echo "compose.prod.yaml unexpectedly validated with empty FLAGLENS_REDIS_PASSWORD"
+            exit 1
+          fi
+
           if docker run --rm \
             -e FLAGLENS_ENV=production \
             -e FLAGLENS_STRICT_CONFIG=true \
@@ -257,12 +267,55 @@ jobs:
           export FLAGLENS_AUTH_SECRET="$(openssl rand -hex 32)"
           export FLAGLENS_REDIS_PASSWORD="$(openssl rand -hex 24)"
           export FLAGLENS_CORS_ORIGINS="https://flaglens.example.com"
+
+          echo "=== Production environment diagnostics (values redacted) ==="
+          for var_name in FLAGLENS_AUTH_SECRET FLAGLENS_REDIS_PASSWORD FLAGLENS_CORS_ORIGINS REDIS_PASSWORD; do
+            if [ -n "${!var_name:-}" ]; then
+              echo "Host env $var_name: SET (nonempty)"
+            elif [ "${!var_name+set}" = "set" ]; then
+              echo "Host env $var_name: SET (empty)"
+            else
+              echo "Host env $var_name: UNSET"
+            fi
+          done
+
+          compose_warnings=$(docker compose -f compose.prod.yaml config 2>&1 >/dev/null || true)
+          if echo "$compose_warnings" | grep -qiE "variable is not set|blank string"; then
+            echo "Unexpected Docker Compose interpolation warning: $compose_warnings"
+            exit 1
+          fi
           docker compose -f compose.prod.yaml config -q
           docker compose -f compose.prod.yaml up -d --wait
 
+          echo "=== Production container health & Redis auth status ==="
+          docker compose -f compose.prod.yaml ps
+          for cname in flaglens-redis-prod flaglens-backend-prod flaglens-worker-prod; do
+            cstate=$(docker inspect "$cname" --format '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}')
+            echo "Container $cname: $cstate"
+            echo "$cstate" | grep -q "health=healthy"
+          done
+          docker compose -f compose.prod.yaml exec -T redis sh -c 'if [ -n "$REDIS_PASSWORD" ]; then echo "Container redis REDIS_PASSWORD: SET (nonempty)"; else echo "Container redis REDIS_PASSWORD: MISSING/EMPTY"; exit 1; fi'
+          docker compose -f compose.prod.yaml exec -T flaglens-backend sh -c 'if [ -n "$FLAGLENS_REDIS_URL" ]; then echo "Container backend FLAGLENS_REDIS_URL: SET (nonempty)"; else echo "Container backend FLAGLENS_REDIS_URL: MISSING/EMPTY"; exit 1; fi'
+          docker compose -f compose.prod.yaml exec -T flaglens-worker sh -c 'if [ -n "$FLAGLENS_REDIS_URL" ]; then echo "Container worker FLAGLENS_REDIS_URL: SET (nonempty)"; else echo "Container worker FLAGLENS_REDIS_URL: MISSING/EMPTY"; exit 1; fi'
+
           unauth_redis=$(docker compose -f compose.prod.yaml exec -T redis redis-cli ping 2>&1 || true)
-          echo "Unauthenticated Redis response: $unauth_redis"
+          echo "Redis unauthenticated PING: $unauth_redis"
           echo "$unauth_redis" | grep -qi "NOAUTH"
+
+          wrong_redis=$(docker compose -f compose.prod.yaml exec -T -e REDISCLI_AUTH="wrong-flaglens-password" redis redis-cli ping 2>&1 || true)
+          echo "Redis incorrect-password PING: $wrong_redis"
+          echo "$wrong_redis" | grep -qiE "WRONGPASS|ERR invalid"
+
+          auth_redis=$(docker compose -f compose.prod.yaml exec -T redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping' 2>&1)
+          echo "Redis authenticated PING: $auth_redis"
+          echo "$auth_redis" | grep -qx "PONG"
+
+          if docker compose -f compose.prod.yaml port redis 6379 >/dev/null 2>&1; then
+            echo "Production Redis unexpectedly exposes a host port"
+            exit 1
+          fi
+          docker compose -f compose.prod.yaml exec -T flaglens-backend python -c "from app.projects.queue import RedisAnalysisQueue; assert RedisAnalysisQueue().ping() is True; print('Backend Redis authenticated ping: OK')"
+          docker compose -f compose.prod.yaml exec -T flaglens-worker python -c "from app.projects.queue import RedisAnalysisQueue; assert RedisAnalysisQueue().ping() is True; print('Worker Redis authenticated ping: OK')"
 
           cors_ok=$(curl -s -I -H "Origin: https://flaglens.example.com" http://127.0.0.1:8000/health | grep -i "access-control-allow-origin" || true)
           cors_bad=$(curl -s -I -H "Origin: https://evil.example.com" http://127.0.0.1:8000/health | grep -i "access-control-allow-origin" || true)
@@ -275,15 +328,18 @@ jobs:
       - name: Capture Compose logs and Redis diagnostics on failure
         if: failure()
         run: |
-          echo "=== docker compose ps -a ==="
+          echo "=== Dev Compose ps & logs ==="
           docker compose ps -a || true
-          echo "=== docker compose logs redis ==="
           docker compose logs --no-color redis || true
-          echo "=== docker inspect flaglens-redis (State) ==="
           docker inspect flaglens-redis --format '{{json .State}}' || true
-          docker inspect flaglens-redis || true
-          echo "=== docker compose logs (all) ==="
+          echo "=== Prod Compose ps & logs ==="
+          docker compose -f compose.prod.yaml ps -a || true
+          docker compose -f compose.prod.yaml logs --no-color redis || true
+          docker inspect flaglens-redis-prod --format '{{json .State}}' || true
+          docker compose -f compose.prod.yaml exec -T redis sh -c 'if [ -n "$REDIS_PASSWORD" ]; then echo "Container redis REDIS_PASSWORD: SET (nonempty)"; else echo "Container redis REDIS_PASSWORD: UNSET/EMPTY"; fi' 2>/dev/null || true
+          echo "=== Container logs (all) ==="
           docker compose logs --no-color || true
+          docker compose -f compose.prod.yaml logs --no-color || true
 
       - name: Clean up Compose services, volumes, and images
         if: always()

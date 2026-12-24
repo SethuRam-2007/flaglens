@@ -69,7 +69,7 @@ services:
       [
         "sh",
         "-c",
-        "exec redis-server --requirepass \"$REDIS_PASSWORD\" --appendonly yes --save 60 1 --loglevel warning",
+        'case "$$REDIS_PASSWORD" in *[![:space:]]*) ;; *) echo "ERROR: REDIS_PASSWORD must be set and nonempty" >&2; exit 1 ;; esac; exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes --save 60 1 --loglevel warning',
       ]
     restart: unless-stopped
     cap_drop:
@@ -85,7 +85,11 @@ services:
     mem_limit: 128m
     cpus: "0.5"
     healthcheck:
-      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      test:
+        [
+          "CMD-SHELL",
+          'case "$$REDIS_PASSWORD" in *[![:space:]]*) REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG ;; *) exit 1 ;; esac',
+        ]
       interval: 5s
       timeout: 3s
       retries: 5

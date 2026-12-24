@@ -395,6 +395,10 @@ def check_prod_compose_and_docs() -> None:
     assert "FLAGLENS_CORS_ORIGINS: ${FLAGLENS_CORS_ORIGINS:?" in prod_text
     assert "${FLAGLENS_REDIS_PASSWORD:?" in prod_text
     assert "--requirepass" in prod_text
+    assert "$$REDIS_PASSWORD" in prod_text
+    import re
+    unescaped = re.findall(r"(?<!\$)\$REDIS_PASSWORD\b", prod_text)
+    assert not unescaped, f"compose.prod.yaml must escape $REDIS_PASSWORD as $$REDIS_PASSWORD: {unescaped}"
     assert "internal: true" in prod_text
     assert "read_only: true" in prod_text
     assert "127.0.0.1:8000:8000" in prod_text
@@ -414,6 +418,10 @@ def check_prod_compose_and_docs() -> None:
         assert "ALL" in svcs["redis"]["cap_drop"]
         assert "ALL" in svcs["flaglens-worker"]["cap_drop"]
         assert "ALL" in svcs["flaglens-backend"]["cap_drop"]
+        redis_cmd = " ".join(svcs["redis"]["command"])
+        redis_hc = " ".join(svcs["redis"]["healthcheck"]["test"])
+        assert "$$REDIS_PASSWORD" in redis_cmd and "--requirepass" in redis_cmd
+        assert "$$REDIS_PASSWORD" in redis_hc and "REDISCLI_AUTH" in redis_hc
     except ImportError:
         pass
 
