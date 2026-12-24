@@ -24,22 +24,61 @@ from pathlib import Path
 
 import networkx as nx
 
-from app.discovery.scanner import discover_flags
+from app.discovery.scanner import (
+    DiscoveryBundle,
+    ParsedProject,
+    discover_flags_with_bundle,
+    ensure_strict_ok,
+    parse_project,
+    validate_parsed_project_root,
+)
 
 
-def build_graph(source_dir, skip_syntax_errors=False):
+def build_graph(
+    source_dir,
+    skip_syntax_errors=False,
+    *,
+    parsed_project: ParsedProject | None = None,
+    discovery_bundle: DiscoveryBundle | None = None,
+):
     """Read a Python folder and return a NetworkX directed graph."""
     source_dir = Path(source_dir)
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Folder not found: {source_dir}")
 
-    parsed_files = _parse_python_files(source_dir, skip_syntax_errors=skip_syntax_errors)
+    if discovery_bundle is not None:
+        validate_parsed_project_root(discovery_bundle.parsed_project, source_dir)
+        if parsed_project is None:
+            parsed_project = discovery_bundle.parsed_project
+        else:
+            validate_parsed_project_root(parsed_project, source_dir)
+    elif parsed_project is not None:
+        validate_parsed_project_root(parsed_project, source_dir)
+    else:
+        parsed_project = parse_project(source_dir)
+
+    if not skip_syntax_errors:
+        ensure_strict_ok(parsed_project)
+
+    if discovery_bundle is None:
+        discovery_bundle = discover_flags_with_bundle(
+            source_dir,
+            parsed_project=parsed_project,
+            skip_syntax_errors=skip_syntax_errors,
+        )
+
+    parsed_files = parsed_project.parsed_files
     files = [file_name for file_name, _tree in parsed_files]
     functions = _index_functions(parsed_files)
 
     graph = nx.DiGraph()
     _add_files_and_functions(graph, parsed_files)
-    _add_flag_edges(graph, source_dir, skip_syntax_errors=skip_syntax_errors)
+    _add_flag_edges(
+        graph,
+        source_dir,
+        skip_syntax_errors=skip_syntax_errors,
+        discovery_bundle=discovery_bundle,
+    )
     module_scope_files = {
         attrs["file"]
         for _nid, attrs in graph.nodes(data=True)
@@ -218,15 +257,25 @@ def _add_files_and_functions(graph, parsed_files):
                     graph.add_edge(method_id, _file_id(file_name), relation="defined_in")
 
 
-def _add_flag_edges(graph, source_dir, skip_syntax_errors=False):
+def _add_flag_edges(
+    graph,
+    source_dir,
+    skip_syntax_errors=False,
+    *,
+    discovery_bundle: DiscoveryBundle | None = None,
+):
     """Connect each flag to the function that checks it."""
     seen = set()
     order = []
-    if skip_syntax_errors:
+    if discovery_bundle is not None:
+        usages = discovery_bundle.usages
+    elif skip_syntax_errors:
         from app.discovery.scanner import discover_flags_with_diagnostics
 
         usages, _diag = discover_flags_with_diagnostics(source_dir)
     else:
+        from app.discovery.scanner import discover_flags
+
         usages = discover_flags(source_dir)
     for usage in usages:
         if usage.flag_name not in seen:
@@ -489,10 +538,16 @@ def _module_to_file(module_name, known_files):
     return _parts_to_file(module_name.split("."), known_files)
 
 
-def collect_unsupported_constructs(source_dir):
+def collect_unsupported_constructs(
+    source_dir, *, parsed_project: ParsedProject | None = None
+):
     """Report Python constructs not modeled statically (inheritance, super, dynamic dispatch)."""
     source_dir = Path(source_dir)
-    parsed = _parse_python_files(source_dir, skip_syntax_errors=True)
+    if parsed_project is not None:
+        validate_parsed_project_root(parsed_project, source_dir)
+        parsed = parsed_project.parsed_files
+    else:
+        parsed = _parse_python_files(source_dir, skip_syntax_errors=True)
     constructs = []
     for file_name, tree in parsed:
         inherited = [

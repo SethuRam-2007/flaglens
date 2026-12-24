@@ -42,21 +42,157 @@ class DiscoveryDiagnostics:
     unreadable_files: list[dict[str, str]] = field(default_factory=list)
 
 
-def discover_flags_with_diagnostics(source_dir):
-    """Scan Python files under source_dir and return (usages, DiscoveryDiagnostics).
+@dataclass(frozen=True)
+class ParsedProject:
+    """Request-scoped AST cache and parse diagnostics for one source directory."""
 
-    Files with SyntaxError or filesystem read errors are recorded in diagnostics
-    instead of aborting discovery.
-    """
+    source_dir: Path
+    parsed_files: tuple[tuple[str, ast.Module], ...]
+    syntax_errors: tuple[dict[str, str], ...]
+    unreadable_files: tuple[dict[str, str], ...]
+    total_lines: int
+    total_py_bytes: int
+    strict_error: BaseException | None = None
+
+
+@dataclass(frozen=True)
+class DiscoveryBundle:
+    """Request-scoped discovery artifacts reused across graph and risk stages."""
+
+    parsed_project: ParsedProject
+    usages: tuple[FlagUsage, ...]
+    known_flags: frozenset[str]
+    flag_order: tuple[str, ...]
+    feature_registry: "FeatureRegistry"
+    waffle_bindings_by_file: dict[str, "WaffleBindings"]
+    feature_bindings_by_file: dict[str, "FileFeatureBindings"]
+    diagnostics: DiscoveryDiagnostics
+
+
+def validate_parsed_project_root(
+    parsed_project: ParsedProject, source_dir: str | Path
+) -> None:
+    """Verify that a cached ParsedProject matches the requested source directory."""
+    expected_root = Path(source_dir).resolve()
+    cached_root = parsed_project.source_dir.resolve()
+    if cached_root != expected_root:
+        raise ValueError(
+            f"ParsedProject root mismatch: expected {expected_root}, got {cached_root}"
+        )
+
+
+def ensure_strict_ok(parsed_project: ParsedProject) -> None:
+    """Re-raise the first strict parse or filesystem error recorded during parsing."""
+    if parsed_project.strict_error is not None:
+        raise parsed_project.strict_error
+
+
+def get_discovery_bundle(
+    diagnostics: DiscoveryDiagnostics | None,
+) -> DiscoveryBundle | None:
+    """Return the request-scoped DiscoveryBundle attached to diagnostics, if present."""
+    if diagnostics is None:
+        return None
+    bundle = getattr(diagnostics, "_discovery_bundle", None)
+    return bundle if isinstance(bundle, DiscoveryBundle) else None
+
+
+def parse_project(source_dir: str | Path) -> ParsedProject:
+    """Parse every safe Python file under source_dir once into a request-scoped cache."""
     source_dir = Path(source_dir)
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Folder not found: {source_dir}")
 
-    unreadable_files = []
-    parsed_files, syntax_errors, total_lines = _parse_python_files_safe(
-        source_dir,
-        unreadable_files=unreadable_files,
+    parsed: list[tuple[str, ast.Module]] = []
+    syntax_errors: list[dict[str, str]] = []
+    unreadable_files: list[dict[str, str]] = []
+    total_lines = 0
+    total_py_bytes = 0
+    strict_error: BaseException | None = None
+    resolved_root = source_dir.resolve()
+
+    for path in sorted(source_dir.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        if path.is_symlink() or not path.resolve().is_relative_to(resolved_root):
+            continue
+        file_name = path.relative_to(source_dir).as_posix()
+        if not path.is_file():
+            unreadable_files.append(
+                {
+                    "file_name": file_name,
+                    "message": "Not a regular readable file (directory or special entry).",
+                }
+            )
+            continue
+        try:
+            total_py_bytes += path.stat().st_size
+        except OSError:
+            pass
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (PermissionError, OSError, UnicodeDecodeError) as exc:
+            unreadable_files.append(
+                {
+                    "file_name": file_name,
+                    "message": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            if strict_error is None:
+                strict_error = exc
+            continue
+        total_lines += len(source.splitlines())
+        try:
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError as exc:
+            syntax_errors.append(
+                {
+                    "file_name": file_name,
+                    "message": f"SyntaxError at line {exc.lineno}: {exc.msg}",
+                }
+            )
+            if strict_error is None:
+                strict_exc = SyntaxError(f"Could not read {path}: {exc.msg}")
+                strict_exc.__cause__ = exc
+                strict_error = strict_exc
+            continue
+        parsed.append((file_name, tree))
+
+    return ParsedProject(
+        source_dir=source_dir,
+        parsed_files=tuple(parsed),
+        syntax_errors=tuple(syntax_errors),
+        unreadable_files=tuple(unreadable_files),
+        total_lines=total_lines,
+        total_py_bytes=total_py_bytes,
+        strict_error=strict_error,
     )
+
+
+def discover_flags_with_bundle(
+    source_dir: str | Path,
+    *,
+    parsed_project: ParsedProject | None = None,
+    skip_syntax_errors: bool = True,
+) -> DiscoveryBundle:
+    """Discover feature-flag checks and return reusable AST + binding artifacts."""
+    source_dir = Path(source_dir)
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"Folder not found: {source_dir}")
+
+    if parsed_project is None:
+        parsed_project = parse_project(source_dir)
+    else:
+        validate_parsed_project_root(parsed_project, source_dir)
+
+    if not skip_syntax_errors:
+        ensure_strict_ok(parsed_project)
+
+    parsed_files = parsed_project.parsed_files
+    syntax_errors = list(parsed_project.syntax_errors)
+    unreadable_files = list(parsed_project.unreadable_files)
+    total_lines = parsed_project.total_lines
+
     feature_registry = build_feature_registry(parsed_files)
     waffle_bindings_by_file = {
         file_name: collect_waffle_bindings(tree)
@@ -66,15 +202,16 @@ def discover_flags_with_diagnostics(source_dir):
         file_name: collect_file_feature_bindings(file_name, tree, feature_registry)
         for file_name, tree in parsed_files
     }
-    known_flags = _collect_flag_names(
+    known_flags_order = _collect_flag_names(
         parsed_files,
         feature_registry=feature_registry,
         waffle_bindings_by_file=waffle_bindings_by_file,
         feature_bindings_by_file=feature_bindings_by_file,
     )
+    known_flags = set(known_flags_order)
 
-    usages = []
-    unsupported_patterns = []
+    usages: list[FlagUsage] = []
+    unsupported_patterns: list[dict[str, Any]] = []
     for file_name, tree in parsed_files:
         waffle_bindings = waffle_bindings_by_file[file_name]
         feature_bindings = feature_bindings_by_file[file_name]
@@ -97,7 +234,7 @@ def discover_flags_with_diagnostics(source_dir):
             )
         )
 
-    definition_order = {name: index for index, name in enumerate(known_flags)}
+    definition_order = {name: index for index, name in enumerate(known_flags_order)}
     usages.sort(
         key=lambda usage: (
             definition_order.get(usage.flag_name, len(definition_order)),
@@ -107,7 +244,7 @@ def discover_flags_with_diagnostics(source_dir):
         )
     )
 
-    warnings = []
+    warnings: list[str] = []
     if unreadable_files:
         warnings.append(
             f"Skipped {len(unreadable_files)} unreadable Python path(s): "
@@ -138,49 +275,47 @@ def discover_flags_with_diagnostics(source_dir):
         total_lines=total_lines,
         unreadable_files=unreadable_files,
     )
-    return usages, diagnostics
+    bundle = DiscoveryBundle(
+        parsed_project=parsed_project,
+        usages=tuple(usages),
+        known_flags=frozenset(known_flags),
+        flag_order=tuple(known_flags_order),
+        feature_registry=feature_registry,
+        waffle_bindings_by_file=waffle_bindings_by_file,
+        feature_bindings_by_file=feature_bindings_by_file,
+        diagnostics=diagnostics,
+    )
+    object.__setattr__(diagnostics, "_discovery_bundle", bundle)
+    return bundle
 
 
-def discover_flags(source_dir):
+def discover_flags_with_diagnostics(source_dir, *, parsed_project=None):
+    """Scan Python files under source_dir and return (usages, DiscoveryDiagnostics).
+
+    Files with SyntaxError or filesystem read errors are recorded in diagnostics
+    instead of aborting discovery.
+    """
+    bundle = discover_flags_with_bundle(
+        source_dir,
+        parsed_project=parsed_project,
+        skip_syntax_errors=True,
+    )
+    return list(bundle.usages), bundle.diagnostics
+
+
+def discover_flags(source_dir, *, parsed_project=None):
     """Scan every Python file under source_dir and return flag checks.
 
     source_dir is a folder path, such as the sample_app directory.
     Results are ordered by where each flag was defined, then by file name.
     """
-    source_dir = Path(source_dir)
-    if not source_dir.is_dir():
-        raise FileNotFoundError(f"Folder not found: {source_dir}")
-
-    parsed_files = _parse_python_files(source_dir)
-    feature_registry = build_feature_registry(parsed_files)
-    waffle_bindings_by_file = {
-        file_name: collect_waffle_bindings(tree)
-        for file_name, tree in parsed_files
-    }
-    feature_bindings_by_file = {
-        file_name: collect_file_feature_bindings(file_name, tree, feature_registry)
-        for file_name, tree in parsed_files
-    }
-    known_flags = _collect_flag_names(
-        parsed_files,
-        feature_registry=feature_registry,
-        waffle_bindings_by_file=waffle_bindings_by_file,
-        feature_bindings_by_file=feature_bindings_by_file,
+    bundle = discover_flags_with_bundle(
+        source_dir,
+        parsed_project=parsed_project,
+        skip_syntax_errors=False,
     )
-
-    usages = []
-    for file_name, tree in parsed_files:
-        scanner = _FlagCheckVisitor(
-            file_name,
-            known_flags,
-            waffle_bindings=waffle_bindings_by_file[file_name],
-            feature_bindings=feature_bindings_by_file[file_name],
-            feature_registry=feature_registry,
-        )
-        scanner.visit(tree)
-        usages.extend(scanner.usages)
-
-    definition_order = {name: index for index, name in enumerate(known_flags)}
+    definition_order = {name: index for index, name in enumerate(bundle.flag_order)}
+    usages = list(bundle.usages)
     usages.sort(
         key=lambda usage: (
             definition_order.get(usage.flag_name, len(definition_order)),

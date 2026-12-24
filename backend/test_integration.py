@@ -5,16 +5,21 @@ From the flaglens folder:
     python backend/test_integration.py
 """
 
+import ast
+import io
 import shutil
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from app.api.main import create_app
 from auth_test_utils import TEST_AUTH_SECRET, authenticated_client
 from app.dependencies.analyzer import build_graph, save_graph
+from app.discovery import scanner as discovery_scanner
 from app.discovery.scanner import discover_flags
 from app.explainability.explainer import generate_explanations, save_explanations
 from app.risk.detector import detect_risks, save_risks
@@ -179,8 +184,118 @@ def check_fastapi_endpoints():
     return True
 
 
+def check_single_parse_ast_and_discovery_reuse():
+    """Verify full analysis parses each file once and never leaks state across projects."""
+    from app.dependencies import analyzer as dependencies_analyzer
+    from app.projects.manager import ProjectManager
+    from app.risk import detector as risk_detector
+    from flaglens_ci import EXIT_OK, run_ci_analysis
+
+    expected_sample_files = len(
+        [p for p in SAMPLE_APP.rglob("*.py") if "__pycache__" not in p.parts]
+    )
+    orig_parse = ast.parse
+    orig_bundle_fn = discovery_scanner.discover_flags_with_bundle
+
+    def run_counted(fn):
+        counts = {"ast_parse": 0, "discover_bundle": 0}
+
+        def counting_parse(*args, **kwargs):
+            counts["ast_parse"] += 1
+            return orig_parse(*args, **kwargs)
+
+        def counting_bundle(*args, **kwargs):
+            counts["discover_bundle"] += 1
+            return orig_bundle_fn(*args, **kwargs)
+
+        with (
+            patch.object(ast, "parse", side_effect=counting_parse),
+            patch.object(discovery_scanner, "discover_flags_with_bundle", side_effect=counting_bundle),
+            patch.object(dependencies_analyzer, "discover_flags_with_bundle", side_effect=counting_bundle),
+            patch.object(risk_detector, "discover_flags_with_bundle", side_effect=counting_bundle),
+        ):
+            result = fn()
+        return result, counts
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        pm_root = tmp / "pm_root"
+        shutil.copytree(SAMPLE_APP, pm_root / "sample_app")
+        pm = ProjectManager(
+            project_root=pm_root,
+            workspaces_root=tmp / "workspaces",
+        )
+        summary, counts = run_counted(lambda: pm.analyze_project("sample_app"))
+        assert summary["flags_discovered"] == 4
+        assert summary["evaluation"]["pairs_analyzed"] == 6
+        assert counts["ast_parse"] == expected_sample_files, (
+            f"Expected 1x ast.parse per file ({expected_sample_files}), got {counts}"
+        )
+        assert counts["discover_bundle"] == 1, f"Expected 1x discovery, got {counts}"
+
+        # Standalone APIs also parse each file only once internally
+        _g, g_counts = run_counted(lambda: build_graph(SAMPLE_APP))
+        assert g_counts["ast_parse"] == expected_sample_files, g_counts
+        assert g_counts["discover_bundle"] == 1, g_counts
+
+        _r, r_counts = run_counted(lambda: detect_risks(SAMPLE_APP))
+        assert r_counts["ast_parse"] == expected_sample_files, r_counts
+        assert r_counts["discover_bundle"] == 1, r_counts
+
+        (ci_code, ci_payload), ci_counts = run_counted(
+            lambda: run_ci_analysis(SAMPLE_APP, tmp / "ci_out", fail_on="none")
+        )
+        assert ci_code == EXIT_OK
+        assert ci_payload["summary"]["flags_detected"] == 4
+        assert ci_counts["ast_parse"] == expected_sample_files, ci_counts
+        assert ci_counts["discover_bundle"] == 1, ci_counts
+
+        # Cross-project isolation via API upload: second project must not leak sample_app state
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr(
+                "mini_app.py",
+                "FLAG_ISOLATION_X = 'FLAG_ISOLATION_X'\n"
+                "FLAG_ISOLATION_Y = 'FLAG_ISOLATION_Y'\n"
+                "def handler(ctx):\n"
+                "    if is_enabled(FLAG_ISOLATION_X):\n"
+                "        ctx['val'] = 1\n"
+                "    if is_enabled(FLAG_ISOLATION_Y):\n"
+                "        ctx['val'] = 2\n",
+            )
+        api_root = tmp / "api_root"
+        shutil.copytree(SAMPLE_APP, api_root / "sample_app")
+        app = create_app(
+            project_root=api_root,
+            auth_secret=TEST_AUTH_SECRET,
+        )
+        client = authenticated_client(app)
+        up = client.post(
+            "/projects/upload",
+            files={"file": ("mini.zip", zip_buf.getvalue(), "application/zip")},
+        )
+        assert up.status_code == 200, up.text
+        up_pid = up.json()["project_id"]
+
+        an_sample = client.post("/analyze", json={"project_id": "sample_app"})
+        assert an_sample.status_code == 200, an_sample.text
+        an_up = client.post("/analyze", json={"project_id": up_pid})
+        assert an_up.status_code == 200, an_up.text
+        flags_up = client.get("/flags", params={"project_id": up_pid}).json()["flags"]
+        assert flags_up == ["FLAG_ISOLATION_X", "FLAG_ISOLATION_Y"], flags_up
+        blocked_exec = client.post("/run-tests", params={"project_id": up_pid})
+        assert blocked_exec.status_code in {400, 403}, blocked_exec.text
+
+    print("single-parse AST & discovery reuse (manager, standalone, CI, isolation): PASSED.")
+    return True
+
+
 def main():
-    if check_pipeline_modules() and check_fastapi_endpoints():
+    if (
+        check_pipeline_modules()
+        and check_fastapi_endpoints()
+        and check_single_parse_ast_and_discovery_reuse()
+    ):
         return 0
     return 1
 

@@ -21,7 +21,11 @@ from app.dependencies.analyzer import (
     graph_to_dict,
     save_graph,
 )
-from app.discovery.scanner import discover_flags_with_diagnostics
+from app.discovery.scanner import (
+    discover_flags_with_diagnostics,
+    get_discovery_bundle,
+    parse_project,
+)
 from app.explainability.explainer import generate_explanations, save_explanations
 from app.projects.archive import ArchiveValidationError, extract_python_archive
 from app.projects.jobs import (
@@ -493,9 +497,20 @@ class ProjectManager:
                 self._save_metadata(workspace_dir, running_meta)
 
             usages, diagnostics = discover_flags_with_diagnostics(source_dir)
-            unsupported_constructs = collect_unsupported_constructs(source_dir)
+            bundle = get_discovery_bundle(diagnostics)
+            parsed_project = (
+                bundle.parsed_project if bundle is not None else parse_project(source_dir)
+            )
+            unsupported_constructs = collect_unsupported_constructs(
+                source_dir, parsed_project=parsed_project
+            )
 
-            graph = build_graph(source_dir, skip_syntax_errors=is_uploaded)
+            graph = build_graph(
+                source_dir,
+                skip_syntax_errors=is_uploaded,
+                parsed_project=parsed_project,
+                discovery_bundle=bundle,
+            )
             graph_path = save_graph(graph, data_dir / "graph.json")
 
             combined_warnings = list(diagnostics.warnings)
@@ -518,6 +533,9 @@ class ProjectManager:
                 skip_syntax_errors=is_uploaded,
                 warnings=combined_warnings,
                 limitations=limitations,
+                parsed_project=parsed_project,
+                discovery_bundle=bundle,
+                precomputed_graph=graph,
             )
             risks_path = save_risks(risk_report, data_dir / "risks.json")
 
@@ -552,11 +570,7 @@ class ProjectManager:
             )
 
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            py_bytes = sum(
-                p.stat().st_size
-                for p in source_dir.rglob("*.py")
-                if "__pycache__" not in p.parts
-            )
+            py_bytes = parsed_project.total_py_bytes
             evaluation = {
                 "project_id": pid,
                 "source_type": "uploaded" if is_uploaded else "sample",

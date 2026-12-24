@@ -170,11 +170,102 @@ def check_unreadable_python_files_skipped_with_warning() -> bool:
     return True
 
 
+def check_parsed_project_reuse_and_strict_mode():
+    """Verify single-parse context strict/safe behavior and root validation."""
+    from app.dependencies.analyzer import build_graph, collect_unsupported_constructs
+    from app.discovery.scanner import (
+        discover_flags,
+        discover_flags_with_bundle,
+        discover_flags_with_diagnostics,
+        parse_project,
+        validate_parsed_project_root,
+    )
+    from app.risk.detector import detect_risks
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = Path(tmpdir)
+        proj_a = base / "proj_a"
+        proj_b = base / "proj_b"
+        proj_a.mkdir()
+        proj_b.mkdir()
+
+        (proj_a / "valid.py").write_text(
+            "FLAG_A = 'FLAG_A'\n"
+            "FLAG_B = 'FLAG_B'\n"
+            "def apply(state):\n"
+            "    if is_enabled(FLAG_A):\n"
+            "        state['x'] = 1\n"
+            "    if is_enabled(FLAG_B):\n"
+            "        state['x'] = 2\n",
+            encoding="utf-8",
+        )
+        (proj_a / "broken.py").write_text("def oops(:\n    pass\n", encoding="utf-8")
+        (proj_b / "other.py").write_text(
+            "FLAG_OTHER = 'FLAG_OTHER'\n"
+            "def f():\n    return is_enabled(FLAG_OTHER)\n",
+            encoding="utf-8",
+        )
+
+        parsed_a = parse_project(proj_a)
+        assert len(parsed_a.parsed_files) == 1
+        assert len(parsed_a.syntax_errors) == 1
+        assert parsed_a.strict_error is not None
+
+        # Strict callers fail when parsed_project recorded a SyntaxError
+        for fn in (
+            lambda: discover_flags(proj_a, parsed_project=parsed_a),
+            lambda: build_graph(proj_a, skip_syntax_errors=False, parsed_project=parsed_a),
+            lambda: detect_risks(proj_a, skip_syntax_errors=False, parsed_project=parsed_a),
+        ):
+            try:
+                fn()
+                print("FAIL: expected SyntaxError in strict mode with cached ParsedProject")
+                return False
+            except SyntaxError:
+                pass
+
+        # Safe callers reuse parsed_a without error
+        bundle_a = discover_flags_with_bundle(proj_a, parsed_project=parsed_a, skip_syntax_errors=True)
+        usages_a, diag_a = discover_flags_with_diagnostics(proj_a, parsed_project=parsed_a)
+        assert len(usages_a) == len(bundle_a.usages) == 2
+        assert len(diag_a.syntax_errors) == 1
+        constructs_a = collect_unsupported_constructs(proj_a, parsed_project=parsed_a)
+        assert isinstance(constructs_a, list)
+        graph_a = build_graph(
+            proj_a, skip_syntax_errors=True, parsed_project=parsed_a, discovery_bundle=bundle_a
+        )
+        report_a = detect_risks(
+            proj_a,
+            skip_syntax_errors=True,
+            parsed_project=parsed_a,
+            discovery_bundle=bundle_a,
+            precomputed_graph=graph_a,
+        )
+        assert report_a.total_pairs_analyzed == 1
+
+        # Cross-project root mismatch must be rejected immediately
+        for bad_call in (
+            lambda: validate_parsed_project_root(parsed_a, proj_b),
+            lambda: build_graph(proj_b, skip_syntax_errors=True, parsed_project=parsed_a),
+            lambda: detect_risks(proj_b, skip_syntax_errors=True, discovery_bundle=bundle_a),
+        ):
+            try:
+                bad_call()
+                print("FAIL: expected ValueError on ParsedProject root mismatch")
+                return False
+            except ValueError:
+                pass
+
+    print("parsed project strict/safe reuse & root containment checks: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     ignore_ok = check_comments_and_strings_are_ignored()
     file_access_ok = check_unreadable_python_files_skipped_with_warning()
-    if sample_ok and ignore_ok and file_access_ok:
+    reuse_ok = check_parsed_project_reuse_and_strict_mode()
+    if sample_ok and ignore_ok and file_access_ok and reuse_ok:
         return 0
     return 1
 

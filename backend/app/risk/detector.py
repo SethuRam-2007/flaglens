@@ -20,16 +20,22 @@ from app.dependencies.analyzer import (
     build_graph,
 )
 from app.discovery.scanner import (
+    DiscoveryBundle,
     FeatureRegistry,
     FileFeatureBindings,
+    ParsedProject,
     WaffleBindings,
     build_feature_registry,
     collect_file_feature_bindings,
     collect_waffle_bindings,
     discover_flags,
+    discover_flags_with_bundle,
+    ensure_strict_ok,
     extract_project_has_feature_flag,
     extract_request_feature_flag,
     extract_waffle_flag,
+    parse_project,
+    validate_parsed_project_root,
 )
 from app.risk.models import RiskEvidence, RiskInteraction, RiskReport
 
@@ -140,22 +146,59 @@ def detect_risks(
     skip_syntax_errors: bool = False,
     warnings: list[str] | None = None,
     limitations: list[str] | None = None,
+    *,
+    parsed_project: ParsedProject | None = None,
+    discovery_bundle: DiscoveryBundle | None = None,
+    precomputed_graph: nx.DiGraph | None = None,
 ) -> RiskReport:
     """Analyze all feature-flag pairs and return a structured RiskReport."""
     source_dir = Path(source_dir)
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Folder not found: {source_dir}")
 
+    if discovery_bundle is not None:
+        validate_parsed_project_root(discovery_bundle.parsed_project, source_dir)
+        if parsed_project is None:
+            parsed_project = discovery_bundle.parsed_project
+        else:
+            validate_parsed_project_root(parsed_project, source_dir)
+    elif parsed_project is not None:
+        validate_parsed_project_root(parsed_project, source_dir)
+    else:
+        parsed_project = parse_project(source_dir)
+
+    if not skip_syntax_errors:
+        ensure_strict_ok(parsed_project)
+
+    if discovery_bundle is None:
+        discovery_bundle = discover_flags_with_bundle(
+            source_dir,
+            parsed_project=parsed_project,
+            skip_syntax_errors=skip_syntax_errors,
+        )
+
     graph, source_graph_label = _load_or_build_graph(
-        source_dir, graph_path, skip_syntax_errors=skip_syntax_errors
+        source_dir,
+        graph_path,
+        skip_syntax_errors=skip_syntax_errors,
+        parsed_project=parsed_project,
+        discovery_bundle=discovery_bundle,
+        precomputed_graph=precomputed_graph,
     )
-    parsed_files = _parse_python_files(source_dir, skip_syntax_errors=skip_syntax_errors)
+    parsed_files = parsed_project.parsed_files
     known_flags, flag_order = _extract_flags(
-        source_dir, graph, skip_syntax_errors=skip_syntax_errors
+        source_dir,
+        graph,
+        skip_syntax_errors=skip_syntax_errors,
+        discovery_bundle=discovery_bundle,
     )
     flag_aliases_by_file = _collect_flag_aliases(parsed_files, known_flags)
     function_facts = _analyze_functions(
-        parsed_files, graph, known_flags, flag_aliases_by_file
+        parsed_files,
+        graph,
+        known_flags,
+        flag_aliases_by_file,
+        discovery_bundle=discovery_bundle,
     )
 
     flag_direct_fns, flag_reachable_fns = _compute_flag_reachability(
@@ -311,13 +354,28 @@ def _load_or_build_graph(
     source_dir: Path,
     graph_path: str | Path | None,
     skip_syntax_errors: bool = False,
+    *,
+    parsed_project: ParsedProject | None = None,
+    discovery_bundle: DiscoveryBundle | None = None,
+    precomputed_graph: nx.DiGraph | None = None,
 ) -> tuple[nx.DiGraph, str]:
+    if precomputed_graph is not None:
+        if graph_path is not None:
+            resolved = Path(graph_path)
+            if resolved.is_file():
+                return precomputed_graph, resolved.as_posix()
+        return precomputed_graph, "in-memory"
     if graph_path is not None:
         resolved = Path(graph_path)
         if resolved.is_file():
             payload = json.loads(resolved.read_text(encoding="utf-8"))
             return _graph_from_dict(payload), resolved.as_posix()
-    graph = build_graph(source_dir, skip_syntax_errors=skip_syntax_errors)
+    graph = build_graph(
+        source_dir,
+        skip_syntax_errors=skip_syntax_errors,
+        parsed_project=parsed_project,
+        discovery_bundle=discovery_bundle,
+    )
     return graph, "in-memory"
 
 
@@ -359,11 +417,17 @@ def _parse_python_files(
 
 
 def _extract_flags(
-    source_dir: Path, graph: nx.DiGraph, skip_syntax_errors: bool = False
+    source_dir: Path,
+    graph: nx.DiGraph,
+    skip_syntax_errors: bool = False,
+    *,
+    discovery_bundle: DiscoveryBundle | None = None,
 ) -> tuple[set[str], list[str]]:
     order: list[str] = []
     seen: set[str] = set()
-    if skip_syntax_errors:
+    if discovery_bundle is not None:
+        usages = discovery_bundle.usages
+    elif skip_syntax_errors:
         from app.discovery.scanner import discover_flags_with_diagnostics
 
         usages, _diag = discover_flags_with_diagnostics(source_dir)
@@ -479,10 +543,12 @@ def _index_graph_shared_variables(graph: nx.DiGraph) -> dict[str, set[str]]:
 
 
 def _analyze_functions(
-    parsed_files: list[tuple[str, ast.Module]],
+    parsed_files: list[tuple[str, ast.Module]] | tuple[tuple[str, ast.Module], ...],
     graph: nx.DiGraph,
     known_flags: set[str],
     flag_aliases_by_file: dict[str, dict[str, str]],
+    *,
+    discovery_bundle: DiscoveryBundle | None = None,
 ) -> dict[str, _FunctionFacts]:
     module_names_by_file = {
         file_name: _module_level_names(tree) for file_name, tree in parsed_files
@@ -497,12 +563,26 @@ def _analyze_functions(
             call_targets_by_fn.setdefault(source, {})[callee_label] = target
             call_target_ids_by_fn.setdefault(source, set()).add(target)
 
-    feature_registry = build_feature_registry(parsed_files)
+    feature_registry = (
+        discovery_bundle.feature_registry
+        if discovery_bundle is not None
+        else build_feature_registry(parsed_files)
+    )
     facts: dict[str, _FunctionFacts] = {}
     for file_name, tree in parsed_files:
         aliases = flag_aliases_by_file.get(file_name, {})
-        waffle_bindings = collect_waffle_bindings(tree)
-        feature_bindings = collect_file_feature_bindings(file_name, tree, feature_registry)
+        waffle_bindings = (
+            discovery_bundle.waffle_bindings_by_file[file_name]
+            if discovery_bundle is not None
+            and file_name in discovery_bundle.waffle_bindings_by_file
+            else collect_waffle_bindings(tree)
+        )
+        feature_bindings = (
+            discovery_bundle.feature_bindings_by_file[file_name]
+            if discovery_bundle is not None
+            and file_name in discovery_bundle.feature_bindings_by_file
+            else collect_file_feature_bindings(file_name, tree, feature_registry)
+        )
         module_names = module_names_by_file.get(file_name, set())
         class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
         module_aliases = _module_aliases(tree, file_name, known_files)

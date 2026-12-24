@@ -34,7 +34,10 @@ from app.dependencies.analyzer import (  # noqa: E402
     collect_unsupported_constructs,
     save_graph,
 )
-from app.discovery.scanner import discover_flags_with_diagnostics  # noqa: E402
+from app.discovery.scanner import (  # noqa: E402
+    discover_flags_with_diagnostics,
+    get_discovery_bundle,
+)
 from app.explainability.explainer import generate_explanations  # noqa: E402
 from app.risk.detector import (  # noqa: E402
     DEFAULT_RISK_LIMITATIONS,
@@ -176,9 +179,18 @@ def run_ci_analysis(
     with tempfile.TemporaryDirectory() as tmpdir:
         scratch_dir = Path(tmpdir)
         usages, diagnostics = discover_flags_with_diagnostics(resolved_project)
-        unsupported_constructs = collect_unsupported_constructs(resolved_project)
+        bundle = get_discovery_bundle(diagnostics)
+        parsed_project = bundle.parsed_project if bundle is not None else None
+        unsupported_constructs = collect_unsupported_constructs(
+            resolved_project, parsed_project=parsed_project
+        )
 
-        graph = build_graph(resolved_project, skip_syntax_errors=True)
+        graph = build_graph(
+            resolved_project,
+            skip_syntax_errors=True,
+            parsed_project=parsed_project,
+            discovery_bundle=bundle,
+        )
         graph_path = save_graph(graph, scratch_dir / "graph.json")
 
         limitations = list(DEFAULT_RISK_LIMITATIONS) + [
@@ -192,6 +204,9 @@ def run_ci_analysis(
             skip_syntax_errors=True,
             warnings=list(diagnostics.warnings),
             limitations=limitations,
+            parsed_project=parsed_project,
+            discovery_bundle=bundle,
+            precomputed_graph=graph,
         )
         risks_path = save_risks(risk_report, scratch_dir / "risks.json")
         explanations_report = generate_explanations(
