@@ -319,9 +319,11 @@ def check_docker_container_if_available() -> bool:
         return False
 
     tag = "flaglens-backend:test-v8"
+    cname_unconf = "flaglens-v8-smoke-unconf"
     cname = "flaglens-v8-smoke"
+    port_unconf = _free_port()
     port = _free_port()
-    subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False)
+    subprocess.run(["docker", "rm", "-f", cname_unconf, cname], capture_output=True, check=False)
     try:
         build = subprocess.run(
             ["docker", "build", "-t", tag, "."],
@@ -332,6 +334,48 @@ def check_docker_container_if_available() -> bool:
         )
         assert build.returncode == 0, build.stderr
 
+        # 1. Verify fail-closed 503 when FLAGLENS_AUTH_SECRET is not configured
+        run_unconf = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                cname_unconf,
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "-p",
+                f"127.0.0.1:{port_unconf}:8000",
+                tag,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run_unconf.returncode == 0, run_unconf.stderr
+
+        deadline = time.time() + 20.0
+        unconf_healthy = False
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port_unconf}/health", timeout=2) as resp:
+                    if resp.status == 200:
+                        unconf_healthy = True
+                        break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+                time.sleep(0.5)
+        assert unconf_healthy, "Unconfigured Docker container /health did not respond HTTP 200"
+
+        req_unconf = urllib.request.Request(f"http://127.0.0.1:{port_unconf}/analyze", method="POST")
+        try:
+            urllib.request.urlopen(req_unconf, timeout=10)
+            raise AssertionError("Expected HTTP 503 when FLAGLENS_AUTH_SECRET is unset")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 503, f"Expected HTTP 503 when unconfigured, got {exc.code}"
+        subprocess.run(["docker", "rm", "-f", cname_unconf], capture_output=True, check=False)
+
+        # 2. Verify authenticated smoke flow with temporary generated FLAGLENS_AUTH_SECRET
+        temp_secret = secrets.token_hex(32)
         run = subprocess.run(
             [
                 "docker",
@@ -341,6 +385,8 @@ def check_docker_container_if_available() -> bool:
                 cname,
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges:true",
+                "-e",
+                f"FLAGLENS_AUTH_SECRET={temp_secret}",
                 "-p",
                 f"127.0.0.1:{port}:8000",
                 tag,
@@ -369,14 +415,46 @@ def check_docker_container_if_available() -> bool:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/docs", timeout=5) as resp:
             assert resp.status == 200
 
-        req_an = urllib.request.Request(f"http://127.0.0.1:{port}/analyze", method="POST")
+        req_unauth = urllib.request.Request(f"http://127.0.0.1:{port}/analyze", method="POST")
+        try:
+            urllib.request.urlopen(req_unauth, timeout=10)
+            raise AssertionError("Expected HTTP 401 for unauthenticated /analyze")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401, f"Expected HTTP 401 when unauthenticated, got {exc.code}"
+
+        reg_payload = json.dumps(
+            {
+                "username": f"smoke_{secrets.token_hex(4)}",
+                "password": f"Smoke_{secrets.token_urlsafe(12)}",
+            }
+        ).encode("utf-8")
+        req_reg = urllib.request.Request(
+            f"http://127.0.0.1:{port}/auth/register",
+            data=reg_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_reg, timeout=10) as resp:
+            assert resp.status == 201
+            token = json.loads(resp.read().decode("utf-8"))["access_token"]
+
+        req_an = urllib.request.Request(
+            f"http://127.0.0.1:{port}/analyze",
+            headers={"Authorization": f"Bearer {token}"},
+            method="POST",
+        )
         with urllib.request.urlopen(req_an, timeout=15) as resp:
             assert resp.status == 200
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body.get("flags_discovered") == 4
 
-        print("docker container check: PASSED (real Docker image build + non-root /health + /docs + /analyze).")
+        print(
+            "docker container check: PASSED "
+            "(fail-closed 503 unconfigured + unauthenticated 401 + non-root /health /docs /auth/register /analyze)."
+        )
         return True
     finally:
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False)
+        subprocess.run(["docker", "rm", "-f", cname_unconf, cname], capture_output=True, check=False)
         subprocess.run(["docker", "rmi", "-f", tag], capture_output=True, check=False)
 
 
