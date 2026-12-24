@@ -127,8 +127,31 @@ def _build_explanation_item(
     evidence_list = list(risk.get("evidence", []))
 
     prec_evs = [item for item in evidence_list if item.get("signal_type") == "CONDITIONAL_PRECEDENCE"]
+    multi_ctx = risk.get("multi_flag_context") or {}
+    multi_guard_evs = [item for item in evidence_list if item.get("signal_type") == "MULTI_FLAG_GUARD"]
     sentences: list[str] = []
-    if shared_symbols:
+    if multi_ctx.get("requires_third_flag"):
+        extra_map = multi_ctx.get("additional_required_flags") or {}
+        extra_text = ", ".join(f"{k}={v}" for k, v in sorted(extra_map.items()))
+        sentences.append(
+            f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+            f"(score {risk_score}/100) because the observed condition is conditional on a third flag "
+            f"({extra_text}); {flag_a} and {flag_b} alone are not sufficient to trigger it."
+        )
+    elif multi_ctx.get("condition_logic") == "UNCERTAIN" or multi_ctx.get("uncertain_conditions"):
+        if shared_symbols:
+            sym_text = ", ".join(shared_symbols)
+            sentences.append(
+                f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                f"(score {risk_score}/100) because they interact through the shared variable {sym_text}, "
+                "subject to uncertain mixed boolean conditions."
+            )
+        else:
+            sentences.append(
+                f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                f"(heuristic score {risk_score}/100) with unsupported or uncertain boolean conditions."
+            )
+    elif shared_symbols:
         sym_text = ", ".join(shared_symbols)
         sentences.append(
             f"{flag_a} and {flag_b} were classified as {risk_level} risk "
@@ -145,6 +168,35 @@ def _build_explanation_item(
             f"{flag_a} and {flag_b} were classified as {risk_level} risk "
             f"(score {risk_score}/100) with no conflicting shared state detected."
         )
+
+    if multi_ctx.get("condition_logic") == "OR":
+        sentences.append(
+            "Observed flag conditions use OR logic, so either participating flag can independently satisfy the branch."
+        )
+    if multi_ctx.get("requires_third_flag"):
+        req_clauses = multi_ctx.get("required_conditions") or []
+        logic = multi_ctx.get("condition_logic") or "AND"
+        if req_clauses:
+            clause_strs = [
+                " AND ".join(f"{k}={v}" for k, v in sorted(clause.items()))
+                for clause in req_clauses
+            ]
+            sentences.append(
+                f"Multi-flag condition ({logic}): {' OR '.join(clause_strs)}."
+            )
+        pos_g = multi_ctx.get("positive_guards") or []
+        neg_g = multi_ctx.get("negative_guards") or []
+        if pos_g or neg_g:
+            guard_parts = [f"positive({', '.join(pos_g)})"] if pos_g else []
+            if neg_g:
+                guard_parts.append(f"negative({', '.join(neg_g)})")
+            sentences.append(f"Inferred guard polarities: {'; '.join(guard_parts)}.")
+    for note in multi_ctx.get("uncertain_conditions") or []:
+        sentences.append(f"Uncertain condition: {note}")
+    for mg in multi_guard_evs:
+        msg = mg.get("summary") or ""
+        if msg and msg not in sentences:
+            sentences.append(msg)
 
     highlights: list[str] = []
     for ev in evidence_list:

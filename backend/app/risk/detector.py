@@ -65,6 +65,11 @@ class _SymbolEvent:
     controlling_flag: str | None = None
     is_defensive_check: bool = False
     guarded_by: tuple[str, ...] = ()
+    condition_clauses: tuple[BranchContext, ...] = ()
+    condition_logic: str = ""
+    positive_guard_symbols: tuple[str, ...] = ()
+    negative_guard_symbols: tuple[str, ...] = ()
+    uncertain_conditions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -94,6 +99,11 @@ class _ExceptionEvent:
     flag_state: bool | None
     guard_symbols: tuple[str, ...]
     branch_context: BranchContext = ()
+    condition_clauses: tuple[BranchContext, ...] = ()
+    condition_logic: str = ""
+    positive_guard_symbols: tuple[str, ...] = ()
+    negative_guard_symbols: tuple[str, ...] = ()
+    uncertain_conditions: tuple[str, ...] = ()
 
     @property
     def label(self) -> str:
@@ -239,6 +249,7 @@ def detect_risks(
         else {}
     )
     shared_var_index = _index_graph_shared_variables(graph)
+    pos_guard_flag_map, neg_guard_flag_map = _index_symbol_flag_guards(function_facts)
     # Scoped strictly to this read-only graph traversal inside detect_risks.
     descendants_cache: dict[str, frozenset[str]] = {}
 
@@ -265,6 +276,8 @@ def detect_risks(
             descendants_cache=descendants_cache,
             async_dispatch_info=async_dispatch_map.get((flag_a, flag_b))
             or async_dispatch_map.get((flag_b, flag_a)),
+            pos_guard_flag_map=pos_guard_flag_map,
+            neg_guard_flag_map=neg_guard_flag_map,
         )
         interactions.append(interaction)
 
@@ -288,6 +301,7 @@ def detect_risks(
                     reachable_exceptions=item.reachable_exceptions,
                     evidence=item.evidence,
                     recommended_test_focus=item.recommended_test_focus,
+                    multi_flag_context=item.multi_flag_context,
                 )
             )
             priority += 1
@@ -968,6 +982,11 @@ class _FunctionBodyAnalyzer:
         self._local_read_uses: dict[str, list[tuple[int, BranchContext, BranchContext, bool]]] = {}
         self._processed_elif_ids: set[int] = set()
         self._event_seq: int = 0
+        self._active_clauses: tuple[BranchContext, ...] = ((),)
+        self._active_logic: str = ""
+        self._active_pos_path: tuple[str, ...] = ()
+        self._active_neg_path: tuple[str, ...] = ()
+        self._active_uncertain: tuple[str, ...] = ()
         self.call_order: list[tuple[int, str]] = []
         self.call_events: list[_CallEvent] = []
         self.async_call_events: list[_CallEvent] = []
@@ -1021,18 +1040,57 @@ class _FunctionBodyAnalyzer:
         branch_path: BranchContext,
         guards: list[tuple[str, ...]],
         pos_guards: frozenset[str],
+        active_clauses: tuple[BranchContext, ...] | None = None,
+        condition_logic: str = "",
+        pos_path_guards: tuple[str, ...] = (),
+        neg_path_guards: tuple[str, ...] = (),
+        uncertain_notes: tuple[str, ...] = (),
     ) -> None:
         current_ctx = branch_ctx
         current_path = branch_path
         current_pos_guards = pos_guards
+        current_clauses = active_clauses if active_clauses is not None else ((branch_ctx,) if branch_ctx else ((),))
+        current_logic = condition_logic or (
+            "OR" if len(current_clauses) > 1 else ("AND" if len(current_ctx) >= 2 else ("SINGLE" if current_ctx else ""))
+        )
+        current_pos_path = pos_path_guards
+        current_neg_path = neg_path_guards
+        current_uncertain = uncertain_notes
+
+        def _sync_active_state() -> None:
+            self._active_clauses = current_clauses
+            self._active_logic = current_logic
+            self._active_pos_path = current_pos_path
+            self._active_neg_path = current_neg_path
+            self._active_uncertain = current_uncertain
+
+        _sync_active_state()
         for stmt in statements:
+            _sync_active_state()
             if isinstance(stmt, ast.If):
+                parsed_clauses, is_uncertain_test = self._parse_bool_flag_expr(stmt.test)
                 flag_conds = self._extract_flag_conditions(stmt.test)
-                if flag_conds:
-                    if id(stmt) not in self._processed_elif_ids:
+                next_uncertain = current_uncertain
+                if is_uncertain_test:
+                    next_uncertain = tuple(
+                        dict.fromkeys(
+                            [
+                                *current_uncertain,
+                                f"{self.file_name}:{self.function_name}:{stmt.lineno}: Mixed OR/negated condition combines flag checks with non-flag expressions.",
+                            ]
+                        )
+                    )
+                if parsed_clauses:
+                    if flag_conds and id(stmt) not in self._processed_elif_ids:
                         self._record_if_elif_precedence(stmt)
-                    body_ctx = _merge_branch_context(current_ctx, flag_conds)
-                    body_path = _merge_branch_path(current_path, flag_conds)
+                    body_clauses = _and_dnf(current_clauses, parsed_clauses)
+                    body_ctx = body_clauses[0] if len(body_clauses) == 1 else current_ctx
+                    body_path = (
+                        _merge_branch_path(current_path, flag_conds)
+                        if flag_conds
+                        else body_ctx
+                    )
+                    body_logic = _classify_clauses_logic(body_clauses, current_logic, next_uncertain)
                     non_flag_guard_syms = self._extract_guard_symbols(
                         stmt.test, skip_flag_calls=True
                     )
@@ -1041,10 +1099,17 @@ class _FunctionBodyAnalyzer:
                         if not _contains_raise(stmt.orelse)
                         else ()
                     )
+                    raw_pos_cond = self._extract_positive_guard_symbols(stmt.test, skip_flag_calls=True)
+                    raw_neg_cond = self._extract_body_negative_guard_symbols(stmt.test, skip_flag_calls=True)
                     if non_flag_guard_syms:
+                        self._active_clauses = body_clauses
+                        self._active_logic = body_logic
+                        self._active_pos_path = tuple(dict.fromkeys([*current_pos_path, *raw_pos_cond]))
+                        self._active_neg_path = tuple(dict.fromkeys([*current_neg_path, *raw_neg_cond]))
+                        self._active_uncertain = next_uncertain
                         self._scan_expr(
                             stmt.test,
-                            body_ctx if body_ctx is not None else current_ctx,
+                            body_ctx,
                             branch_path=body_path if body_path is not None else current_path,
                             pos_guards=current_pos_guards,
                             defensive_syms=set(pos_cond_syms),
@@ -1052,31 +1117,53 @@ class _FunctionBodyAnalyzer:
                         )
                     body_guards = guards + ([non_flag_guard_syms] if non_flag_guard_syms else [])
                     body_pos_guards = current_pos_guards | set(pos_cond_syms)
-                    if body_ctx is not None and body_path is not None:
+                    body_pos_path = tuple(dict.fromkeys([*current_pos_path, *raw_pos_cond]))
+                    body_neg_path = tuple(dict.fromkeys([*current_neg_path, *raw_neg_cond]))
+                    if body_clauses and body_path is not None:
                         self._walk_block(
                             stmt.body,
                             body_ctx,
                             body_path,
                             body_guards,
                             body_pos_guards,
+                            active_clauses=body_clauses,
+                            condition_logic=body_logic,
+                            pos_path_guards=body_pos_path,
+                            neg_path_guards=body_neg_path,
+                            uncertain_notes=next_uncertain,
                         )
+                        _sync_active_state()
 
-                    if len(flag_conds) == 1 and not non_flag_guard_syms:
-                        f_name, f_state = flag_conds[0]
-                        else_ctx = _merge_branch_context(current_ctx, [(f_name, not f_state)])
-                        else_path = _merge_branch_path(current_path, [(f_name, not f_state)])
+                    negated_test_clauses = _negate_dnf(parsed_clauses) if not non_flag_guard_syms else ()
+                    if negated_test_clauses:
+                        else_clauses = _and_dnf(current_clauses, negated_test_clauses)
+                        else_ctx = else_clauses[0] if len(else_clauses) == 1 else current_ctx
+                        else_path = (
+                            _merge_branch_path(current_path, [(flag_conds[0][0], not flag_conds[0][1])])
+                            if len(flag_conds) == 1 and len(else_clauses) == 1
+                            else else_ctx
+                        )
+                        else_logic = _classify_clauses_logic(else_clauses, current_logic, next_uncertain)
                         if stmt.orelse:
-                            if else_ctx is not None and else_path is not None:
+                            if else_clauses and else_path is not None:
                                 self._walk_block(
                                     stmt.orelse,
                                     else_ctx,
                                     else_path,
                                     guards,
                                     current_pos_guards,
+                                    active_clauses=else_clauses,
+                                    condition_logic=else_logic,
+                                    pos_path_guards=current_pos_path,
+                                    neg_path_guards=current_neg_path,
+                                    uncertain_notes=next_uncertain,
                                 )
-                        elif _always_exits(stmt.body) and else_ctx is not None and else_path is not None:
+                                _sync_active_state()
+                        elif _always_exits(stmt.body) and else_clauses and else_path is not None:
+                            current_clauses = else_clauses
                             current_ctx = else_ctx
                             current_path = else_path
+                            current_logic = else_logic
                     elif stmt.orelse:
                         self._walk_block(
                             stmt.orelse,
@@ -1084,7 +1171,13 @@ class _FunctionBodyAnalyzer:
                             current_path,
                             guards,
                             current_pos_guards,
+                            active_clauses=current_clauses,
+                            condition_logic=current_logic,
+                            pos_path_guards=current_pos_path,
+                            neg_path_guards=current_neg_path,
+                            uncertain_notes=next_uncertain,
                         )
+                        _sync_active_state()
                     continue
 
                 guard_syms = self._extract_guard_symbols(stmt.test)
@@ -1093,12 +1186,15 @@ class _FunctionBodyAnalyzer:
                     if not _contains_raise(stmt.orelse)
                     else ()
                 )
+                raw_pos_cond = self._extract_positive_guard_symbols(stmt.test)
+                raw_neg_cond = self._extract_body_negative_guard_symbols(stmt.test)
                 neg_early_syms = (
                     self._extract_negative_guard_symbols(stmt.test)
                     if _always_exits(stmt.body) and not _contains_raise(stmt.body) and not stmt.orelse
                     else ()
                 )
                 defensive_syms = set(pos_cond_syms) | set(neg_early_syms)
+                self._active_uncertain = next_uncertain
                 self._scan_expr(
                     stmt.test,
                     current_ctx,
@@ -1108,16 +1204,44 @@ class _FunctionBodyAnalyzer:
                 )
                 next_guards = guards + ([guard_syms] if guard_syms else [])
                 body_pos_guards = current_pos_guards | set(pos_cond_syms)
-                self._walk_block(stmt.body, current_ctx, current_path, next_guards, body_pos_guards)
+                body_pos_path = tuple(dict.fromkeys([*current_pos_path, *raw_pos_cond]))
+                body_neg_path = tuple(dict.fromkeys([*current_neg_path, *raw_neg_cond]))
+                self._walk_block(
+                    stmt.body,
+                    current_ctx,
+                    current_path,
+                    next_guards,
+                    body_pos_guards,
+                    active_clauses=current_clauses,
+                    condition_logic="UNCERTAIN" if next_uncertain else current_logic,
+                    pos_path_guards=body_pos_path,
+                    neg_path_guards=body_neg_path,
+                    uncertain_notes=next_uncertain,
+                )
+                _sync_active_state()
                 if stmt.orelse:
+                    else_pos_path = tuple(dict.fromkeys([*current_pos_path, *raw_neg_cond]))
+                    else_neg_path = tuple(dict.fromkeys([*current_neg_path, *raw_pos_cond]))
                     self._walk_block(
-                        stmt.orelse, current_ctx, current_path, next_guards, current_pos_guards
+                        stmt.orelse,
+                        current_ctx,
+                        current_path,
+                        next_guards,
+                        current_pos_guards,
+                        active_clauses=current_clauses,
+                        condition_logic="UNCERTAIN" if next_uncertain else current_logic,
+                        pos_path_guards=else_pos_path,
+                        neg_path_guards=else_neg_path,
+                        uncertain_notes=next_uncertain,
                     )
+                    _sync_active_state()
                 elif neg_early_syms:
                     current_pos_guards = current_pos_guards | set(neg_early_syms)
+                    current_pos_path = tuple(dict.fromkeys([*current_pos_path, *neg_early_syms]))
                 continue
 
             if isinstance(stmt, ast.Raise):
+                _sync_active_state()
                 self._record_raise(stmt, current_ctx, guards)
                 if stmt.exc is not None:
                     self._scan_expr(
@@ -1141,18 +1265,52 @@ class _FunctionBodyAnalyzer:
                 self._scan_expr(
                     stmt.iter, current_ctx, branch_path=current_path, pos_guards=current_pos_guards
                 )
-                self._walk_block(stmt.body, current_ctx, current_path, guards, current_pos_guards)
+                self._walk_block(
+                    stmt.body,
+                    current_ctx,
+                    current_path,
+                    guards,
+                    current_pos_guards,
+                    active_clauses=current_clauses,
+                    condition_logic=current_logic,
+                    pos_path_guards=current_pos_path,
+                    neg_path_guards=current_neg_path,
+                    uncertain_notes=current_uncertain,
+                )
+                _sync_active_state()
                 if stmt.orelse:
                     self._walk_block(
-                        stmt.orelse, current_ctx, current_path, guards, current_pos_guards
+                        stmt.orelse,
+                        current_ctx,
+                        current_path,
+                        guards,
+                        current_pos_guards,
+                        active_clauses=current_clauses,
+                        condition_logic=current_logic,
+                        pos_path_guards=current_pos_path,
+                        neg_path_guards=current_neg_path,
+                        uncertain_notes=current_uncertain,
                     )
+                    _sync_active_state()
                 continue
 
             if isinstance(stmt, ast.While):
                 self._scan_expr(
                     stmt.test, current_ctx, branch_path=current_path, pos_guards=current_pos_guards
                 )
-                self._walk_block(stmt.body, current_ctx, current_path, guards, current_pos_guards)
+                self._walk_block(
+                    stmt.body,
+                    current_ctx,
+                    current_path,
+                    guards,
+                    current_pos_guards,
+                    active_clauses=current_clauses,
+                    condition_logic=current_logic,
+                    pos_path_guards=current_pos_path,
+                    neg_path_guards=current_neg_path,
+                    uncertain_notes=current_uncertain,
+                )
+                _sync_active_state()
                 continue
 
             if isinstance(stmt, ast.With):
@@ -1163,19 +1321,72 @@ class _FunctionBodyAnalyzer:
                         branch_path=current_path,
                         pos_guards=current_pos_guards,
                     )
-                self._walk_block(stmt.body, current_ctx, current_path, guards, current_pos_guards)
+                self._walk_block(
+                    stmt.body,
+                    current_ctx,
+                    current_path,
+                    guards,
+                    current_pos_guards,
+                    active_clauses=current_clauses,
+                    condition_logic=current_logic,
+                    pos_path_guards=current_pos_path,
+                    neg_path_guards=current_neg_path,
+                    uncertain_notes=current_uncertain,
+                )
+                _sync_active_state()
                 continue
 
             if isinstance(stmt, ast.Try):
-                self._walk_block(stmt.body, current_ctx, current_path, guards, current_pos_guards)
+                self._walk_block(
+                    stmt.body,
+                    current_ctx,
+                    current_path,
+                    guards,
+                    current_pos_guards,
+                    active_clauses=current_clauses,
+                    condition_logic=current_logic,
+                    pos_path_guards=current_pos_path,
+                    neg_path_guards=current_neg_path,
+                    uncertain_notes=current_uncertain,
+                )
                 for handler in stmt.handlers:
                     self._walk_block(
-                        handler.body, current_ctx, current_path, guards, current_pos_guards
+                        handler.body,
+                        current_ctx,
+                        current_path,
+                        guards,
+                        current_pos_guards,
+                        active_clauses=current_clauses,
+                        condition_logic=current_logic,
+                        pos_path_guards=current_pos_path,
+                        neg_path_guards=current_neg_path,
+                        uncertain_notes=current_uncertain,
                     )
-                self._walk_block(stmt.orelse, current_ctx, current_path, guards, current_pos_guards)
                 self._walk_block(
-                    stmt.finalbody, current_ctx, current_path, guards, current_pos_guards
+                    stmt.orelse,
+                    current_ctx,
+                    current_path,
+                    guards,
+                    current_pos_guards,
+                    active_clauses=current_clauses,
+                    condition_logic=current_logic,
+                    pos_path_guards=current_pos_path,
+                    neg_path_guards=current_neg_path,
+                    uncertain_notes=current_uncertain,
                 )
+                self._walk_block(
+                    stmt.finalbody,
+                    current_ctx,
+                    current_path,
+                    guards,
+                    current_pos_guards,
+                    active_clauses=current_clauses,
+                    condition_logic=current_logic,
+                    pos_path_guards=current_pos_path,
+                    neg_path_guards=current_neg_path,
+                    uncertain_notes=current_uncertain,
+                )
+                _sync_active_state()
                 continue
 
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -1444,23 +1655,35 @@ class _FunctionBodyAnalyzer:
                 target_id = self._resolve_call_target(sub.func)
                 if target_id:
                     self.call_order.append((sub.lineno, target_id))
-                    self.call_events.append(
-                        _CallEvent(
-                            line_number=sub.lineno,
-                            callee_id=target_id,
-                            branch_context=branch_ctx,
-                        )
+                    active_cs = (
+                        self._active_clauses
+                        if len(self._active_clauses) > 1
+                        else (branch_ctx,)
                     )
+                    for clause_ctx in active_cs:
+                        self.call_events.append(
+                            _CallEvent(
+                                line_number=sub.lineno,
+                                callee_id=target_id,
+                                branch_context=clause_ctx,
+                            )
+                        )
                 else:
                     async_target_id = self._resolve_async_target(sub.func)
                     if async_target_id:
-                        self.async_call_events.append(
-                            _CallEvent(
-                                line_number=sub.lineno,
-                                callee_id=async_target_id,
-                                branch_context=branch_ctx,
-                            )
+                        active_cs = (
+                            self._active_clauses
+                            if len(self._active_clauses) > 1
+                            else (branch_ctx,)
                         )
+                        for clause_ctx in active_cs:
+                            self.async_call_events.append(
+                                _CallEvent(
+                                    line_number=sub.lineno,
+                                    callee_id=async_target_id,
+                                    branch_context=clause_ctx,
+                                )
+                            )
                 if (
                     isinstance(sub.func, ast.Attribute)
                     and sub.func.attr == "get"
@@ -1617,6 +1840,11 @@ class _FunctionBodyAnalyzer:
                         branch_context=ctx,
                         event_id=merged_event_id,
                         controlling_flag=controlling,
+                        condition_clauses=(ctx,) if ctx else ((),),
+                        condition_logic=anchor.condition_logic,
+                        positive_guard_symbols=anchor.positive_guard_symbols,
+                        negative_guard_symbols=anchor.negative_guard_symbols,
+                        uncertain_conditions=anchor.uncertain_conditions,
                     )
                 )
 
@@ -1637,23 +1865,41 @@ class _FunctionBodyAnalyzer:
         guarded_by: tuple[str, ...] = (),
     ) -> None:
         self._event_seq += 1
-        flag_name, flag_state = _primary_flag_pair(branch_ctx)
-        effective_path = branch_path or branch_ctx
-        self.symbol_events.append(
-            _SymbolEvent(
-                symbol=symbol,
-                mode=mode,
-                line_number=line_number,
-                flag_name=flag_name,
-                flag_state=flag_state,
-                value_kind=value_kind,
-                branch_context=branch_ctx,
-                event_id=f"{self.function_id}#{self._event_seq}",
-                controlling_flag=_controlling_flag_from_path(effective_path),
-                is_defensive_check=is_defensive_check,
-                guarded_by=guarded_by,
-            )
+        physical_event_id = f"{self.function_id}#{self._event_seq}"
+        active_clauses = (
+            self._active_clauses
+            if len(self._active_clauses) > 1
+            else ((branch_ctx,) if branch_ctx else ((),))
         )
+        logic = self._active_logic or (
+            "OR"
+            if len(active_clauses) > 1
+            else ("AND" if len(branch_ctx) >= 2 else ("SINGLE" if branch_ctx else ""))
+        )
+        for clause in active_clauses:
+            eff_ctx = clause
+            flag_name, flag_state = _primary_flag_pair(eff_ctx)
+            effective_path = branch_path if len(active_clauses) == 1 and branch_path else eff_ctx
+            self.symbol_events.append(
+                _SymbolEvent(
+                    symbol=symbol,
+                    mode=mode,
+                    line_number=line_number,
+                    flag_name=flag_name,
+                    flag_state=flag_state,
+                    value_kind=value_kind,
+                    branch_context=eff_ctx,
+                    event_id=physical_event_id,
+                    controlling_flag=_controlling_flag_from_path(effective_path),
+                    is_defensive_check=is_defensive_check,
+                    guarded_by=guarded_by,
+                    condition_clauses=active_clauses,
+                    condition_logic=logic,
+                    positive_guard_symbols=self._active_pos_path,
+                    negative_guard_symbols=self._active_neg_path,
+                    uncertain_conditions=self._active_uncertain,
+                )
+            )
 
     def _record_raise(
         self,
@@ -1681,6 +1927,16 @@ class _FunctionBodyAnalyzer:
         guard_symbols = tuple(
             dict.fromkeys(sym for group in guards for sym in group)
         )
+        active_clauses = (
+            self._active_clauses
+            if len(self._active_clauses) > 1
+            else ((branch_ctx,) if branch_ctx else ((),))
+        )
+        logic = self._active_logic or (
+            "OR"
+            if len(active_clauses) > 1
+            else ("AND" if len(branch_ctx) >= 2 else ("SINGLE" if branch_ctx else ""))
+        )
         flag_name, flag_state = _primary_flag_pair(branch_ctx)
         self.exception_events.append(
             _ExceptionEvent(
@@ -1691,8 +1947,73 @@ class _FunctionBodyAnalyzer:
                 flag_state=flag_state,
                 guard_symbols=guard_symbols,
                 branch_context=branch_ctx,
+                condition_clauses=active_clauses,
+                condition_logic=logic,
+                positive_guard_symbols=self._active_pos_path,
+                negative_guard_symbols=self._active_neg_path,
+                uncertain_conditions=self._active_uncertain,
             )
         )
+
+    def _contains_flag_call(self, expr: ast.AST) -> bool:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Call) and self._extract_flag_condition(sub) is not None:
+                return True
+        return False
+
+    def _parse_bool_flag_expr(
+        self, test: ast.expr
+    ) -> tuple[tuple[BranchContext, ...] | None, bool]:
+        single = self._extract_flag_condition(test)
+        if single is not None:
+            return ((single,),), False
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            sub_clauses, sub_unc = self._parse_bool_flag_expr(test.operand)
+            if sub_clauses is not None and not sub_unc:
+                negated = _negate_dnf(sub_clauses)
+                return (negated if negated else None), False
+            if sub_unc or self._contains_flag_call(test.operand):
+                return None, True
+            return None, False
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            acc: tuple[BranchContext, ...] = ((),)
+            found = False
+            uncertain = False
+            for value in test.values:
+                sub_clauses, sub_unc = self._parse_bool_flag_expr(value)
+                if sub_unc:
+                    uncertain = True
+                if sub_clauses is not None:
+                    found = True
+                    acc = _and_dnf(acc, sub_clauses)
+            if not found:
+                return None, uncertain
+            return (acc if acc else None), uncertain
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+            has_any_flag = False
+            all_resolved = True
+            uncertain = False
+            merged: list[BranchContext] = []
+            for value in test.values:
+                sub_clauses, sub_unc = self._parse_bool_flag_expr(value)
+                if sub_unc:
+                    uncertain = True
+                    has_any_flag = True
+                if sub_clauses is not None:
+                    has_any_flag = True
+                    for c in sub_clauses:
+                        if c not in merged:
+                            merged.append(c)
+                else:
+                    all_resolved = False
+                    if self._contains_flag_call(value):
+                        has_any_flag = True
+            if not has_any_flag:
+                return None, False
+            if all_resolved and not uncertain and merged:
+                return tuple(merged), False
+            return None, True
+        return None, False
 
     def _extract_flag_conditions(self, test: ast.expr) -> list[tuple[str, bool]]:
         single = self._extract_flag_condition(test)
@@ -1958,6 +2279,20 @@ class _FunctionBodyAnalyzer:
             if isinstance(op, ast.In):
                 return _string_constant(left)
         return None
+
+    def _extract_body_negative_guard_symbols(
+        self, test: ast.expr, skip_flag_calls: bool = False
+    ) -> tuple[str, ...]:
+        """Extract symbols checked missing/None for an `if not x:` body (supports `and`)."""
+        symbols: list[str] = []
+        clauses = list(test.values) if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) else [test]
+        for clause in clauses:
+            if skip_flag_calls and self._extract_flag_condition(clause) is not None:
+                continue
+            sym = self._symbol_from_negative_clause(clause)
+            if sym:
+                symbols.append(sym)
+        return tuple(dict.fromkeys(symbols))
 
     def _extract_negative_guard_symbols(self, test: ast.expr) -> tuple[str, ...]:
         """Extract symbols checked missing/None (used for early-return without raise)."""
@@ -2270,6 +2605,50 @@ def _merge_branch_context(
     return tuple(sorted(mapping.items()))
 
 
+def _and_dnf(
+    left: tuple[BranchContext, ...], right: tuple[BranchContext, ...]
+) -> tuple[BranchContext, ...]:
+    merged: list[BranchContext] = []
+    for cl in left:
+        for cr in right:
+            combined = _merge_branch_context(cl, list(cr))
+            if combined is not None and combined not in merged:
+                merged.append(combined)
+    return tuple(merged)
+
+
+def _negate_dnf(clauses: tuple[BranchContext, ...]) -> tuple[BranchContext, ...]:
+    """Negate a DNF flag expression into normalized DNF."""
+    if not clauses:
+        return ()
+    # De Morgan across OR: NOT (C1 OR C2 ...) == (NOT C1) AND (NOT C2) ...
+    acc: tuple[BranchContext, ...] = ((),)
+    for clause in clauses:
+        if not clause:
+            return ()
+        clause_neg = tuple(((flag, not state),) for flag, state in clause)
+        acc = _and_dnf(acc, clause_neg)
+        if not acc:
+            return ()
+    return acc
+
+
+def _classify_clauses_logic(
+    clauses: tuple[BranchContext, ...],
+    parent_logic: str = "",
+    uncertain: tuple[str, ...] = (),
+) -> str:
+    if uncertain:
+        return "UNCERTAIN"
+    if len(clauses) > 1:
+        return "OR"
+    if clauses and len(clauses[0]) >= 2:
+        return "AND"
+    if clauses and clauses[0]:
+        return parent_logic if parent_logic in {"OR", "UNCERTAIN"} else "SINGLE"
+    return parent_logic
+
+
 def _simplify_branch_contexts(ctxs: list[BranchContext]) -> list[BranchContext]:
     """Collapse complementary (F=True, F=False) branch pairs via Boolean resolution."""
     unique: list[BranchContext] = list(dict.fromkeys(ctxs))
@@ -2341,6 +2720,94 @@ def _string_constant(node: ast.AST | None) -> str | None:
     return None
 
 
+def _index_symbol_flag_guards(
+    function_facts: dict[str, _FunctionFacts],
+) -> tuple[dict[str, tuple[str, bool]], dict[str, tuple[str, bool]]]:
+    """Infer conservative positive (`if sym:`) and negative (`if not sym:`) symbol-to-flag dependencies."""
+    writes_by_symbol: dict[str, list[_SymbolEvent]] = {}
+    for facts in function_facts.values():
+        for ev in facts.symbol_events:
+            if ev.mode == "WRITE":
+                writes_by_symbol.setdefault(ev.symbol, []).append(ev)
+
+    pos_map: dict[str, tuple[str, bool]] = {}
+    neg_map: dict[str, tuple[str, bool]] = {}
+    for sym, writes in writes_by_symbol.items():
+        has_uncond_non_none = any(
+            not ev.branch_context and ev.value_kind == "non_none" for ev in writes
+        )
+        if has_uncond_non_none:
+            continue
+        single_writes = [ev for ev in writes if len(ev.branch_context) == 1]
+        true_flags = {
+            ev.branch_context[0][0]
+            for ev in single_writes
+            if ev.branch_context[0][1] is True and ev.value_kind == "non_none"
+        }
+        false_flags = {
+            ev.branch_context[0][0]
+            for ev in single_writes
+            if ev.branch_context[0][1] is False and ev.value_kind == "non_none"
+        }
+        other_writes = [ev for ev in writes if len(ev.branch_context) > 1 and ev.value_kind == "non_none"]
+        if other_writes:
+            continue
+        # `if sym:` can hold only when a unique flag writes non-None on True and none writes it on False
+        if len(true_flags) == 1 and not false_flags:
+            pos_map[sym] = (next(iter(true_flags)), True)
+        # `if not sym:` can hold only when a unique flag sets non-None on False and omits it on True
+        if len(false_flags) == 1 and not true_flags:
+            neg_map[sym] = (next(iter(false_flags)), True)
+    return pos_map, neg_map
+
+
+def _resolve_event_flag_clauses(
+    ev: _SymbolEvent | _ExceptionEvent,
+    pos_guard_flag_map: dict[str, tuple[str, bool]],
+    neg_guard_flag_map: dict[str, tuple[str, bool]],
+) -> tuple[BranchContext, ...]:
+    """Return effective DNF flag clauses combining AST branch context and verified symbol guards."""
+    clauses = (
+        ev.condition_clauses
+        if ev.condition_clauses
+        else ((ev.branch_context,) if ev.branch_context else ((),))
+    )
+    additions: list[tuple[str, bool]] = []
+    for sym in ev.positive_guard_symbols:
+        mapped = pos_guard_flag_map.get(sym)
+        if mapped is not None and mapped not in additions:
+            additions.append(mapped)
+    for sym in ev.negative_guard_symbols:
+        mapped = neg_guard_flag_map.get(sym)
+        if mapped is not None and mapped not in additions:
+            additions.append(mapped)
+    if not additions:
+        return clauses
+    return _and_dnf(clauses, (tuple(sorted(additions)),))
+
+
+def _compatible_clauses_for_pair(
+    clauses: tuple[BranchContext, ...],
+    expected_pair: dict[str, bool],
+) -> tuple[list[BranchContext], list[BranchContext]]:
+    """Split clauses compatible with expected_pair into (pairwise_only, requires_extra_flag)."""
+    pairwise_only: list[BranchContext] = []
+    requires_extra: list[BranchContext] = []
+    pair_keys = set(expected_pair.keys())
+    for clause in clauses:
+        mapping = dict(clause)
+        if any(mapping.get(k) is (not v) for k, v in expected_pair.items()):
+            continue
+        extras = {f: st for f, st in mapping.items() if f not in pair_keys and st is True}
+        # Preserve negative explicit third-flag requirements inside conjunctive multi-flag guards
+        neg_extras = {f: st for f, st in mapping.items() if f not in pair_keys and st is False}
+        if extras or (neg_extras and len(clause) >= 3):
+            requires_extra.append(clause)
+        else:
+            pairwise_only.append(clause)
+    return pairwise_only, requires_extra
+
+
 def _evaluate_pair(
     flag_a: str,
     flag_b: str,
@@ -2353,6 +2820,8 @@ def _evaluate_pair(
     unresolved_scopes: set[str] | None = None,
     descendants_cache: dict[str, frozenset[str]] | None = None,
     async_dispatch_info: _AsyncDispatchInfo | None = None,
+    pos_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
+    neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
 ) -> RiskInteraction:
     pair_flags = [flag_a, flag_b]
     pair_id = "+".join(sorted(pair_flags))
@@ -2495,7 +2964,14 @@ def _evaluate_pair(
             recommended_test_focus=None,
         )
 
+    pos_guard_flag_map = pos_guard_flag_map or {}
+    neg_guard_flag_map = neg_guard_flag_map or {}
+
     # 2. Shared State & Variables (max 35)
+    third_flag_observations: list[dict[str, Any]] = []
+    uncertain_observations: list[str] = []
+    or_logic_seen = False
+
     s_state, shared_symbols, state_evidences = _evaluate_shared_variables(
         flag_a=flag_a,
         flag_b=flag_b,
@@ -2507,6 +2983,9 @@ def _evaluate_pair(
         graph=graph,
         next_evidence_id=next_evidence_id,
         unresolved_scopes=unresolved_scopes,
+        pos_guard_flag_map=pos_guard_flag_map,
+        neg_guard_flag_map=neg_guard_flag_map,
+        third_flag_observations=third_flag_observations,
     )
     evidence.extend(state_evidences)
 
@@ -2542,6 +3021,22 @@ def _evaluate_pair(
     if unresolved_scopes is not None:
         unresolved_scopes.update(fn_id for fn_id in same_fn_flags if fn_id not in function_facts)
     if resolved_same_fn:
+        # Collect multi-flag logic / uncertain notes inside shared function facts
+        for fn_id in resolved_same_fn:
+            facts = function_facts.get(fn_id)
+            if not facts:
+                continue
+            for ev in facts.symbol_events:
+                if ev.condition_logic == "OR":
+                    or_logic_seen = True
+                if ev.uncertain_conditions:
+                    uncertain_observations.extend(ev.uncertain_conditions)
+            for exc in facts.exception_events:
+                if exc.condition_logic == "OR":
+                    or_logic_seen = True
+                if exc.uncertain_conditions:
+                    uncertain_observations.extend(exc.uncertain_conditions)
+
         s_cond += 10
         anchor_same_fn_id = resolved_same_fn[0]
         fn_facts = function_facts[anchor_same_fn_id]
@@ -2649,8 +3144,98 @@ def _evaluate_pair(
         s_state=s_state,
         function_facts=function_facts,
         next_evidence_id=next_evidence_id,
+        pos_guard_flag_map=pos_guard_flag_map,
+        neg_guard_flag_map=neg_guard_flag_map,
+        third_flag_observations=third_flag_observations,
+        uncertain_observations=uncertain_observations,
     )
     evidence.extend(exc_evidences)
+
+    # Also detect OR-branch / uncertain notes across reachable facts
+    for fn_id in sorted(reach_a | reach_b):
+        facts = function_facts.get(fn_id)
+        if not facts:
+            continue
+        for ev in facts.symbol_events:
+            if ev.condition_logic == "OR" and (flag_a in dict(ev.branch_context) or flag_b in dict(ev.branch_context)):
+                or_logic_seen = True
+            if ev.uncertain_conditions:
+                uncertain_observations.extend(ev.uncertain_conditions)
+        for exc in facts.exception_events:
+            if exc.condition_logic == "OR" and any(flag_a in dict(c) or flag_b in dict(c) for c in exc.condition_clauses):
+                or_logic_seen = True
+            if exc.uncertain_conditions:
+                uncertain_observations.extend(exc.uncertain_conditions)
+
+    multi_flag_context: dict[str, Any] | None = None
+    dedup_uncertain = tuple(dict.fromkeys(uncertain_observations))
+    relevant_third_obs = [
+        obs
+        for obs in third_flag_observations
+        if any(
+            flag_a in clause and flag_b in clause
+            for clause in obs.get("required_conditions", [])
+        )
+    ]
+    if relevant_third_obs and s_state == 0 and s_exc == 0:
+        relevant_third_obs.sort(
+            key=lambda obs: (
+                0 if obs.get("target") not in {"shared state read", "read operation", "write operation"} else 1,
+                -max((len(c) for c in obs.get("required_conditions", [])), default=0),
+                obs.get("line_number") or 0,
+            )
+        )
+        first_obs = relevant_third_obs[0]
+        extra_flags_map = dict(first_obs["additional_required_flags"])
+        extra_desc = ", ".join(f"{k}={v}" for k, v in sorted(extra_flags_map.items()))
+        multi_flag_context = {
+            "interaction_scope": "conditional_third_flag",
+            "requires_third_flag": True,
+            "condition_logic": first_obs["condition_logic"],
+            "required_conditions": first_obs["required_conditions"],
+            "additional_required_flags": extra_flags_map,
+            "positive_guards": first_obs["positive_guards"],
+            "negative_guards": first_obs["negative_guards"],
+            "uncertain_conditions": list(dedup_uncertain),
+            "summary": (
+                f"{flag_a} and {flag_b} alone are not sufficient; reaching {first_obs['target']} "
+                f"additionally requires {extra_desc}."
+            ),
+        }
+        evidence.append(
+            RiskEvidence(
+                evidence_id=next_evidence_id(),
+                signal_type="MULTI_FLAG_GUARD",
+                severity="LOW",
+                points=0,
+                file_path=first_obs["file_path"],
+                function_name=first_obs["function_name"],
+                line_number=first_obs["line_number"],
+                symbol=first_obs.get("symbol"),
+                involved_flags=sorted(first_obs["required_conditions"][0].keys())
+                if first_obs["required_conditions"]
+                else pair_flags,
+                graph_path=[f"flag:{flag_a}", first_obs["fn_id"], f"flag:{flag_b}"],
+                summary=multi_flag_context["summary"],
+                details=dict(multi_flag_context),
+            )
+        )
+    elif dedup_uncertain or or_logic_seen:
+        multi_flag_context = {
+            "interaction_scope": "uncertain_condition" if dedup_uncertain else "pairwise_or",
+            "requires_third_flag": False,
+            "condition_logic": "UNCERTAIN" if dedup_uncertain else "OR",
+            "required_conditions": [],
+            "additional_required_flags": {},
+            "positive_guards": [],
+            "negative_guards": [],
+            "uncertain_conditions": list(dedup_uncertain),
+            "summary": (
+                "Static analysis observed mixed boolean/non-flag OR condition uncertainty."
+                if dedup_uncertain
+                else "Observed flag conditions allow alternative execution via OR branches."
+            ),
+        }
 
     risk_score = min(100, s_func + s_state + s_cond + s_exc)
     risk_level = _classify_risk_level(risk_score)
@@ -2715,6 +3300,7 @@ def _evaluate_pair(
         reachable_exceptions=reachable_exceptions,
         evidence=evidence,
         recommended_test_focus=test_focus,
+        multi_flag_context=multi_flag_context,
     )
 
 
@@ -2791,6 +3377,9 @@ def _evaluate_shared_variables(
     graph: nx.DiGraph,
     next_evidence_id: Any,
     unresolved_scopes: set[str] | None = None,
+    pos_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
+    neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
+    third_flag_observations: list[dict[str, Any]] | None = None,
 ) -> tuple[int, list[str], list[RiskEvidence]]:
     all_direct_fns = {fn_id for fns in flag_direct_fns.values() for fn_id in fns}
     graph_symbols = {
@@ -2829,7 +3418,14 @@ def _evaluate_shared_variables(
             continue
 
         classification = _classify_symbol_conflict(
-            flag_a, flag_b, events_a, events_b
+            flag_a,
+            flag_b,
+            events_a,
+            events_b,
+            pos_guard_flag_map=pos_guard_flag_map,
+            neg_guard_flag_map=neg_guard_flag_map,
+            function_facts=function_facts,
+            third_flag_observations=third_flag_observations,
         )
         if classification is None:
             continue
@@ -2911,13 +3507,91 @@ def _event_compatible_with_both_enabled(
     return True
 
 
+def _record_third_flag_obs(
+    target_obs: list[dict[str, Any]] | None,
+    fn_id: str,
+    anchor_event: _SymbolEvent | _ExceptionEvent,
+    target_label: str,
+    symbol: str | None,
+    extra_clauses: list[BranchContext],
+    pair_flags: set[str],
+    function_facts: dict[str, _FunctionFacts] | None,
+) -> None:
+    if target_obs is None or not extra_clauses:
+        return
+    facts = function_facts.get(fn_id) if function_facts else None
+    rep = extra_clauses[0]
+    additional = {f: st for f, st in rep if f not in pair_flags}
+    logic = getattr(anchor_event, "condition_logic", "") or (
+        "OR" if len(extra_clauses) > 1 else "AND"
+    )
+    if logic == "SINGLE":
+        logic = "AND"
+    target_obs.append(
+        {
+            "fn_id": fn_id,
+            "file_path": facts.file_name if facts else "",
+            "function_name": facts.function_name if facts else fn_id,
+            "line_number": anchor_event.line_number,
+            "symbol": symbol,
+            "target": target_label,
+            "condition_logic": logic,
+            "required_conditions": [dict(c) for c in extra_clauses],
+            "additional_required_flags": additional,
+            "positive_guards": list(getattr(anchor_event, "positive_guard_symbols", ())),
+            "negative_guards": list(getattr(anchor_event, "negative_guard_symbols", ())),
+        }
+    )
+
+
+def _filter_pair_sufficient_events(
+    events: list[tuple[str, _SymbolEvent]],
+    expected_pair: dict[str, bool],
+    pos_guard_flag_map: dict[str, tuple[str, bool]],
+    neg_guard_flag_map: dict[str, tuple[str, bool]],
+    third_flag_observations: list[dict[str, Any]] | None = None,
+    function_facts: dict[str, _FunctionFacts] | None = None,
+    target_label: str = "state access",
+) -> list[tuple[str, _SymbolEvent]]:
+    """Split events into pairwise-reachable vs blocked by a required 3rd flag."""
+    sufficient: list[tuple[str, _SymbolEvent]] = []
+    pair_keys = set(expected_pair.keys())
+    for fn, ev in events:
+        if not ev.branch_context and not ev.positive_guard_symbols and not ev.negative_guard_symbols:
+            sufficient.append((fn, ev))
+            continue
+        clauses = _resolve_event_flag_clauses(ev, pos_guard_flag_map, neg_guard_flag_map)
+        pw_clauses, extra_clauses = _compatible_clauses_for_pair(clauses, expected_pair)
+        if extra_clauses and not pw_clauses:
+            _record_third_flag_obs(
+                third_flag_observations,
+                fn,
+                ev,
+                target_label=target_label,
+                symbol=ev.symbol,
+                extra_clauses=extra_clauses,
+                pair_flags=pair_keys,
+                function_facts=function_facts,
+            )
+            continue
+        sufficient.append((fn, ev))
+    return sufficient
+
+
 def _classify_symbol_conflict(
     flag_a: str,
     flag_b: str,
     events_a: list[tuple[str, _SymbolEvent]],
     events_b: list[tuple[str, _SymbolEvent]],
+    pos_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
+    neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
+    function_facts: dict[str, _FunctionFacts] | None = None,
+    third_flag_observations: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int, str, str, _SymbolEvent, str] | None:
     """Detect whether a shared symbol varies across flag branches and conflicts."""
+    pos_guard_flag_map = pos_guard_flag_map or {}
+    neg_guard_flag_map = neg_guard_flag_map or {}
+
     # Check both directions for CONDITIONAL_OMIT -> READ
     for f_prod, evs_prod, f_cons, evs_cons in (
         (flag_a, events_a, flag_b, events_b),
@@ -2937,7 +3611,7 @@ def _classify_symbol_conflict(
             and e.value_kind == "non_none"
             and _event_compatible_with_both_enabled(e, f_prod, f_cons, required_state=True)
         ]
-        cons_reads = [
+        raw_cons_reads = [
             (fn, e)
             for fn, e in evs_cons
             if e.mode == "READ"
@@ -2948,6 +3622,15 @@ def _classify_symbol_conflict(
             )
             and any(e.event_id != fw.event_id for _ffn, fw in false_writes)
         ]
+        cons_reads = _filter_pair_sufficient_events(
+            raw_cons_reads,
+            {f_prod: True, f_cons: True},
+            pos_guard_flag_map,
+            neg_guard_flag_map,
+            third_flag_observations=third_flag_observations,
+            function_facts=function_facts,
+            target_label="shared state read",
+        )
         unsafe_cons_reads = [
             (fn, e)
             for fn, e in cons_reads
@@ -2968,16 +3651,34 @@ def _classify_symbol_conflict(
             )
 
     # Check flag-dependent WRITE_WRITE (ignore identical physical AST write shared under nested conditions)
-    true_writes_a = [
+    raw_writes_a = [
         (fn, e)
         for fn, e in events_a
         if e.mode == "WRITE" and _event_compatible_with_both_enabled(e, flag_a, flag_b, True)
     ]
-    true_writes_b = [
+    raw_writes_b = [
         (fn, e)
         for fn, e in events_b
         if e.mode == "WRITE" and _event_compatible_with_both_enabled(e, flag_b, flag_a, True)
     ]
+    true_writes_a = _filter_pair_sufficient_events(
+        raw_writes_a,
+        {flag_a: True, flag_b: True},
+        pos_guard_flag_map,
+        neg_guard_flag_map,
+        third_flag_observations=third_flag_observations,
+        function_facts=function_facts,
+        target_label="write operation",
+    )
+    true_writes_b = _filter_pair_sufficient_events(
+        raw_writes_b,
+        {flag_a: True, flag_b: True},
+        pos_guard_flag_map,
+        neg_guard_flag_map,
+        third_flag_observations=third_flag_observations,
+        function_facts=function_facts,
+        target_label="write operation",
+    )
     distinct_write_pairs = [
         (fn_a, ea, fn_b, eb)
         for fn_a, ea in true_writes_a
@@ -3005,11 +3706,19 @@ def _classify_symbol_conflict(
             for fn, e in w_evs
             if e.mode == "WRITE" and _event_compatible_with_both_enabled(e, f_writer, f_reader, True)
         ]
-        cond_reads = [
-            (fn, e)
-            for fn, e in r_evs
-            if e.mode == "READ" and _event_compatible_with_both_enabled(e, f_reader, f_writer, True)
-        ]
+        cond_reads = _filter_pair_sufficient_events(
+            [
+                (fn, e)
+                for fn, e in r_evs
+                if e.mode == "READ" and _event_compatible_with_both_enabled(e, f_reader, f_writer, True)
+            ],
+            {f_writer: True, f_reader: True},
+            pos_guard_flag_map,
+            neg_guard_flag_map,
+            third_flag_observations=third_flag_observations,
+            function_facts=function_facts,
+            target_label="read operation",
+        )
         # Exclude intra-block self-pairs where both write and read belong exclusively to one inner flag branch
         distinct_cond_wr = [
             (fn_w, ew, fn_r, er)
@@ -3027,11 +3736,15 @@ def _classify_symbol_conflict(
         only_nulling_writes = bool(distinct_cond_wr) and all(
             ew.value_kind == "none" for _fnw, ew, _fnr, _er in distinct_cond_wr
         )
+        writer_also_sets_none = any(
+            e.mode == "WRITE" and e.value_kind == "none" and dict(e.branch_context).get(f_writer) is False
+            for _fn, e in w_evs
+        )
         all_reads_guarded = bool(distinct_cond_wr) and all(
             (er.is_defensive_check or er.symbol in er.guarded_by)
             for _fnw, _ew, _fnr, er in distinct_cond_wr
         )
-        if distinct_cond_wr and not (only_nulling_writes and all_reads_guarded):
+        if distinct_cond_wr and not ((only_nulling_writes or writer_also_sets_none) and all_reads_guarded):
             fn_id, anchor, _, _ = distinct_cond_wr[0]
             return (
                 "WRITE_READ",
@@ -3077,11 +3790,18 @@ def _evaluate_exception_paths(
     s_state: int,
     function_facts: dict[str, _FunctionFacts],
     next_evidence_id: Any,
+    pos_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
+    neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
+    third_flag_observations: list[dict[str, Any]] | None = None,
+    uncertain_observations: list[str] | None = None,
 ) -> tuple[int, list[str], list[RiskEvidence]]:
     total_pts = 0
     labels: list[str] = []
     evidences: list[RiskEvidence] = []
+    pos_guard_flag_map = pos_guard_flag_map or {}
+    neg_guard_flag_map = neg_guard_flag_map or {}
     all_direct_fns = {fn_id for fns in flag_direct_fns.values() for fn_id in fns}
+    seen_exc_keys: set[tuple[str, int, str]] = set()
 
     for flag_owner, other_flag, fn_ids in (
         (flag_a, flag_b, reach_a),
@@ -3093,12 +3813,49 @@ def _evaluate_exception_paths(
                 continue
             is_direct_fn = fn_id in all_direct_fns
             for exc in facts.exception_events:
-                ctx = dict(exc.branch_context)
-                if ctx.get(flag_owner) is False or ctx.get(other_flag) is False:
-                    continue
-                if ctx:
-                    if flag_owner not in ctx and (is_direct_fn or other_flag not in ctx):
+                if exc.uncertain_conditions and uncertain_observations is not None:
+                    uncertain_observations.extend(exc.uncertain_conditions)
+                base_clauses = (
+                    exc.condition_clauses
+                    if exc.condition_clauses
+                    else ((exc.branch_context,) if exc.branch_context else ((),))
+                )
+                eff_clauses = _resolve_event_flag_clauses(
+                    exc, pos_guard_flag_map, neg_guard_flag_map
+                )
+                # Filter out clauses incompatible with BOTH enabled or irrelevant in direct fns
+                relevant_clauses: list[BranchContext] = []
+                for clause in eff_clauses:
+                    ctx = dict(clause)
+                    if ctx.get(flag_owner) is False or ctx.get(other_flag) is False:
                         continue
+                    if ctx:
+                        if flag_owner not in ctx and (is_direct_fn or other_flag not in ctx):
+                            continue
+                    relevant_clauses.append(clause)
+                if base_clauses != ((),) and not relevant_clauses:
+                    continue
+                if not relevant_clauses and base_clauses == ((),):
+                    relevant_clauses = [()]
+
+                pw_clauses, extra_clauses = _compatible_clauses_for_pair(
+                    tuple(relevant_clauses),
+                    {flag_owner: True, other_flag: True},
+                )
+                # If every compatible clause requires a third flag outside the pair, defer to multi-flag guard!
+                if extra_clauses and not pw_clauses:
+                    _record_third_flag_obs(
+                        third_flag_observations,
+                        fn_id,
+                        exc,
+                        target_label=exc.label,
+                        symbol=exc.exception_type,
+                        extra_clauses=extra_clauses,
+                        pair_flags={flag_a, flag_b},
+                        function_facts=function_facts,
+                    )
+                    continue
+
                 guarded_conflict = set(exc.guard_symbols) & shared_symbols
                 in_shared_fn = fn_id in direct_overlap
                 if guarded_conflict:
@@ -3114,6 +3871,11 @@ def _evaluate_exception_paths(
                     summary = f"Reachable {exc.label} inside shared function '{facts.function_name}'."
                 else:
                     continue
+
+                dedup_key = (fn_id, exc.line_number, exc.label)
+                if dedup_key in seen_exc_keys:
+                    continue
+                seen_exc_keys.add(dedup_key)
 
                 total_pts += pts
                 if exc.label not in labels:
@@ -3135,6 +3897,9 @@ def _evaluate_exception_paths(
                             "exception_type": exc.exception_type,
                             "exception_message": exc.message,
                             "guard_symbols": list(exc.guard_symbols),
+                            "condition_logic": exc.condition_logic or "SINGLE",
+                            "positive_guards": list(exc.positive_guard_symbols),
+                            "negative_guards": list(exc.negative_guard_symbols),
                         },
                     )
                 )

@@ -440,12 +440,232 @@ def caller_neg():
     return True
 
 
+def check_multi_flag_guard_and_explainability() -> bool:
+    """Verify multi-flag AND/OR/negated/exclusive guard tracking and release_orchestrator fixes."""
+    # 1. Two-flag nested condition -> LOW (no self-conflict)
+    two_flag_nested = '''
+def is_enabled(name):
+    return False
+
+def apply_nested(state):
+    if is_enabled("TWO_A"):
+        if is_enabled("TWO_B"):
+            state["v"] = 1
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "two.py").write_text(two_flag_nested, encoding="utf-8")
+        r_two = detect_risks(src)
+        p_two = _find_pair(r_two, "TWO_A", "TWO_B")
+        assert p_two is not None and p_two.risk_level == "LOW" and p_two.score_breakdown["shared_state"] == 0
+
+    # 2. Three-flag AND conditions (both nested if-blocks and flat boolean `and` + cross-fn omit)
+    three_flag_and = '''
+def is_enabled(name):
+    return False
+
+def nested_three(ctx):
+    if is_enabled("FLAG_A"):
+        if is_enabled("FLAG_B"):
+            if is_enabled("FLAG_C"):
+                raise RuntimeError("Three-flag AND conflict")
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "and3.py").write_text(three_flag_and, encoding="utf-8")
+        r_and = detect_risks(src)
+        risks_path = save_risks(r_and, src / "risks.json")
+        exp_and = generate_explanations(risks_path=risks_path, results_path=None, project_root=src)
+        exp_by_pair = {e.pair_id: e for e in exp_and.explanations}
+
+        for fa, fb, missing in (
+            ("FLAG_A", "FLAG_B", "FLAG_C"),
+            ("FLAG_A", "FLAG_C", "FLAG_B"),
+            ("FLAG_B", "FLAG_C", "FLAG_A"),
+        ):
+            p = _find_pair(r_and, fa, fb)
+            assert p is not None and p.risk_level == "LOW", p
+            assert p.should_generate_tests is False
+            mfc = p.multi_flag_context
+            assert mfc is not None and mfc["requires_third_flag"] is True, p
+            assert mfc["condition_logic"] == "AND", mfc
+            assert mfc["required_conditions"] == [{"FLAG_A": True, "FLAG_B": True, "FLAG_C": True}], mfc
+            assert mfc["additional_required_flags"] == {missing: True}, mfc
+            exp_item = exp_by_pair[p.pair_id]
+            assert "conditional on a third flag" in exp_item.explanation
+            assert "alone are not sufficient" in exp_item.explanation
+            assert "confirmed" not in exp_item.explanation.lower()
+
+    # Cross-function 3-flag AND (producer omits token, consumer requires B AND C to raise)
+    cross_three_and = '''
+def is_enabled(name):
+    return False
+
+def setup_tok(ctx):
+    if is_enabled("OMIT_TOK"):
+        ctx["alt"] = 1
+    else:
+        ctx["tok"] = "ok"
+
+def use_tok(ctx):
+    if is_enabled("REQ_B"):
+        if is_enabled("REQ_C"):
+            if not ctx.get("tok"):
+                raise RuntimeError("Missing token")
+
+def flow(ctx):
+    setup_tok(ctx)
+    use_tok(ctx)
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "cross3.py").write_text(cross_three_and, encoding="utf-8")
+        r_c3 = detect_risks(src)
+        for fa, fb in (("OMIT_TOK", "REQ_B"), ("OMIT_TOK", "REQ_C"), ("REQ_B", "REQ_C")):
+            p = _find_pair(r_c3, fa, fb)
+            assert p is not None and p.risk_level == "LOW", f"False escalation on {fa}+{fb}: {p}"
+            assert p.should_generate_tests is False
+
+    # 3. Three-flag OR condition (A or B triggers conflict with C independently; A vs B no conflict) + uncertain OR
+    three_flag_or = '''
+def is_enabled(name):
+    return False
+
+def setup_or(ctx):
+    if is_enabled("OR_A") or is_enabled("OR_B"):
+        ctx["note"] = "skipped"
+    else:
+        ctx["token"] = "tok_1"
+
+def consume_or(ctx):
+    if is_enabled("OR_C"):
+        return ctx["token"]
+    return "off"
+
+def run_or(ctx):
+    setup_or(ctx)
+    return consume_or(ctx)
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "or3.py").write_text(three_flag_or, encoding="utf-8")
+        r_or = detect_risks(src)
+        for target in ("OR_A", "OR_B"):
+            p_ac = _find_pair(r_or, target, "OR_C")
+            assert p_ac is not None and p_ac.risk_score >= 35, f"OR branch {target}+OR_C missed: {p_ac}"
+            assert p_ac.multi_flag_context is not None
+            assert p_ac.multi_flag_context["condition_logic"] == "OR"
+            assert p_ac.multi_flag_context["requires_third_flag"] is False
+        p_ab = _find_pair(r_or, "OR_A", "OR_B")
+        assert p_ab is not None and p_ab.risk_level == "LOW" and p_ab.score_breakdown["shared_state"] == 0
+
+        risks_path = save_risks(r_or, src / "risks.json")
+        exp_or = generate_explanations(risks_path=risks_path, results_path=None, project_root=src)
+        exp_ac = next(e for e in exp_or.explanations if e.pair_id == "OR_A+OR_C")
+        assert "OR logic" in exp_ac.explanation
+
+    mixed_uncertain_or = '''
+def is_enabled(name):
+    return False
+
+def run_mixed(ctx, override):
+    if is_enabled("MIX_A") or override:
+        if is_enabled("MIX_B"):
+            ctx["x"] = 1
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "uncertain.py").write_text(mixed_uncertain_or, encoding="utf-8")
+        r_unc = detect_risks(src)
+        p_unc = _find_pair(r_unc, "MIX_A", "MIX_B")
+        assert p_unc is not None and p_unc.risk_level == "LOW"
+        assert p_unc.multi_flag_context is not None
+        assert p_unc.multi_flag_context["condition_logic"] == "UNCERTAIN"
+        risks_path = save_risks(r_unc, src / "risks.json")
+        exp_unc = generate_explanations(risks_path=risks_path, results_path=None, project_root=src)
+        assert "uncertain" in exp_unc.explanations[0].explanation.lower()
+
+    # 4. Negated flag inside three-flag condition
+    negated_three = '''
+def is_enabled(name):
+    return False
+
+def handle_neg(ctx):
+    if is_enabled("NEG_A"):
+        if not is_enabled("NEG_B"):
+            if is_enabled("NEG_C"):
+                raise RuntimeError("Negated branch failure")
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "neg3.py").write_text(negated_three, encoding="utf-8")
+        r_neg = detect_risks(src)
+        assert _find_pair(r_neg, "NEG_A", "NEG_B").risk_level == "LOW"
+        assert _find_pair(r_neg, "NEG_B", "NEG_C").risk_level == "LOW"
+        p_neg_ac = _find_pair(r_neg, "NEG_A", "NEG_C")
+        assert p_neg_ac is not None and p_neg_ac.risk_level == "LOW"
+        assert p_neg_ac.multi_flag_context is not None
+        assert p_neg_ac.multi_flag_context["required_conditions"] == [
+            {"NEG_A": True, "NEG_B": False, "NEG_C": True}
+        ], p_neg_ac.multi_flag_context
+        assert p_neg_ac.multi_flag_context["additional_required_flags"] == {"NEG_B": False}
+
+    # 5. Mutually exclusive branches (if A ... elif B: if C: ...)
+    exclusive_three = '''
+def is_enabled(name):
+    return False
+
+def route_excl(ctx):
+    if is_enabled("EXCL_A"):
+        ctx["mode"] = "a"
+    elif is_enabled("EXCL_B"):
+        if is_enabled("EXCL_C"):
+            ctx["mode"] = "bc"
+            raise RuntimeError("Mutually exclusive")
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "excl3.py").write_text(exclusive_three, encoding="utf-8")
+        r_ex = detect_risks(src)
+        assert _find_pair(r_ex, "EXCL_A", "EXCL_B").risk_level != "HIGH"
+        assert _find_pair(r_ex, "EXCL_A", "EXCL_C").risk_level != "HIGH"
+        assert _find_pair(r_ex, "EXCL_B", "EXCL_C").risk_level == "LOW"
+
+    # 6. Existing held-out release_orchestrator 3-flag FP fix + 2-flag TP preservation
+    ro_dir = PROJECT_ROOT / "benchmark" / "held_out" / "release_orchestrator"
+    r_ro = detect_risks(ro_dir)
+    with tempfile.TemporaryDirectory() as folder:
+        risks_path = save_risks(r_ro, Path(folder) / "risks.json")
+        exp_ro = generate_explanations(risks_path=risks_path, results_path=None, project_root=ro_dir)
+        exp_map = {e.pair_id: e for e in exp_ro.explanations}
+
+    tp_pair = _find_pair(r_ro, "DISABLE_SHADOW_BUCKET", "REQUIRE_SHADOW_DIFF")
+    assert tp_pair is not None and tp_pair.risk_level == "HIGH" and tp_pair.risk_score == 90
+
+    fp1 = _find_pair(r_ro, "AUTO_PROMOTE", "CANARY_SPLIT")
+    assert fp1 is not None and fp1.risk_level == "LOW" and fp1.risk_score == 10, fp1
+    assert fp1.multi_flag_context["requires_third_flag"] is True
+    assert fp1.multi_flag_context["additional_required_flags"] == {"SKIP_HEALTH_PROBE": True}
+    assert "conditional on a third flag" in exp_map[fp1.pair_id].explanation
+    assert "alone are not sufficient" in exp_map[fp1.pair_id].explanation
+
+    fp2 = _find_pair(r_ro, "AUTO_PROMOTE", "SKIP_HEALTH_PROBE")
+    assert fp2 is not None and fp2.risk_level == "LOW" and fp2.risk_score == 10, fp2
+    assert fp2.multi_flag_context["requires_third_flag"] is True
+    assert fp2.multi_flag_context["additional_required_flags"] == {"CANARY_SPLIT": True}
+    assert "conditional on a third flag" in exp_map[fp2.pair_id].explanation
+
+    print("multi-flag guard tracking & release_orchestrator regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
     reachability_ok = check_reachability_optimization_regressions()
     celery_ok = check_celery_async_semantics_and_negative_cases()
-    if sample_ok and synthetic_ok and reachability_ok and celery_ok:
+    multi_ok = check_multi_flag_guard_and_explainability()
+    if sample_ok and synthetic_ok and reachability_ok and celery_ok and multi_ok:
         return 0
     return 1
 

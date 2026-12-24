@@ -42,10 +42,13 @@ class RiskInteraction:
     reachable_exceptions: list[str]
     evidence: list[RiskEvidence]
     recommended_test_focus: dict[str, Any] | None
+    multi_flag_context: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["evidence"] = [item.to_dict() for item in self.evidence]
+        if self.multi_flag_context is None:
+            payload.pop("multi_flag_context", None)
         return payload
 
 
