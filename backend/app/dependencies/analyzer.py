@@ -301,6 +301,126 @@ def _add_flag_edges(
     graph.graph["flag_order"] = order
 
 
+def _index_celery_tasks(parsed_files):
+    """Map each file to verified Celery task function names (`@shared_task`, verified `@task`/`@app.task`)."""
+    known_files = {file_name for file_name, _tree in parsed_files}
+    trees_by_file = dict(parsed_files)
+
+    # Pass 1: collect direct Celery imports and local Celery(...) app instances per file.
+    file_context = {}
+    celery_app_exports = {}
+    for file_name, tree in parsed_files:
+        celery_modules = set()
+        celery_classes = set()
+        shared_task_names = set()
+        verified_task_names = set()
+        shadowed_names = set()
+        app_names = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "celery":
+                        celery_modules.add(alias.asname or "celery")
+                    elif alias.name.startswith("celery.") and alias.asname is None:
+                        celery_modules.add("celery")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and node.module and (
+                    node.module == "celery" or node.module.startswith("celery.")
+                ):
+                    for alias in node.names:
+                        local_name = alias.asname or alias.name
+                        if alias.name == "shared_task":
+                            shared_task_names.add(local_name)
+                        elif alias.name == "task":
+                            verified_task_names.add(local_name)
+                        elif alias.name == "Celery":
+                            celery_classes.add(local_name)
+                else:
+                    for alias in node.names:
+                        shadowed_names.add(alias.asname or alias.name)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                # Local helper definitions override any implicit unimported @shared_task.
+                shadowed_names.add(node.name)
+
+        for stmt in getattr(tree, "body", ()):
+            targets = []
+            value = None
+            if isinstance(stmt, ast.Assign) and stmt.targets:
+                targets = stmt.targets
+                value = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and stmt.target is not None:
+                targets = [stmt.target]
+                value = stmt.value
+            if value is not None:
+                is_celery_inst = False
+                if isinstance(value, ast.Call):
+                    func = value.func
+                    if isinstance(func, ast.Name) and func.id in celery_classes:
+                        is_celery_inst = True
+                    elif (
+                        isinstance(func, ast.Attribute)
+                        and func.attr == "Celery"
+                        and isinstance(func.value, ast.Name)
+                        and func.value.id in celery_modules
+                    ):
+                        is_celery_inst = True
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        if is_celery_inst:
+                            app_names.add(target.id)
+                        else:
+                            shadowed_names.add(target.id)
+
+        if "shared_task" not in shadowed_names:
+            shared_task_names.add("shared_task")
+
+        celery_app_exports[file_name] = app_names
+        file_context[file_name] = (
+            celery_modules,
+            shared_task_names,
+            verified_task_names,
+            app_names,
+        )
+
+    # Pass 2: propagate imported Celery app instances (`from app import celery_app`) and index decorated tasks.
+    tasks_by_file = {}
+    for file_name, tree in parsed_files:
+        celery_modules, shared_task_names, verified_task_names, local_apps = file_context[file_name]
+        app_names = set(local_apps)
+        for stmt in getattr(tree, "body", ()):
+            if isinstance(stmt, ast.ImportFrom):
+                mod_file = _resolve_import_from(file_name, stmt.module, stmt.level, known_files)
+                if mod_file and mod_file in celery_app_exports:
+                    exported_apps = celery_app_exports[mod_file]
+                    for alias in stmt.names:
+                        if alias.name in exported_apps:
+                            app_names.add(alias.asname or alias.name)
+
+        file_tasks = set()
+        for node in getattr(trees_by_file[file_name], "body", ()):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for dec in node.decorator_list:
+                dec_expr = dec.func if isinstance(dec, ast.Call) else dec
+                if isinstance(dec_expr, ast.Name):
+                    if dec_expr.id in shared_task_names or dec_expr.id in verified_task_names:
+                        file_tasks.add(node.name)
+                        break
+                elif isinstance(dec_expr, ast.Attribute) and isinstance(dec_expr.value, ast.Name):
+                    base_name = dec_expr.value.id
+                    if dec_expr.attr == "shared_task" and base_name in celery_modules:
+                        file_tasks.add(node.name)
+                        break
+                    if dec_expr.attr == "task" and (
+                        base_name in celery_modules or base_name in app_names
+                    ):
+                        file_tasks.add(node.name)
+                        break
+        tasks_by_file[file_name] = file_tasks
+    return tasks_by_file
+
+
 def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=None):
     """Connect functions, class methods, and flagged module scopes to callees."""
     known_files = set(files)
@@ -308,7 +428,15 @@ def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=No
         file_name: set(names) for file_name, names in functions.items()
     }
     classes_by_file = _index_classes(parsed_files)
+    celery_tasks_by_file = _index_celery_tasks(parsed_files)
     flagged_modules = set(module_scope_files or ())
+
+    def _record_edges(caller_id, visitor):
+        for callee_id in visitor.calls:
+            graph.add_edge(caller_id, callee_id, relation="calls")
+        for async_id in visitor.async_dispatches:
+            if not graph.has_edge(caller_id, async_id):
+                graph.add_edge(caller_id, async_id, relation="dispatches_async")
 
     for file_name, tree in parsed_files:
         aliases = _function_aliases(tree, file_name, known_files, functions_by_file)
@@ -325,13 +453,13 @@ def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=No
                 modules=modules,
                 functions_by_file=functions_by_file,
                 classes_by_file=classes_by_file,
+                celery_tasks_by_file=celery_tasks_by_file,
             )
             for stmt in tree.body:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     continue
                 mod_visitor.visit(stmt)
-            for callee_id in mod_visitor.calls:
-                graph.add_edge(caller_id, callee_id, relation="calls")
+            _record_edges(caller_id, mod_visitor)
 
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -344,10 +472,10 @@ def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=No
                     modules=modules,
                     functions_by_file=functions_by_file,
                     classes_by_file=classes_by_file,
+                    celery_tasks_by_file=celery_tasks_by_file,
                 )
                 visitor.visit(node)
-                for callee_id in visitor.calls:
-                    graph.add_edge(caller_id, callee_id, relation="calls")
+                _record_edges(caller_id, visitor)
             elif isinstance(node, ast.ClassDef):
                 for item in node.body:
                     if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -367,10 +495,10 @@ def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=No
                         current_class=node.name,
                         receiver_name=receiver_name,
                         receiver_kind=receiver_kind,
+                        celery_tasks_by_file=celery_tasks_by_file,
                     )
                     visitor.visit(item)
-                    for callee_id in visitor.calls:
-                        graph.add_edge(caller_id, callee_id, relation="calls")
+                    _record_edges(caller_id, visitor)
 
 
 def _method_receiver(fn_node, method_kind):
@@ -669,7 +797,7 @@ def _file_id(file_name):
 
 
 class _CallVisitor(ast.NodeVisitor):
-    """Record project functions and class methods called statically inside one callable."""
+    """Record project functions, class methods, and verified Celery task dispatches."""
 
     def __init__(
         self,
@@ -683,6 +811,7 @@ class _CallVisitor(ast.NodeVisitor):
         current_class=None,
         receiver_name=None,
         receiver_kind=None,
+        celery_tasks_by_file=None,
     ):
         self.caller_id = caller_id
         self.current_file = current_file
@@ -694,9 +823,13 @@ class _CallVisitor(ast.NodeVisitor):
         self.current_class = current_class
         self.receiver_name = receiver_name
         self.receiver_kind = receiver_kind
+        self.celery_tasks_by_file = celery_tasks_by_file or {}
         self.local_instance_types = {}
+        self._shadowed_params = set()
         self.calls = []
         self._seen = set()
+        self.async_dispatches = []
+        self._seen_async = set()
         self._depth = 0
 
     def visit_FunctionDef(self, node):
@@ -726,11 +859,45 @@ class _CallVisitor(ast.NodeVisitor):
         if callee_id and callee_id != self.caller_id and callee_id not in self._seen:
             self._seen.add(callee_id)
             self.calls.append(callee_id)
+        else:
+            async_callee_id = self._resolve_async_dispatch(node.func)
+            if (
+                async_callee_id
+                and async_callee_id != self.caller_id
+                and async_callee_id not in self._seen_async
+            ):
+                self._seen_async.add(async_callee_id)
+                self.async_dispatches.append(async_callee_id)
         self.generic_visit(node)
+
+    def _resolve_async_dispatch(self, func):
+        if not isinstance(func, ast.Attribute) or func.attr not in {"delay", "apply_async"}:
+            return None
+        target_expr = func.value
+        if isinstance(target_expr, ast.Name):
+            if target_expr.id in self._shadowed_params:
+                return None
+            target = self.aliases.get(target_expr.id)
+            if target and target[1] in self.celery_tasks_by_file.get(target[0], ()):
+                return _function_id(target[0], target[1])
+            return None
+        if isinstance(target_expr, ast.Attribute) and isinstance(target_expr.value, ast.Name):
+            if target_expr.value.id in self._shadowed_params:
+                return None
+            module_file = self.modules.get(target_expr.value.id)
+            if module_file and target_expr.attr in self.celery_tasks_by_file.get(module_file, ()):
+                return _function_id(module_file, target_expr.attr)
+        return None
 
     def _walk_function(self, node):
         self._depth += 1
         if self._depth == 1:
+            all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+            if node.args.vararg is not None:
+                all_args.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                all_args.append(node.args.kwarg)
+            self._shadowed_params = {arg.arg for arg in all_args}
             for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
                 if arg.arg != self.receiver_name and arg.annotation is not None:
                     inferred = self._class_from_annotation(arg.annotation)

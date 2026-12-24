@@ -131,8 +131,110 @@ def check_sample_app():
     return True
 
 
+def check_celery_async_task_dispatch():
+    """Verify conservative Celery task resolution for .delay() / .apply_async() and negative cases."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Path(tmpdir)
+        (src / "celery_app.py").write_text(
+            "from celery import Celery\n"
+            "app = Celery('flaglens_demo')\n",
+            encoding="utf-8",
+        )
+        (src / "tasks.py").write_text(
+            "from celery import shared_task, task as celery_task\n"
+            "from celery_app import app\n\n"
+            "@shared_task\n"
+            "def process_payment():\n"
+            "    if is_enabled('NEW_PAYMENT'):\n"
+            "        return 'paid'\n\n"
+            "@celery_task\n"
+            "def send_receipt():\n"
+            "    if is_enabled('NEW_RECEIPT'):\n"
+            "        return 'sent'\n\n"
+            "@app.task(bind=True)\n"
+            "def audit_order(self):\n"
+            "    return 'audited'\n\n"
+            "def plain_helper():\n"
+            "    return 'plain'\n",
+            encoding="utf-8",
+        )
+        (src / "checkout.py").write_text(
+            "from tasks import audit_order as dispatch_audit, plain_helper, process_payment\n"
+            "import tasks\n"
+            "from invoke import task\n\n"
+            "@task\n"
+            "def unrelated_task():\n"
+            "    return 'not-celery'\n\n"
+            "def checkout(dynamic_handler):\n"
+            "    if is_enabled('NEW_CHECKOUT'):\n"
+            "        process_payment.delay()\n"
+            "        tasks.send_receipt.apply_async()\n"
+            "        dispatch_audit.delay()\n"
+            "        plain_helper.delay()\n"
+            "        unrelated_task.delay()\n"
+            "        dynamic_handler.delay()\n",
+            encoding="utf-8",
+        )
+        (src / "local_override.py").write_text(
+            "def shared_task(fn):\n"
+            "    return fn\n\n"
+            "@shared_task\n"
+            "def fake_task():\n"
+            "    return 1\n\n"
+            "def caller():\n"
+            "    fake_task.delay()\n",
+            encoding="utf-8",
+        )
+
+        graph = build_graph(src)
+        async_edges = {
+            (u, v)
+            for u, v, attrs in graph.edges(data=True)
+            if attrs.get("relation") == "dispatches_async"
+        }
+        sync_edges = {
+            (u, v)
+            for u, v, attrs in graph.edges(data=True)
+            if attrs.get("relation") == "calls"
+        }
+
+        assert (
+            "function:checkout.py:checkout",
+            "function:tasks.py:process_payment",
+        ) in async_edges, async_edges
+        assert (
+            "function:checkout.py:checkout",
+            "function:tasks.py:send_receipt",
+        ) in async_edges, async_edges
+        assert (
+            "function:checkout.py:checkout",
+            "function:tasks.py:audit_order",
+        ) in async_edges, async_edges
+
+        # Must preserve async relation (not synchronous calls)
+        assert (
+            "function:checkout.py:checkout",
+            "function:tasks.py:process_payment",
+        ) not in sync_edges
+
+        # Negative cases: non-task helper, unverified @task, local shared_task override -> NO edges
+        for bad_target in (
+            "function:tasks.py:plain_helper",
+            "function:checkout.py:unrelated_task",
+        ):
+            assert ("function:checkout.py:checkout", bad_target) not in async_edges
+            assert ("function:checkout.py:checkout", bad_target) not in sync_edges
+        assert (
+            "function:local_override.py:caller",
+            "function:local_override.py:fake_task",
+        ) not in async_edges
+
+    print("celery async dispatch graph edges & negative cases: PASSED.")
+    return True
+
+
 def main():
-    if check_sample_app():
+    if check_sample_app() and check_celery_async_task_dispatch():
         return 0
     return 1
 

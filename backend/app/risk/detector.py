@@ -14,7 +14,9 @@ import networkx as nx
 from app.dependencies.analyzer import (
     _class_aliases,
     _classify_method_kind,
+    _function_aliases,
     _index_classes,
+    _index_functions,
     _method_receiver,
     _module_aliases,
     build_graph,
@@ -117,6 +119,7 @@ class _FunctionFacts:
     exception_events: list[_ExceptionEvent]
     call_events: list[_CallEvent] = None  # type: ignore[assignment]
     precedence_events: list[_PrecedenceEvent] = field(default_factory=list)
+    async_call_events: list[_CallEvent] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.call_events is None:
@@ -124,6 +127,18 @@ class _FunctionFacts:
                 _CallEvent(line_number=ln, callee_id=callee)
                 for ln, callee in self.call_order
             ]
+
+
+@dataclass(frozen=True)
+class _AsyncDispatchInfo:
+    file_path: str
+    function_name: str
+    line_number: int | None
+    symbol: str
+    graph_path: list[str]
+    summary: str
+    details: dict[str, Any]
+    affected_fn_ids: frozenset[str]
 
 
 DEFAULT_RISK_LIMITATIONS = [
@@ -204,6 +219,25 @@ def detect_risks(
     flag_direct_fns, flag_reachable_fns = _compute_flag_reachability(
         graph, flag_order, function_facts
     )
+    has_async_edges = any(
+        attrs.get("relation") == "dispatches_async"
+        for _u, _v, attrs in graph.edges(data=True)
+    )
+    sync_graph = (
+        nx.subgraph_view(
+            graph,
+            filter_edge=lambda u, v: graph[u][v].get("relation") != "dispatches_async",
+        )
+        if has_async_edges
+        else graph
+    )
+    async_dispatch_map = (
+        _compute_async_dispatch_map(
+            graph, flag_order, flag_direct_fns, flag_reachable_fns, function_facts
+        )
+        if has_async_edges
+        else {}
+    )
     shared_var_index = _index_graph_shared_variables(graph)
     # Scoped strictly to this read-only graph traversal inside detect_risks.
     descendants_cache: dict[str, frozenset[str]] = {}
@@ -221,7 +255,7 @@ def detect_risks(
         interaction = _evaluate_pair(
             flag_a=flag_a,
             flag_b=flag_b,
-            graph=graph,
+            graph=sync_graph,
             flag_direct_fns=flag_direct_fns,
             flag_reachable_fns=flag_reachable_fns,
             function_facts=function_facts,
@@ -229,6 +263,8 @@ def detect_risks(
             next_evidence_id=next_evidence_id,
             unresolved_scopes=unresolved_scopes,
             descendants_cache=descendants_cache,
+            async_dispatch_info=async_dispatch_map.get((flag_a, flag_b))
+            or async_dispatch_map.get((flag_b, flag_a)),
         )
         interactions.append(interaction)
 
@@ -531,6 +567,195 @@ def _is_infrastructure_function(graph: nx.DiGraph, fn_id: str) -> bool:
     )
 
 
+def _allowed_async_targets_for_flag(
+    facts: _FunctionFacts | None,
+    flag: str,
+    is_direct_multi: bool,
+) -> set[str] | None:
+    if not facts or not facts.async_call_events:
+        return None
+    allowed: set[str] = set()
+    for ce in facts.async_call_events:
+        ctx = dict(ce.branch_context)
+        if ctx.get(flag) is False:
+            continue
+        if not is_direct_multi or not ce.branch_context or ctx.get(flag) is True:
+            allowed.add(ce.callee_id)
+    return allowed
+
+
+def _compute_async_dispatch_map(
+    graph: nx.DiGraph,
+    flag_order: list[str],
+    direct: dict[str, set[str]],
+    reachable: dict[str, set[str]],
+    function_facts: dict[str, _FunctionFacts],
+) -> dict[tuple[str, str], _AsyncDispatchInfo]:
+    """Identify pairs linked asynchronously via Celery `.delay()` / `.apply_async()` edges."""
+    all_direct_fns = {fn_id for fns in direct.values() for fn_id in fns}
+    async_downstream: dict[str, set[str]] = {flag: set() for flag in flag_order}
+    async_parents: dict[str, dict[str, str]] = {flag: {} for flag in flag_order}
+
+    for flag in flag_order:
+        seeds: deque[str] = deque()
+        visited_async: set[str] = set()
+        for src_fn in sorted(reachable.get(flag, set())):
+            facts = function_facts.get(src_fn)
+            allowed_async = _allowed_async_targets_for_flag(
+                facts, flag, src_fn in all_direct_fns
+            )
+            for _src, nxt, attrs in graph.out_edges(src_fn, data=True):
+                if attrs.get("relation") != "dispatches_async":
+                    continue
+                if allowed_async is not None and nxt not in allowed_async:
+                    continue
+                if _is_infrastructure_function(graph, nxt) or nxt in visited_async:
+                    continue
+                visited_async.add(nxt)
+                async_parents[flag][nxt] = src_fn
+                seeds.append(nxt)
+
+        while seeds:
+            cur = seeds.popleft()
+            async_downstream[flag].add(cur)
+            for _src, nxt, attrs in graph.out_edges(cur, data=True):
+                if attrs.get("relation") not in {"calls", "dispatches_async"}:
+                    continue
+                if _is_infrastructure_function(graph, nxt) or nxt in visited_async:
+                    continue
+                visited_async.add(nxt)
+                async_parents[flag][nxt] = cur
+                seeds.append(nxt)
+
+    def _fn_display(fn_id: str) -> str:
+        attrs = graph.nodes.get(fn_id, {})
+        file_name = attrs.get("file", "")
+        label = attrs.get("label", fn_id)
+        return f"{file_name}:{label}" if file_name else label
+
+    def _dispatch_line(dispatcher_id: str, target_id: str) -> int | None:
+        facts = function_facts.get(dispatcher_id)
+        if not facts:
+            return None
+        for ce in facts.async_call_events:
+            if ce.callee_id == target_id:
+                return ce.line_number
+        return None
+
+    # Precompute mixed sync+async descendants for shared unflagged dispatchers.
+    fn_mixed_descendants: dict[str, set[str]] = {}
+    for node_id, attrs in graph.nodes(data=True):
+        if attrs.get("kind") != "function" or _is_infrastructure_function(graph, node_id):
+            continue
+        has_async_out = any(
+            eattrs.get("relation") == "dispatches_async"
+            for _, _, eattrs in graph.out_edges(node_id, data=True)
+        )
+        if not has_async_out:
+            continue
+        seen: set[str] = set()
+        q: deque[str] = deque([node_id])
+        while q:
+            cur = q.popleft()
+            for _s, nxt, eattrs in graph.out_edges(cur, data=True):
+                if eattrs.get("relation") not in {"calls", "dispatches_async"}:
+                    continue
+                if nxt not in seen and not _is_infrastructure_function(graph, nxt):
+                    seen.add(nxt)
+                    q.append(nxt)
+        if seen:
+            fn_mixed_descendants[node_id] = seen
+
+    pair_links: dict[tuple[str, str], _AsyncDispatchInfo] = {}
+    for flag_a, flag_b in combinations(flag_order, 2):
+        reach_a = reachable.get(flag_a, set())
+        reach_b = reachable.get(flag_b, set())
+        if reach_a & reach_b:
+            continue
+
+        a_to_b = sorted(async_downstream[flag_a] & (reach_b | async_downstream[flag_b]))
+        b_to_a = sorted(async_downstream[flag_b] & (reach_a | async_downstream[flag_a]))
+
+        if a_to_b or b_to_a:
+            if a_to_b:
+                src_flag, dst_flag = flag_a, flag_b
+                target_fn = a_to_b[0]
+                dispatcher_fn = async_parents[flag_a].get(target_fn, target_fn)
+                matched = a_to_b
+            else:
+                src_flag, dst_flag = flag_b, flag_a
+                target_fn = b_to_a[0]
+                dispatcher_fn = async_parents[flag_b].get(target_fn, target_fn)
+                matched = b_to_a
+
+            disp_attrs = graph.nodes.get(dispatcher_fn, {})
+            path = [f"flag:{src_flag}", dispatcher_fn]
+            if target_fn != dispatcher_fn:
+                path.append(target_fn)
+            path.append(f"flag:{dst_flag}")
+
+            pair_links[(flag_a, flag_b)] = _AsyncDispatchInfo(
+                file_path=disp_attrs.get("file", ""),
+                function_name=disp_attrs.get("label", dispatcher_fn),
+                line_number=_dispatch_line(dispatcher_fn, target_fn),
+                symbol=disp_attrs.get("label", dispatcher_fn),
+                graph_path=path,
+                summary=(
+                    f"Asynchronous Celery task dispatch connects {src_flag} to {dst_flag} via "
+                    f"'{_fn_display(dispatcher_fn)}' -> '{_fn_display(target_fn)}' "
+                    f"(execution order and cross-process shared state are not guaranteed)."
+                ),
+                details={
+                    "relationship": "async_task_dispatch",
+                    "async_dispatch": True,
+                    "ordered_flags": None,
+                    "execution_order_guaranteed": False,
+                    "dispatchers": [dispatcher_fn],
+                    "targets": matched,
+                },
+                affected_fn_ids=frozenset({dispatcher_fn, *matched}),
+            )
+            continue
+
+        # Check unflagged / upstream shared dispatchers (e.g., orchestrator calling task_a.delay() and task_b.delay()).
+        combined_a = reach_a | async_downstream[flag_a]
+        combined_b = reach_b | async_downstream[flag_b]
+        shared_dispatchers = sorted(
+            node_id
+            for node_id, desc in fn_mixed_descendants.items()
+            if (desc & combined_a) and (desc & combined_b)
+        )
+        if shared_dispatchers:
+            disp_id = shared_dispatchers[0]
+            disp_attrs = graph.nodes.get(disp_id, {})
+            disp_facts = function_facts.get(disp_id)
+            first_line = (
+                disp_facts.async_call_events[0].line_number
+                if disp_facts and disp_facts.async_call_events
+                else None
+            )
+            pair_links[(flag_a, flag_b)] = _AsyncDispatchInfo(
+                file_path=disp_attrs.get("file", ""),
+                function_name=disp_attrs.get("label", disp_id),
+                line_number=first_line,
+                symbol=disp_attrs.get("label", disp_id),
+                graph_path=[f"flag:{flag_a}", disp_id, f"flag:{flag_b}"],
+                summary=(
+                    f"Both {flag_a} and {flag_b} are dispatched asynchronously via Celery from "
+                    f"'{_fn_display(disp_id)}' (execution order and cross-process shared state are not guaranteed)."
+                ),
+                details={
+                    "relationship": "async_task_dispatch",
+                    "async_dispatch": True,
+                    "ordered_flags": None,
+                    "execution_order_guaranteed": False,
+                    "dispatchers": shared_dispatchers,
+                },
+                affected_fn_ids=frozenset({disp_id}),
+            )
+    return pair_links
+
+
 def _index_graph_shared_variables(graph: nx.DiGraph) -> dict[str, set[str]]:
     index: dict[str, set[str]] = {}
     for entry in graph.graph.get("shared_variables", []):
@@ -554,14 +779,19 @@ def _analyze_functions(
         file_name: _module_level_names(tree) for file_name, tree in parsed_files
     }
     known_files = {file_name for file_name, _ in parsed_files}
+    functions_by_file = _index_functions(parsed_files)
     classes_by_file = _index_classes(parsed_files)
     call_targets_by_fn: dict[str, dict[str, str]] = {}
     call_target_ids_by_fn: dict[str, set[str]] = {}
+    async_target_ids_by_fn: dict[str, set[str]] = {}
     for source, target, attrs in graph.edges(data=True):
-        if attrs.get("relation") == "calls":
+        relation = attrs.get("relation")
+        if relation == "calls":
             callee_label = graph.nodes[target].get("label", "")
             call_targets_by_fn.setdefault(source, {})[callee_label] = target
             call_target_ids_by_fn.setdefault(source, set()).add(target)
+        elif relation == "dispatches_async":
+            async_target_ids_by_fn.setdefault(source, set()).add(target)
 
     feature_registry = (
         discovery_bundle.feature_registry
@@ -584,6 +814,7 @@ def _analyze_functions(
             else collect_file_feature_bindings(file_name, tree, feature_registry)
         )
         module_names = module_names_by_file.get(file_name, set())
+        fn_aliases = _function_aliases(tree, file_name, known_files, functions_by_file)
         class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
         module_aliases = _module_aliases(tree, file_name, known_files)
 
@@ -640,6 +871,8 @@ def _analyze_functions(
                 waffle_bindings=waffle_bindings,
                 feature_bindings=feature_bindings,
                 feature_registry=feature_registry,
+                async_target_ids=async_target_ids_by_fn.get(fn_id, set()),
+                function_aliases=fn_aliases,
             )
             analyzer.analyze(fn_node)
             facts[fn_id] = analyzer.result()
@@ -663,6 +896,8 @@ def _analyze_functions(
                 waffle_bindings=waffle_bindings,
                 feature_bindings=feature_bindings,
                 feature_registry=feature_registry,
+                async_target_ids=async_target_ids_by_fn.get(module_fn_id, set()),
+                function_aliases=fn_aliases,
             )
             mod_analyzer.analyze_statements(tree.body)
             facts[module_fn_id] = mod_analyzer.result()
@@ -704,6 +939,8 @@ class _FunctionBodyAnalyzer:
         waffle_bindings: WaffleBindings | None = None,
         feature_bindings: FileFeatureBindings | None = None,
         feature_registry: FeatureRegistry | None = None,
+        async_target_ids: set[str] | None = None,
+        function_aliases: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         self.function_id = function_id
         self.file_name = file_name
@@ -721,6 +958,8 @@ class _FunctionBodyAnalyzer:
         self.waffle_bindings = waffle_bindings
         self.feature_bindings = feature_bindings
         self.feature_registry = feature_registry
+        self.async_target_ids = async_target_ids or set()
+        self.function_aliases = function_aliases or {}
         self._shadowed_names: set[str] = set()
 
         self.local_symbol_aliases: dict[str, str] = {}
@@ -731,6 +970,7 @@ class _FunctionBodyAnalyzer:
         self._event_seq: int = 0
         self.call_order: list[tuple[int, str]] = []
         self.call_events: list[_CallEvent] = []
+        self.async_call_events: list[_CallEvent] = []
         self.symbol_events: list[_SymbolEvent] = []
         self.exception_events: list[_ExceptionEvent] = []
         self.precedence_events: list[_PrecedenceEvent] = []
@@ -771,6 +1011,7 @@ class _FunctionBodyAnalyzer:
             exception_events=self.exception_events,
             call_events=self.call_events,
             precedence_events=self.precedence_events,
+            async_call_events=self.async_call_events,
         )
 
     def _walk_block(
@@ -1210,6 +1451,16 @@ class _FunctionBodyAnalyzer:
                             branch_context=branch_ctx,
                         )
                     )
+                else:
+                    async_target_id = self._resolve_async_target(sub.func)
+                    if async_target_id:
+                        self.async_call_events.append(
+                            _CallEvent(
+                                line_number=sub.lineno,
+                                callee_id=async_target_id,
+                                branch_context=branch_ctx,
+                            )
+                        )
                 if (
                     isinstance(sub.func, ast.Attribute)
                     and sub.func.attr == "get"
@@ -1637,6 +1888,36 @@ class _FunctionBodyAnalyzer:
         if cls_ref is not None:
             owner_file, cls_name = cls_ref
             return self._match_callee(owner_file, f"{cls_name}.{func.attr}")
+        return None
+
+    def _resolve_async_target(self, func: ast.expr) -> str | None:
+        if (
+            not self.async_target_ids
+            or not isinstance(func, ast.Attribute)
+            or func.attr not in {"delay", "apply_async"}
+        ):
+            return None
+        target_expr = func.value
+        if isinstance(target_expr, ast.Name):
+            if target_expr.id in self._shadowed_names:
+                return None
+            target = self.function_aliases.get(target_expr.id)
+            if target:
+                candidate = f"function:{target[0]}:{target[1]}"
+                if candidate in self.async_target_ids:
+                    return candidate
+            candidate = f"function:{self.file_name}:{target_expr.id}"
+            if candidate in self.async_target_ids:
+                return candidate
+            return None
+        if isinstance(target_expr, ast.Attribute) and isinstance(target_expr.value, ast.Name):
+            if target_expr.value.id in self._shadowed_names:
+                return None
+            owner_file = self.module_aliases.get(target_expr.value.id)
+            if owner_file:
+                candidate = f"function:{owner_file}:{target_expr.attr}"
+                if candidate in self.async_target_ids:
+                    return candidate
         return None
 
     def _match_callee(self, owner_file: str, label: str) -> str | None:
@@ -2071,6 +2352,7 @@ def _evaluate_pair(
     next_evidence_id: Any,
     unresolved_scopes: set[str] | None = None,
     descendants_cache: dict[str, frozenset[str]] | None = None,
+    async_dispatch_info: _AsyncDispatchInfo | None = None,
 ) -> RiskInteraction:
     pair_flags = [flag_a, flag_b]
     pair_id = "+".join(sorted(pair_flags))
@@ -2155,6 +2437,63 @@ def _evaluate_pair(
                     },
                 )
             )
+
+    # Asynchronous Celery dispatch boundary (no guaranteed order, no in-process shared-state/exception coupling)
+    if not direct_overlap and not common_orchestrators and async_dispatch_info is not None:
+        s_func = 10
+        evidence.append(
+            RiskEvidence(
+                evidence_id=next_evidence_id(),
+                signal_type="SHARED_FUNCTION",
+                severity="LOW",
+                points=10,
+                file_path=async_dispatch_info.file_path,
+                function_name=async_dispatch_info.function_name,
+                line_number=async_dispatch_info.line_number,
+                symbol=async_dispatch_info.symbol,
+                involved_flags=pair_flags,
+                graph_path=list(async_dispatch_info.graph_path),
+                summary=async_dispatch_info.summary,
+                details=dict(async_dispatch_info.details),
+            )
+        )
+        risk_score = min(100, s_func)
+        risk_level = _classify_risk_level(risk_score)
+        affected_fn_ids = set(async_dispatch_info.affected_fn_ids) | reach_a | reach_b
+        affected_modules = sorted(
+            {
+                function_facts[fn_id].file_name
+                for fn_id in affected_fn_ids
+                if fn_id in function_facts
+            }
+        )
+        affected_functions = sorted(
+            {
+                function_facts[fn_id].function_name
+                for fn_id in affected_fn_ids
+                if fn_id in function_facts
+            }
+        )
+        return RiskInteraction(
+            pair_id=pair_id,
+            flags=pair_flags,
+            risk_score=risk_score,
+            risk_level=risk_level,
+            should_generate_tests=False,
+            priority=None,
+            score_breakdown={
+                "shared_function": s_func,
+                "shared_state": 0,
+                "conditional_path": 0,
+                "exception_path": 0,
+            },
+            affected_modules=affected_modules,
+            affected_functions=affected_functions,
+            shared_symbols=[],
+            reachable_exceptions=[],
+            evidence=evidence,
+            recommended_test_focus=None,
+        )
 
     # 2. Shared State & Variables (max 35)
     s_state, shared_symbols, state_evidences = _evaluate_shared_variables(

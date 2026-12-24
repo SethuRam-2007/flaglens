@@ -332,6 +332,83 @@ def check_existing_request_feature_and_is_enabled_preserved() -> None:
         ], usages
 
 
+def check_waffle_decorators_and_negative_cases() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Path(tmpdir)
+        _write_files(
+            src,
+            {
+                "views.py": (
+                    "import waffle.decorators\n"
+                    "import waffle.decorators as wd\n"
+                    "from waffle import decorators as wdec\n"
+                    "from waffle.decorators import waffle_flag, waffle_switch as ws\n\n"
+                    '@waffle.decorators.waffle_switch("banner-beta")\n'
+                    '@waffle_flag("new-checkout", redirect_to="/")\n'
+                    "def checkout_view(request):\n"
+                    "    return True\n\n"
+                    '@ws(switch_name="alias-switch")\n'
+                    "def aliased_view(request):\n"
+                    "    return False\n\n"
+                    "class OrderView:\n"
+                    '    @wd.waffle_switch("class-switch")\n'
+                    '    @wdec.waffle_flag(flag_name="class-flag")\n'
+                    "    def post(self, request):\n"
+                    "        return None\n"
+                ),
+                "dynamic_dec.py": (
+                    "from waffle.decorators import waffle_flag, waffle_switch\n\n"
+                    'FLAG_VAR = "dyn-flag"\n\n'
+                    "@waffle_switch(FLAG_VAR)\n"
+                    "@waffle_flag(get_name())\n"
+                    "def dyn_view(request):\n"
+                    "    return None\n"
+                ),
+                "unrelated_dec.py": (
+                    "from custom_pkg.decorators import waffle_switch\n"
+                    "from .decorators import waffle_flag\n\n"
+                    "def local_dec(name):\n"
+                    "    return lambda fn: fn\n\n"
+                    '@waffle_switch("ignored-custom")\n'
+                    '@waffle_flag("ignored-relative")\n'
+                    '@local_dec("ignored-local")\n'
+                    "def plain_view(request):\n"
+                    "    return None\n"
+                ),
+                "unimported_dec.py": (
+                    '@waffle_switch("ignored-unimported")\n'
+                    '@waffle_flag("ignored-unimported-flag")\n'
+                    "def raw_view(request):\n"
+                    "    return None\n"
+                ),
+            },
+        )
+        usages, diag = discover_flags_with_diagnostics(src)
+        by_flag = {u.flag_name: (u.file_name, u.function_name) for u in usages}
+        assert by_flag == {
+            "banner-beta": ("views.py", "checkout_view"),
+            "new-checkout": ("views.py", "checkout_view"),
+            "alias-switch": ("views.py", "aliased_view"),
+            "class-switch": ("views.py", "OrderView.post"),
+            "class-flag": ("views.py", "OrderView.post"),
+        }, by_flag
+
+        dyn_patterns = {p["pattern"] for p in diag.unsupported_patterns}
+        assert dyn_patterns == {
+            "waffle.waffle_switch(<dynamic>)",
+            "waffle.waffle_flag(<dynamic>)",
+        }, dyn_patterns
+
+        graph = build_graph(src)
+        assert graph.has_edge("flag:banner-beta", "function:views.py:checkout_view")
+        assert graph.has_edge("flag:class-switch", "function:views.py:OrderView.post")
+
+        report = detect_risks(src)
+        banner_checkout = _pair_map(report)["banner-beta+new-checkout"]
+        assert banner_checkout.risk_level == "LOW"
+        assert "checkout_view" in banner_checkout.affected_functions
+
+
 def main() -> int:
     check_switches_samples_and_flags()
     check_direct_and_aliased_imports()
@@ -340,7 +417,8 @@ def main() -> int:
     check_dynamic_names_reported_as_unsupported()
     check_unrelated_functions_ignored()
     check_existing_request_feature_and_is_enabled_preserved()
-    print("Django Waffle static recognition regression tests: all 7 test groups passed.")
+    check_waffle_decorators_and_negative_cases()
+    print("Django Waffle static recognition regression tests: all 8 test groups passed.")
     return 0
 
 

@@ -459,7 +459,14 @@ def _collect_flag_names(
             )
         )
         for node, shadowed, active_class in _iter_nodes_with_param_scopes(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    dec_flag = extract_waffle_decorator_flag(
+                        dec, waffle_bindings, shadowed=shadowed
+                    )
+                    if dec_flag:
+                        add(dec_flag)
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1:
                 target = node.targets[0]
                 value = node.value
                 if (
@@ -545,6 +552,7 @@ def _valid_literal_flag_string(argument):
 _WAFFLE_CHECK_FUNCTIONS = frozenset(
     {"switch_is_active", "sample_is_active", "flag_is_active"}
 )
+_WAFFLE_DECORATOR_FUNCTIONS = frozenset({"waffle_switch", "waffle_flag"})
 
 
 @dataclass(frozen=True)
@@ -553,32 +561,63 @@ class WaffleBindings:
 
     module_aliases: frozenset[str] = frozenset()
     direct_calls: dict[str, str] = field(default_factory=dict)
+    decorator_module_aliases: frozenset[str] = frozenset()
+    direct_decorators: dict[str, str] = field(default_factory=dict)
 
 
 def collect_waffle_bindings(tree):
     """Identify local symbols bound statically to Django Waffle in `tree`.
 
-    Only top-level or function-scoped `import waffle` (`as ...`), `import waffle.<submod>`
-    (without alias, binding `waffle`), and `from waffle import switch_is_active|
-    sample_is_active|flag_is_active` (`level == 0`) are accepted. Relative imports
-    and non-`waffle` modules are rejected.
+    Accepts top-level or function-scoped `import waffle` (`as ...`),
+    `import waffle.<submod>` (without alias, binding `waffle`),
+    `import waffle.decorators as <alias>`, `from waffle import decorators [as ...]`,
+    `from waffle import switch_is_active|sample_is_active|flag_is_active` (`level == 0`),
+    and `from waffle.decorators import waffle_switch|waffle_flag` (`level == 0`).
+    Relative imports and non-`waffle` modules are rejected.
     """
     module_aliases = set()
     direct_calls = {}
+    decorator_module_aliases = set()
+    direct_decorators = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "waffle":
                     module_aliases.add(alias.asname or "waffle")
+                elif alias.name == "waffle.decorators":
+                    if alias.asname:
+                        decorator_module_aliases.add(alias.asname)
+                    else:
+                        module_aliases.add("waffle")
                 elif alias.name.startswith("waffle.") and alias.asname is None:
                     module_aliases.add("waffle")
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "waffle":
-            for alias in node.names:
-                if alias.name in _WAFFLE_CHECK_FUNCTIONS:
-                    direct_calls[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "waffle":
+                for alias in node.names:
+                    if alias.name in _WAFFLE_CHECK_FUNCTIONS:
+                        direct_calls[alias.asname or alias.name] = alias.name
+                    elif alias.name == "decorators":
+                        decorator_module_aliases.add(alias.asname or "decorators")
+            elif node.module == "waffle.decorators":
+                for alias in node.names:
+                    if alias.name in _WAFFLE_DECORATOR_FUNCTIONS:
+                        direct_decorators[alias.asname or alias.name] = alias.name
+
+    # Top-level non-decorator definitions override imported Waffle names at module scope.
+    top_defs = {
+        stmt.name
+        for stmt in getattr(tree, "body", ())
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    for name in top_defs:
+        direct_calls.pop(name, None)
+        direct_decorators.pop(name, None)
+
     return WaffleBindings(
         module_aliases=frozenset(module_aliases),
         direct_calls=direct_calls,
+        decorator_module_aliases=frozenset(decorator_module_aliases),
+        direct_decorators=direct_decorators,
     )
 
 
@@ -931,6 +970,69 @@ def extract_waffle_flag(node, bindings, shadowed=frozenset()):
     return _valid_literal_flag_string(argument)
 
 
+def classify_waffle_decorator(node, bindings, shadowed=frozenset()):
+    """Return `'waffle_switch'` or `'waffle_flag'` when `node` matches Waffle decorator bindings."""
+    if not isinstance(node, ast.Call) or bindings is None:
+        return None
+    func = node.func
+    if isinstance(func, ast.Name):
+        if func.id not in shadowed and func.id in bindings.direct_decorators:
+            return bindings.direct_decorators[func.id]
+        return None
+    if isinstance(func, ast.Attribute):
+        if (
+            isinstance(func.value, ast.Name)
+            and func.value.id in bindings.decorator_module_aliases
+            and func.value.id not in shadowed
+            and func.attr in _WAFFLE_DECORATOR_FUNCTIONS
+        ):
+            return func.attr
+        if (
+            isinstance(func.value, ast.Attribute)
+            and func.value.attr == "decorators"
+            and isinstance(func.value.value, ast.Name)
+            and func.value.value.id in bindings.module_aliases
+            and func.value.value.id not in shadowed
+            and func.attr in _WAFFLE_DECORATOR_FUNCTIONS
+        ):
+            return func.attr
+    return None
+
+
+def _waffle_decorator_flag_argument(call, dec_fn):
+    """Extract the flag/switch AST node for `@waffle_switch(...)` or `@waffle_flag(...)`."""
+    expected_kw = "switch_name" if dec_fn == "waffle_switch" else "flag_name"
+    valid_flag_kws = {expected_kw, "name"}
+    if dec_fn == "waffle_flag":
+        valid_flag_kws.add("flag")
+    allowed_kws = valid_flag_kws | {"redirect_to"}
+
+    kw_map = {}
+    for kw in call.keywords:
+        if kw.arg is None or kw.arg not in allowed_kws:
+            return None
+        kw_map[kw.arg] = kw.value
+
+    if len(call.args) in {1, 2}:
+        if any(k in kw_map for k in valid_flag_kws):
+            return None
+        return call.args[0]
+    if not call.args:
+        matches = [kw_map[k] for k in (expected_kw, "name", "flag") if k in kw_map]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def extract_waffle_decorator_flag(node, bindings, shadowed=frozenset()):
+    """Return literal flag name for verified Django Waffle decorators, or None."""
+    dec_fn = classify_waffle_decorator(node, bindings, shadowed=shadowed)
+    if dec_fn is None:
+        return None
+    argument = _waffle_decorator_flag_argument(node, dec_fn)
+    return _valid_literal_flag_string(argument)
+
+
 def extract_request_feature_flag(node):
     """Return literal flag name for `request.feature("...")` or `self.request.feature("...")`.
 
@@ -1021,6 +1123,15 @@ class _FlagCheckVisitor(ast.NodeVisitor):
             qual_name = node.name
         self._functions.append(qual_name)
         parent_params = self._param_stack[-1] if self._param_stack else frozenset()
+        for dec in node.decorator_list:
+            waffle_dec_flag = extract_waffle_decorator_flag(
+                dec, self.waffle_bindings, shadowed=parent_params
+            )
+            if waffle_dec_flag:
+                self._record(
+                    waffle_dec_flag,
+                    getattr(dec, "lineno", getattr(node, "lineno", None)),
+                )
         self._param_stack.append(parent_params | _function_param_names(node))
         prev_in_fn = self._in_function
         self._in_function = True
@@ -1121,6 +1232,30 @@ def _detect_unsupported_patterns(
         feature_registry = build_feature_registry([(file_name, tree)])
     if feature_bindings is None:
         feature_bindings = collect_file_feature_bindings(file_name, tree, feature_registry)
+    for fn_or_cls, dec_shadowed, _cls in _iter_nodes_with_param_scopes(tree):
+        if not isinstance(fn_or_cls, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in fn_or_cls.decorator_list:
+            dec_fn = classify_waffle_decorator(dec, waffle_bindings, shadowed=dec_shadowed)
+            if dec_fn is not None and extract_waffle_decorator_flag(
+                dec, waffle_bindings, shadowed=dec_shadowed
+            ) is None:
+                lineno = getattr(dec, "lineno", getattr(fn_or_cls, "lineno", None))
+                key = (file_name, lineno, f"waffle.{dec_fn}")
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(
+                        {
+                            "file_name": file_name,
+                            "line_number": lineno,
+                            "pattern": f"waffle.{dec_fn}(<dynamic>)",
+                            "summary": (
+                                f"Decorator '@{dec_fn}(...)' at {file_name}:{lineno} "
+                                "uses a non-literal or unsupported flag argument and cannot be resolved statically."
+                            ),
+                        }
+                    )
+
     for node, shadowed, active_class in _iter_calls_with_param_scopes(tree):
         lineno = getattr(node, "lineno", None)
         if _is_request_feature_target(node.func) and extract_request_feature_flag(node) is None:

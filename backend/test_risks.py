@@ -347,11 +347,105 @@ class WorkflowService:
     return True
 
 
+def check_celery_async_semantics_and_negative_cases() -> bool:
+    """Ensure Celery async dispatches stay LOW risk without order/shared-state/HIGH risk."""
+    # 1. User snippet + shared-state & exception inside task must NOT infer HIGH risk or order
+    celery_src = '''
+from celery import shared_task
+
+def is_enabled(name):
+    return False
+
+@shared_task
+def process_payment(order):
+    if is_enabled("NEW_PAYMENT"):
+        if not order.get("payment_token"):
+            raise RuntimeError("Payment token missing")
+
+def checkout(order):
+    if is_enabled("NEW_CHECKOUT"):
+        order["payment_token"] = None
+        process_payment.delay(order)
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "app.py").write_text(celery_src, encoding="utf-8")
+        report = detect_risks(src)
+        pair = _find_pair(report, "NEW_CHECKOUT", "NEW_PAYMENT")
+        assert pair is not None, report
+        assert pair.risk_level == "LOW", pair
+        assert pair.risk_score == 10, pair
+        assert pair.should_generate_tests is False
+        assert pair.shared_symbols == [], pair
+        assert pair.reachable_exceptions == [], pair
+        ev = pair.evidence[0]
+        assert ev.signal_type == "SHARED_FUNCTION"
+        assert ev.details.get("relationship") == "async_task_dispatch"
+        assert ev.details.get("async_dispatch") is True
+        assert ev.details.get("ordered_flags") is None
+        assert ev.details.get("execution_order_guaranteed") is False
+
+    # 2. User bare @shared_task snippet + common dispatcher via .delay() / .apply_async()
+    common_disp_src = '''
+def is_enabled(name):
+    return False
+
+@shared_task
+def task_a():
+    if is_enabled("ALPHA_TASK"):
+        return 1
+
+@shared_task
+def task_b():
+    if is_enabled("BETA_TASK"):
+        return 2
+
+def dispatch_both():
+    task_a.delay()
+    task_b.apply_async()
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "disp.py").write_text(common_disp_src, encoding="utf-8")
+        disp_report = detect_risks(src)
+        disp_pair = _find_pair(disp_report, "ALPHA_TASK", "BETA_TASK")
+        assert disp_pair is not None and disp_pair.risk_level == "LOW" and disp_pair.risk_score == 10
+        assert disp_pair.evidence[0].details.get("ordered_flags") is None
+
+    # 3. Negated branch (`if not is_enabled`) and unrelated `@task` must not fabricate async dispatch
+    neg_src = '''
+from invoke import task
+
+def is_enabled(name):
+    return False
+
+@task
+def unverified_job():
+    if is_enabled("JOB_FLAG"):
+        return 1
+
+def caller_neg():
+    if not is_enabled("CALLER_FLAG"):
+        unverified_job.delay()
+'''
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "neg.py").write_text(neg_src, encoding="utf-8")
+        neg_report = detect_risks(src)
+        neg_pair = _find_pair(neg_report, "CALLER_FLAG", "JOB_FLAG")
+        assert neg_pair is not None
+        assert neg_pair.risk_score == 0 and neg_pair.evidence == [], neg_pair
+
+    print("celery async risk semantics & negative regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
     reachability_ok = check_reachability_optimization_regressions()
-    if sample_ok and synthetic_ok and reachability_ok:
+    celery_ok = check_celery_async_semantics_and_negative_cases()
+    if sample_ok and synthetic_ok and reachability_ok and celery_ok:
         return 0
     return 1
 
