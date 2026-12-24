@@ -317,12 +317,12 @@ jobs:
           echo "Redis NetworkSettings.Ports: $network_ports"
           echo "Redis docker port output: ${docker_port_out:-<none>}"
           python3 - "$host_port_bindings" "$network_ports" "$docker_port_out" <<'PY'
-import sys
-sys.path.insert(0, "backend")
-from test_v8_docker import assert_no_published_host_ports
-assert_no_published_host_ports(sys.argv[1], sys.argv[2], sys.argv[3])
-print("Redis host-port publication check: PASSED (0 host bindings)")
-PY
+          import sys
+          sys.path.insert(0, "backend")
+          from test_v8_docker import assert_no_published_host_ports
+          assert_no_published_host_ports(sys.argv[1], sys.argv[2], sys.argv[3])
+          print("Redis host-port publication check: PASSED (0 host bindings)")
+          PY
           docker compose -f compose.prod.yaml exec -T flaglens-backend python -c "from app.projects.queue import RedisAnalysisQueue; assert RedisAnalysisQueue().ping() is True; print('Backend Redis authenticated ping: OK')"
           docker compose -f compose.prod.yaml exec -T flaglens-worker python -c "from app.projects.queue import RedisAnalysisQueue; assert RedisAnalysisQueue().ping() is True; print('Worker Redis authenticated ping: OK')"
 
