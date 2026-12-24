@@ -458,10 +458,72 @@ def check_docker_container_if_available() -> bool:
         subprocess.run(["docker", "rmi", "-f", tag], capture_output=True, check=False)
 
 
+def assert_no_published_host_ports(
+    host_port_bindings_json: str,
+    network_ports_json: str,
+    docker_port_output: str = "",
+) -> None:
+    """Verify Docker metadata shows zero published host port bindings.
+
+    Container-internal exposed ports (for example ``{"6379/tcp": null}`` in
+    ``NetworkSettings.Ports`` with empty ``HostConfig.PortBindings``) do not
+    publish a host port and are allowed; any non-empty host binding or
+    ``docker port`` mapping fails closed.
+    """
+    try:
+        host_bindings = json.loads((host_port_bindings_json or "").strip() or "null")
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"Invalid HostConfig.PortBindings JSON: {exc}") from exc
+    try:
+        network_ports = json.loads((network_ports_json or "").strip() or "null")
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"Invalid NetworkSettings.Ports JSON: {exc}") from exc
+
+    published: list[tuple[str, str, object]] = []
+    for source_name, parsed in (
+        ("HostConfig.PortBindings", host_bindings),
+        ("NetworkSettings.Ports", network_ports),
+    ):
+        if parsed is None:
+            continue
+        if not isinstance(parsed, dict):
+            raise AssertionError(f"Unexpected {source_name} type: {type(parsed).__name__}")
+        for port_proto, bindings in parsed.items():
+            if bindings:
+                published.append((source_name, str(port_proto), bindings))
+
+    port_lines = [line.strip() for line in (docker_port_output or "").splitlines() if line.strip()]
+    if port_lines:
+        published.append(("docker port", "output", port_lines))
+
+    if published:
+        raise AssertionError(f"Container unexpectedly publishes host ports: {published}")
+
+
+def check_redis_host_port_validation() -> None:
+    """Verify internal exposed port metadata passes while host bindings fail closed."""
+    assert_no_published_host_ports("{}", '{"6379/tcp": null}', "")
+    assert_no_published_host_ports("null", '{"6379/tcp": []}', "\n")
+
+    for bad_args in (
+        ('{"6379/tcp": [{"HostIp": "127.0.0.1", "HostPort": "6379"}]}', '{"6379/tcp": null}', ""),
+        ("{}", '{"6379/tcp": [{"HostIp": "0.0.0.0", "HostPort": "6379"}]}', ""),
+        ("{}", '{"6379/tcp": null}', "6379/tcp -> 127.0.0.1:6379"),
+        ("not-json", "{}", ""),
+    ):
+        try:
+            assert_no_published_host_ports(*bad_args)
+            raise AssertionError(f"Expected host-port rejection for {bad_args!r}")
+        except AssertionError as exc:
+            if "Expected host-port rejection" in str(exc):
+                raise
+
+
 def main() -> int:
     check_dockerfile_structure()
     check_dockerignore_rules()
     check_compose_configuration()
+    check_redis_host_port_validation()
     check_live_uvicorn_startup_and_endpoints()
     check_docker_container_if_available()
     print("v8 container configuration and runtime smoke tests: PASSED.")

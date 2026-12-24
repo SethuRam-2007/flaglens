@@ -405,6 +405,35 @@ def check_prod_compose_and_docs() -> None:
     assert "flaglens_redis_data:" in prod_text
     assert "flaglens_workspaces:" in prod_text
 
+    # Unconditional regression check on the redis service block & port metadata helper
+    from test_v8_docker import assert_no_published_host_ports
+
+    redis_block_match = re.search(r"(?ms)^  redis:\n(.*?)(?=^  \S|\Z)", prod_text)
+    assert redis_block_match, "Missing redis service block in compose.prod.yaml"
+    redis_block = redis_block_match.group(1)
+    assert not re.search(r"(?m)^\s+ports:\s*$", redis_block), "compose.prod.yaml redis service must not declare ports"
+    assert "user: redis" in redis_block
+    assert "no-new-privileges:true" in redis_block
+    assert "read_only: true" in redis_block
+    assert "flaglens_internal" in redis_block
+    assert "--requirepass" in redis_block and "REDISCLI_AUTH" in redis_block
+
+    # 1. Internal exposed 6379/tcp (no host bindings) is allowed
+    assert_no_published_host_ports("{}", '{"6379/tcp": null}', "")
+    assert_no_published_host_ports("null", '{"6379/tcp": []}', "")
+    # 2. Published host ports on Redis are rejected fail-closed
+    for bad_host, bad_net, bad_port in (
+        ('{"6379/tcp": [{"HostIp": "127.0.0.1", "HostPort": "6379"}]}', '{"6379/tcp": null}', ""),
+        ("{}", '{"6379/tcp": [{"HostIp": "0.0.0.0", "HostPort": "6379"}]}', ""),
+        ("{}", '{"6379/tcp": null}', "6379/tcp -> 127.0.0.1:6379"),
+    ):
+        try:
+            assert_no_published_host_ports(bad_host, bad_net, bad_port)
+            raise AssertionError("Expected assert_no_published_host_ports to reject host port binding")
+        except AssertionError as exc:
+            if "Expected assert_no_published_host_ports" in str(exc):
+                raise
+
     try:
         import yaml  # type: ignore
 
