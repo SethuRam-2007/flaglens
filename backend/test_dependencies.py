@@ -233,8 +233,119 @@ def check_celery_async_task_dispatch():
     return True
 
 
+def check_cross_module_and_orm_graph_resolution():
+    """Verify cross-module imports, aliases, negative ambiguity safety, and shared ORM model nodes."""
+    from app.dependencies.analyzer import collect_unsupported_constructs
+
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "pkg").mkdir()
+        (src / "pkg" / "__init__.py").write_text(
+            "from .helpers import exported_helper\n",
+            encoding="utf-8",
+        )
+        (src / "pkg" / "helpers.py").write_text(
+            "def is_enabled(name):\n    return False\n\n"
+            "def exported_helper():\n"
+            "    if is_enabled('EXPORTED_FLAG'):\n        return 1\n    return 0\n\n"
+            "def dotted_call():\n    return 2\n\n"
+            "class Worker:\n"
+            "    def run(self):\n        return 3\n",
+            encoding="utf-8",
+        )
+        (src / "pkg" / "models.py").write_text(
+            "from django.db import models\n\n"
+            "class Order(models.Model):\n"
+            "    @classmethod\n"
+            "    def recent(cls):\n"
+            "        return cls.objects.all()\n",
+            encoding="utf-8",
+        )
+        (src / "pkg" / "tasks.py").write_text(
+            "from celery import shared_task\n\n"
+            "@shared_task\n"
+            "def async_sync():\n    return True\n",
+            encoding="utf-8",
+        )
+        (src / "service.py").write_text(
+            "import pkg.helpers\n"
+            "import pkg.helpers as ph\n"
+            "from pkg import exported_helper as alias_helper\n"
+            "import pkg.models as pm\n"
+            "import pkg.tasks\n"
+            "from external_missing import ghost_fn\n"
+            "if False:\n"
+            "    from pkg.helpers import dotted_call as maybe_fn\n"
+            "else:\n"
+            "    from pkg.tasks import async_sync as maybe_fn\n\n"
+            "def entry(shadow):\n"
+            "    if True:\n"
+            "        from pkg.helpers import dotted_call as local_fn\n"
+            "        local_fn()\n"
+            "    alias_helper()\n"
+            "    pkg.helpers.dotted_call()\n"
+            "    ph.Worker().run()\n"
+            "    pkg.tasks.async_sync.delay()\n"
+            "    ghost_fn()\n"
+            "    maybe_fn()\n"
+            "    pm.Order.objects.create()\n\n"
+            "def shadowed_test(pkg):\n"
+            "    pkg.helpers.dotted_call()\n",
+            encoding="utf-8",
+        )
+        (src / "billing.py").write_text(
+            "from pkg.models import Order\n\n"
+            "def purge(obj):\n"
+            "    Order.objects.filter(old=True).delete()\n"
+            "    obj.save()\n",
+            encoding="utf-8",
+        )
+
+        graph = build_graph(src)
+        sync_edges = {
+            (u, v)
+            for u, v, attrs in graph.edges(data=True)
+            if attrs.get("relation") == "calls"
+        }
+        async_edges = {
+            (u, v)
+            for u, v, attrs in graph.edges(data=True)
+            if attrs.get("relation") == "dispatches_async"
+        }
+
+        assert ("function:service.py:entry", "function:pkg/helpers.py:exported_helper") in sync_edges
+        assert ("function:service.py:entry", "function:pkg/helpers.py:dotted_call") in sync_edges
+        assert ("function:service.py:entry", "function:pkg/helpers.py:Worker.run") in sync_edges
+        assert ("function:service.py:entry", "function:pkg/tasks.py:async_sync") in async_edges
+
+        # Negative cases: shadowed param `pkg` and conflicting re-import `maybe_fn` must NOT create false edges.
+        assert ("function:service.py:shadowed_test", "function:pkg/helpers.py:dotted_call") not in sync_edges
+        assert ("function:service.py:entry", "function:pkg/tasks.py:async_sync") not in sync_edges
+
+        # Shared ORM model detected across pkg.models alias & direct Order import, including classmethod cls.objects
+        order_fns = _shared_functions(graph, "orm:Order")
+        assert order_fns is not None
+        assert ("service.py", "entry") in order_fns
+        assert ("billing.py", "purge") in order_fns
+        assert ("pkg/models.py", "Order.recent") in order_fns
+
+        unsupported = collect_unsupported_constructs(src)
+        assert any(
+            "uncertain model identity" in msg and ".save()" in msg and "'obj'" in msg
+            for msg in unsupported
+        ), unsupported
+        assert not any("cls" in msg for msg in unsupported), unsupported
+
+    print("cross-module imports, ambiguity guards, and ORM shared model graph: PASSED.")
+    return True
+
+
 def main():
-    if check_sample_app() and check_celery_async_task_dispatch():
+    if (
+        check_sample_app()
+        and check_celery_async_task_dispatch()
+        and check_cross_module_and_orm_graph_resolution()
+    ):
         return 0
     return 1
 

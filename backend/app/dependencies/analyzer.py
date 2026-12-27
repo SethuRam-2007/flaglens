@@ -19,6 +19,7 @@ use it. payment_token is shared because place_order writes the order field
 """
 
 import ast
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 
@@ -32,6 +33,898 @@ from app.discovery.scanner import (
     parse_project,
     validate_parsed_project_root,
 )
+
+
+_ORM_WRITE_METHODS = frozenset(
+    {
+        "create",
+        "update",
+        "delete",
+        "get_or_create",
+        "update_or_create",
+        "bulk_create",
+        "bulk_update",
+    }
+)
+_ORM_TUPLE_RETURN_WRITES = frozenset({"get_or_create", "update_or_create"})
+_ORM_INSTANCE_METHODS = frozenset({"create", "get", "first", "last", "earliest", "latest"})
+_ORM_QUERYSET_CHAIN_METHODS = frozenset(
+    {
+        "filter",
+        "exclude",
+        "all",
+        "select_related",
+        "prefetch_related",
+        "only",
+        "defer",
+        "order_by",
+        "distinct",
+        "select_for_update",
+        "using",
+        "annotate",
+        "none",
+    }
+)
+_ORM_READ_METHODS = _ORM_QUERYSET_CHAIN_METHODS | frozenset(
+    {
+        "get",
+        "first",
+        "last",
+        "earliest",
+        "latest",
+        "exists",
+        "count",
+        "values",
+        "values_list",
+        "aggregate",
+        "in_bulk",
+        "contains",
+    }
+)
+_ORM_ALL_MANAGER_METHODS = _ORM_WRITE_METHODS | _ORM_READ_METHODS
+_ORM_INSTANCE_CALL_KWARGS = frozenset(
+    {"force_insert", "force_update", "using", "update_fields", "keep_parents"}
+)
+_NON_ORM_RECEIVER_NAMES = frozenset(
+    {
+        "cache",
+        "caches",
+        "redis",
+        "redis_client",
+        "session",
+        "client",
+        "cursor",
+        "conn",
+        "storage",
+        "fs",
+        "path",
+        "file",
+        "fp",
+        "f",
+        "img",
+        "image",
+        "workbook",
+        "wb",
+        "canvas",
+        "fig",
+        "plt",
+        "form",
+        "modelform",
+        "response",
+        "resp",
+        "req",
+        "request",
+        "settings",
+        "os",
+        "shutil",
+        "logger",
+        "log",
+        "mock",
+    }
+)
+_DJANGO_MODEL_BASE_NAMES = frozenset(
+    {"Model", "AbstractUser", "AbstractBaseUser", "PermissionsMixin"}
+)
+
+
+@dataclass(frozen=True)
+class ScopeBindings:
+    """Resolved unambiguous imports and local shadowing for a module or function block."""
+
+    function_aliases: dict[str, tuple[str, str]]
+    class_aliases: dict[str, tuple[str, str]]
+    module_aliases: dict[str, str]
+    external_models: dict[str, str] = field(default_factory=dict)
+    django_models_modules: frozenset[str] = field(default_factory=frozenset)
+    django_model_bases: frozenset[str] = field(default_factory=frozenset)
+    has_django_import: bool = False
+    ambiguous_names: frozenset[str] = field(default_factory=frozenset)
+    assigned_non_imports: frozenset[str] = field(default_factory=frozenset)
+
+
+@dataclass(frozen=True)
+class DjangoModelIndex:
+    """Indexed project Django models, external model imports, and per-file Django context."""
+
+    model_symbols: dict[tuple[str, str], str]
+    external_models_by_file: dict[str, dict[str, str]]
+    file_django_context: dict[str, bool]
+    has_django_context: bool
+
+
+@dataclass(frozen=True)
+class OrmCallClassification:
+    """Conservative static classification of a Django ORM manager or instance call."""
+
+    kind: str  # "resolved" | "uncertain"
+    orm_symbol: str | None
+    mode: str  # "READ" | "WRITE"
+    operation: str
+    description: str
+    consumed_call_ids: frozenset[int] = frozenset()
+    consumed_attr_ids: frozenset[int] = frozenset()
+    returns_instance_symbol: str | None = None
+    returns_instance_class: tuple[str, str] | None = None
+    returns_tuple_symbol: str | None = None
+    returns_queryset_symbol: str | None = None
+    reason: str | None = None
+
+
+def _dotted_name(expr):
+    """Return dotted string for Name / chained Attribute expressions, else None."""
+    parts = []
+    cur = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _resolve_module_expr(expr, module_aliases, shadowed=None):
+    """Resolve `mod`, `alias`, or `pkg.submod` to a project file if unambiguous and unshadowed."""
+    dotted = _dotted_name(expr)
+    if not dotted:
+        return None
+    root = dotted.split(".", 1)[0]
+    if shadowed and root in shadowed:
+        return None
+    return module_aliases.get(dotted)
+
+
+def _iter_scope_statements(statements):
+    """Yield statements within a single lexical scope (do not enter nested defs/classes)."""
+    stack = list(reversed(statements or ()))
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield stmt
+        nested = []
+        for field_name in ("body", "orelse", "finalbody"):
+            child_list = getattr(stmt, field_name, None)
+            if isinstance(child_list, list):
+                nested.extend(child_list)
+        handlers = getattr(stmt, "handlers", None)
+        if isinstance(handlers, list):
+            for handler in handlers:
+                if isinstance(getattr(handler, "body", None), list):
+                    nested.extend(handler.body)
+        cases = getattr(stmt, "cases", None)
+        if isinstance(cases, list):
+            for case in cases:
+                if isinstance(getattr(case, "body", None), list):
+                    nested.extend(case.body)
+        if nested:
+            stack.extend(reversed(nested))
+
+
+def _record_non_import_targets(stmt, assigned):
+    targets = []
+    if isinstance(stmt, ast.Assign):
+        targets = stmt.targets
+    elif isinstance(stmt, ast.AnnAssign):
+        targets = [stmt.target]
+    elif isinstance(stmt, ast.AugAssign):
+        targets = [stmt.target]
+    elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+        targets = [stmt.target]
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        targets = [item.optional_vars for item in stmt.items if item.optional_vars is not None]
+    for target in targets:
+        for sub in ast.walk(target):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                assigned.add(sub.id)
+
+
+def _collect_raw_scope_bindings(
+    statements,
+    file_name,
+    known_files,
+    functions_by_file,
+    classes_by_file,
+    *,
+    is_function_scope=False,
+):
+    fn_cands = {}
+    cls_cands = {}
+    mod_cands = {}
+    ext_model_cands = {}
+    models_mods = set()
+    model_bases = set()
+    has_django = False
+    assigned_non_imports = set()
+    imported_local_names = set()
+    unresolved_from_init = []
+
+    for stmt in _iter_scope_statements(statements):
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local_name = alias.asname or alias.name
+                imported_local_names.add(local_name.split(".", 1)[0])
+                if alias.name == "django" or alias.name.startswith("django."):
+                    has_django = True
+                    if alias.name == "django.db.models" and alias.asname:
+                        models_mods.add(alias.asname)
+                module_file = _module_to_file(alias.name, known_files)
+                if module_file is not None:
+                    mod_cands.setdefault(local_name, set()).add(module_file)
+                else:
+                    mod_cands.setdefault(local_name, set()).add(None)
+        elif isinstance(stmt, ast.ImportFrom):
+            full_mod = stmt.module or ""
+            if stmt.level == 0 and (full_mod == "django" or full_mod.startswith("django.")):
+                has_django = True
+                if full_mod == "django.db":
+                    for alias in stmt.names:
+                        if alias.name == "models":
+                            models_mods.add(alias.asname or alias.name)
+                elif full_mod == "django.db.models" or full_mod.startswith("django.db.models."):
+                    for alias in stmt.names:
+                        if alias.name in _DJANGO_MODEL_BASE_NAMES:
+                            model_bases.add(alias.asname or alias.name)
+                elif full_mod == "django.contrib.auth.models":
+                    for alias in stmt.names:
+                        if alias.name == "*":
+                            continue
+                        local_name = alias.asname or alias.name
+                        if alias.name in _DJANGO_MODEL_BASE_NAMES:
+                            model_bases.add(local_name)
+                        if alias.name[:1].isupper():
+                            ext_model_cands.setdefault(local_name, set()).add(f"orm:{alias.name}")
+            elif full_mod == "models" or full_mod.endswith(".models"):
+                has_django = True
+                module_file_check = _resolve_import_from(
+                    file_name, stmt.module, stmt.level, known_files
+                )
+                if module_file_check is None:
+                    for alias in stmt.names:
+                        if alias.name == "*":
+                            continue
+                        local_name = alias.asname or alias.name
+                        if alias.name[:1].isupper():
+                            ext_model_cands.setdefault(local_name, set()).add(f"orm:{alias.name}")
+
+            module_file = _resolve_import_from(file_name, stmt.module, stmt.level, known_files)
+            base_parts = _resolve_base_parts(file_name, stmt.module, stmt.level)
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                local_name = alias.asname or alias.name
+                imported_local_names.add(local_name)
+                matched = False
+                if module_file is not None:
+                    if alias.name in functions_by_file.get(module_file, set()):
+                        fn_cands.setdefault(local_name, set()).add((module_file, alias.name))
+                        matched = True
+                    if alias.name in classes_by_file.get(module_file, {}):
+                        cls_cands.setdefault(local_name, set()).add((module_file, alias.name))
+                        matched = True
+                if base_parts is not None:
+                    sub_file = _parts_to_file([*base_parts, *alias.name.split(".")], known_files)
+                    if sub_file is not None:
+                        mod_cands.setdefault(local_name, set()).add(sub_file)
+                        matched = True
+                if not matched and module_file is not None and module_file.endswith("/__init__.py"):
+                    unresolved_from_init.append((local_name, module_file, alias.name))
+                elif not matched:
+                    # Record sentinel None so conflicting re-imports with unknown target stay ambiguous.
+                    fn_cands.setdefault(local_name, set()).add(None)
+                    cls_cands.setdefault(local_name, set()).add(None)
+        elif is_function_scope:
+            _record_non_import_targets(stmt, assigned_non_imports)
+
+    return {
+        "fn_cands": fn_cands,
+        "cls_cands": cls_cands,
+        "mod_cands": mod_cands,
+        "ext_model_cands": ext_model_cands,
+        "models_mods": models_mods,
+        "model_bases": model_bases,
+        "has_django": has_django,
+        "assigned_non_imports": assigned_non_imports - imported_local_names,
+        "unresolved_from_init": unresolved_from_init,
+    }
+
+
+def _finalize_scope_bindings(raw):
+    ambiguous = set()
+    fn_aliases = {}
+    for name, cands in raw["fn_cands"].items():
+        real = {c for c in cands if c is not None}
+        if len(cands) == 1 and len(real) == 1:
+            fn_aliases[name] = next(iter(real))
+        elif len(cands) > 1:
+            ambiguous.add(name)
+
+    cls_aliases = {}
+    for name, cands in raw["cls_cands"].items():
+        real = {c for c in cands if c is not None}
+        if len(cands) == 1 and len(real) == 1:
+            cls_aliases[name] = next(iter(real))
+        elif len(cands) > 1:
+            ambiguous.add(name)
+
+    mod_aliases = {}
+    for name, cands in raw["mod_cands"].items():
+        real = {c for c in cands if c is not None}
+        if len(cands) == 1 and len(real) == 1:
+            mod_aliases[name] = next(iter(real))
+        elif len(cands) > 1:
+            ambiguous.add(name)
+
+    ext_models = {}
+    for name, cands in raw["ext_model_cands"].items():
+        if len(cands) == 1 and name not in cls_aliases and name not in ambiguous:
+            ext_models[name] = next(iter(cands))
+
+    return ScopeBindings(
+        function_aliases=fn_aliases,
+        class_aliases=cls_aliases,
+        module_aliases=mod_aliases,
+        external_models=ext_models,
+        django_models_modules=frozenset(raw["models_mods"]),
+        django_model_bases=frozenset(raw["model_bases"]),
+        has_django_import=bool(raw["has_django"]),
+        ambiguous_names=frozenset(ambiguous),
+        assigned_non_imports=frozenset(raw["assigned_non_imports"]),
+    )
+
+
+def _build_module_scope_bindings(parsed_files, known_files, functions_by_file, classes_by_file):
+    """Build module-level import bindings for every file, including 1-hop __init__.py re-exports."""
+    raw_by_file = {}
+    base_by_file = {}
+    for file_name, tree in parsed_files:
+        raw = _collect_raw_scope_bindings(
+            tree.body,
+            file_name,
+            known_files,
+            functions_by_file,
+            classes_by_file,
+            is_function_scope=False,
+        )
+        raw_by_file[file_name] = raw
+        base_by_file[file_name] = _finalize_scope_bindings(raw)
+
+    # Resolve unambiguous single-hop re-exports through package __init__.py files.
+    bindings_by_file = {}
+    for file_name, _tree in parsed_files:
+        raw = raw_by_file[file_name]
+        if raw["unresolved_from_init"]:
+            for local_name, init_file, exported_name in raw["unresolved_from_init"]:
+                init_b = base_by_file.get(init_file)
+                if not init_b or exported_name in init_b.ambiguous_names:
+                    continue
+                if exported_name in init_b.function_aliases:
+                    raw["fn_cands"].setdefault(local_name, set()).add(
+                        init_b.function_aliases[exported_name]
+                    )
+                elif exported_name in init_b.class_aliases:
+                    raw["cls_cands"].setdefault(local_name, set()).add(
+                        init_b.class_aliases[exported_name]
+                    )
+                elif exported_name in init_b.module_aliases:
+                    raw["mod_cands"].setdefault(local_name, set()).add(
+                        init_b.module_aliases[exported_name]
+                    )
+                elif exported_name in init_b.external_models:
+                    raw["ext_model_cands"].setdefault(local_name, set()).add(
+                        init_b.external_models[exported_name]
+                    )
+        finalized = _finalize_scope_bindings(raw)
+        fn_aliases = dict(finalized.function_aliases)
+        for fn_name in functions_by_file.get(file_name, set()):
+            fn_aliases[fn_name] = (file_name, fn_name)
+        cls_aliases = dict(finalized.class_aliases)
+        for cls_name in classes_by_file.get(file_name, {}):
+            cls_aliases[cls_name] = (file_name, cls_name)
+        bindings_by_file[file_name] = ScopeBindings(
+            function_aliases=fn_aliases,
+            class_aliases=cls_aliases,
+            module_aliases=finalized.module_aliases,
+            external_models=finalized.external_models,
+            django_models_modules=finalized.django_models_modules,
+            django_model_bases=finalized.django_model_bases,
+            has_django_import=finalized.has_django_import,
+            ambiguous_names=finalized.ambiguous_names,
+            assigned_non_imports=finalized.assigned_non_imports,
+        )
+    return bindings_by_file
+
+
+def merge_function_scope_bindings(
+    base_bindings: ScopeBindings,
+    fn_body,
+    file_name,
+    known_files,
+    functions_by_file,
+    classes_by_file,
+    *,
+    shadowed_params=(),
+) -> ScopeBindings:
+    """Overlay unambiguous function-local imports onto module bindings, respecting shadowing."""
+    raw = _collect_raw_scope_bindings(
+        fn_body,
+        file_name,
+        known_files,
+        functions_by_file,
+        classes_by_file,
+        is_function_scope=True,
+    )
+    local_b = _finalize_scope_bindings(raw)
+    blocked = set(shadowed_params) | set(local_b.assigned_non_imports) | set(local_b.ambiguous_names)
+
+    if (
+        not local_b.function_aliases
+        and not local_b.class_aliases
+        and not local_b.module_aliases
+        and not local_b.external_models
+        and not local_b.ambiguous_names
+        and not local_b.has_django_import
+    ):
+        fn_aliases = (
+            {k: v for k, v in base_bindings.function_aliases.items() if k not in blocked}
+            if not blocked.isdisjoint(base_bindings.function_aliases)
+            else base_bindings.function_aliases
+        )
+        cls_aliases = (
+            {k: v for k, v in base_bindings.class_aliases.items() if k not in blocked}
+            if not blocked.isdisjoint(base_bindings.class_aliases)
+            else base_bindings.class_aliases
+        )
+        mod_roots_blocked = any(k.split(".", 1)[0] in blocked for k in base_bindings.module_aliases)
+        mod_aliases = (
+            {
+                k: v
+                for k, v in base_bindings.module_aliases.items()
+                if k.split(".", 1)[0] not in blocked
+            }
+            if mod_roots_blocked
+            else base_bindings.module_aliases
+        )
+        ext_models = (
+            {k: v for k, v in base_bindings.external_models.items() if k not in blocked}
+            if not blocked.isdisjoint(base_bindings.external_models)
+            else base_bindings.external_models
+        )
+        return ScopeBindings(
+            function_aliases=fn_aliases,
+            class_aliases=cls_aliases,
+            module_aliases=mod_aliases,
+            external_models=ext_models,
+            django_models_modules=base_bindings.django_models_modules,
+            django_model_bases=base_bindings.django_model_bases,
+            has_django_import=base_bindings.has_django_import,
+            ambiguous_names=base_bindings.ambiguous_names,
+            assigned_non_imports=blocked,
+        )
+
+    fn_aliases = {k: v for k, v in base_bindings.function_aliases.items() if k not in blocked}
+    fn_aliases.update(local_b.function_aliases)
+
+    cls_aliases = {k: v for k, v in base_bindings.class_aliases.items() if k not in blocked}
+    cls_aliases.update(local_b.class_aliases)
+
+    mod_aliases = {
+        k: v
+        for k, v in base_bindings.module_aliases.items()
+        if k.split(".", 1)[0] not in blocked
+    }
+    mod_aliases.update(local_b.module_aliases)
+
+    ext_models = {k: v for k, v in base_bindings.external_models.items() if k not in blocked}
+    ext_models.update(local_b.external_models)
+
+    return ScopeBindings(
+        function_aliases=fn_aliases,
+        class_aliases=cls_aliases,
+        module_aliases=mod_aliases,
+        external_models=ext_models,
+        django_models_modules=base_bindings.django_models_modules | local_b.django_models_modules,
+        django_model_bases=base_bindings.django_model_bases | local_b.django_model_bases,
+        has_django_import=base_bindings.has_django_import or local_b.has_django_import,
+        ambiguous_names=base_bindings.ambiguous_names | local_b.ambiguous_names,
+        assigned_non_imports=blocked,
+    )
+
+
+def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file):
+    """Identify declared Django ORM Model subclasses and per-file Django usage context."""
+    class_bases = {}
+    confirmed = set()
+    file_django_context = {}
+
+    for file_name, tree in parsed_files:
+        bindings = module_bindings_by_file[file_name]
+        models_mods = set(bindings.django_models_modules)
+        if bindings.has_django_import:
+            models_mods.add("models")
+        file_has_django = bindings.has_django_import or bool(bindings.external_models)
+
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            ref = (file_name, node.name)
+            class_bases[ref] = list(node.bases)
+            for base in node.bases:
+                dotted = _dotted_name(base)
+                if isinstance(base, ast.Name) and base.id in bindings.django_model_bases:
+                    confirmed.add(ref)
+                    file_has_django = True
+                    break
+                if dotted and "." in dotted:
+                    root, attr = dotted.rsplit(".", 1)
+                    if root in models_mods and attr in _DJANGO_MODEL_BASE_NAMES:
+                        confirmed.add(ref)
+                        file_has_django = True
+                        break
+
+        if not file_has_django:
+            for sub in ast.walk(tree):
+                if (
+                    isinstance(sub, ast.Attribute)
+                    and sub.attr == "objects"
+                    and isinstance(sub.value, (ast.Name, ast.Attribute))
+                ):
+                    file_has_django = True
+                    break
+        file_django_context[file_name] = file_has_django
+
+    # Propagate project-local subclasses of confirmed Django Models.
+    changed = True
+    while changed:
+        changed = False
+        for (file_name, cls_name), bases in class_bases.items():
+            ref = (file_name, cls_name)
+            if ref in confirmed:
+                continue
+            bindings = module_bindings_by_file[file_name]
+            for base in bases:
+                target = None
+                if isinstance(base, ast.Name):
+                    target = bindings.class_aliases.get(base.id)
+                else:
+                    mod_file = (
+                        _resolve_module_expr(base.value, bindings.module_aliases)
+                        if isinstance(base, ast.Attribute)
+                        else None
+                    )
+                    if mod_file and base.attr in classes_by_file.get(mod_file, {}):
+                        target = (mod_file, base.attr)
+                if target in confirmed:
+                    confirmed.add(ref)
+                    file_django_context[file_name] = True
+                    changed = True
+                    break
+
+    name_counts = {}
+    for _file_name, cls_name in confirmed:
+        name_counts[cls_name] = name_counts.get(cls_name, 0) + 1
+
+    model_symbols = {
+        (file_name, cls_name): (
+            f"orm:{cls_name}"
+            if name_counts.get(cls_name, 0) == 1
+            else f"orm:{file_name}:{cls_name}"
+        )
+        for file_name, cls_name in confirmed
+    }
+    ext_models_by_file = {
+        file_name: dict(module_bindings_by_file[file_name].external_models)
+        for file_name, _tree in parsed_files
+    }
+    return DjangoModelIndex(
+        model_symbols=model_symbols,
+        external_models_by_file=ext_models_by_file,
+        file_django_context=file_django_context,
+        has_django_context=any(file_django_context.values()),
+    )
+
+
+def _canonical_orm_symbol_for_class(owner_file, cls_name, orm_index):
+    existing = orm_index.model_symbols.get((owner_file, cls_name))
+    if existing is not None:
+        return existing
+    return f"orm:{cls_name}"
+
+
+def _resolve_orm_model_expr(expr, bindings, classes_by_file, orm_index, shadowed=None):
+    """Resolve `<Model>` or `pkg.models.<Model>` statically to (orm_symbol, class_ref_or_None)."""
+    if isinstance(expr, ast.Name):
+        name = expr.id
+        if shadowed and name in shadowed:
+            return None, None
+        if name in bindings.ambiguous_names:
+            return None, None
+        cls_ref = bindings.class_aliases.get(name)
+        if cls_ref is not None:
+            return _canonical_orm_symbol_for_class(cls_ref[0], cls_ref[1], orm_index), cls_ref
+        ext_sym = bindings.external_models.get(name)
+        if ext_sym is not None:
+            return ext_sym, None
+        return None, None
+    if isinstance(expr, ast.Attribute):
+        mod_file = _resolve_module_expr(expr.value, bindings.module_aliases, shadowed=shadowed)
+        if mod_file and expr.attr in classes_by_file.get(mod_file, {}):
+            cls_ref = (mod_file, expr.attr)
+            return _canonical_orm_symbol_for_class(mod_file, expr.attr, orm_index), cls_ref
+    return None, None
+
+
+def classify_orm_call(
+    call_node,
+    *,
+    bindings,
+    classes_by_file,
+    orm_index,
+    local_orm_instances=None,
+    local_querysets=None,
+    current_class_ref=None,
+    receiver_name=None,
+    shadowed=None,
+    file_name="",
+    fn_label="",
+    in_flag_scope=False,
+):
+    """Conservatively classify Django ORM manager chains and model instance save/delete calls."""
+    local_orm_instances = local_orm_instances or {}
+    local_querysets = local_querysets or {}
+    shadowed_set = set(shadowed or ())
+
+    # Walk chained call expressions (e.g., Model.objects.filter(...).exclude(...).delete()).
+    chain_calls = []
+    chain_ops = []
+    cur = call_node
+    while isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+        chain_calls.append(cur)
+        chain_ops.append(cur.func.attr)
+        cur = cur.func.value
+    chain_calls.reverse()
+    chain_ops.reverse()
+
+    if not chain_ops:
+        return None
+
+    last_op = chain_ops[-1]
+
+    # Case 1: Explicit Django `<Model>.objects.<ops>(...)` manager / queryset chain
+    if (
+        isinstance(cur, ast.Attribute)
+        and cur.attr == "objects"
+        and last_op in _ORM_ALL_MANAGER_METHODS
+    ):
+        model_expr = cur.value
+        orm_symbol, cls_ref = _resolve_orm_model_expr(
+            model_expr, bindings, classes_by_file, orm_index, shadowed=shadowed_set
+        )
+        if (
+            orm_symbol is None
+            and isinstance(model_expr, ast.Name)
+            and receiver_name
+            and model_expr.id == receiver_name
+            and current_class_ref is not None
+        ):
+            cls_ref = current_class_ref
+            orm_symbol = _canonical_orm_symbol_for_class(
+                current_class_ref[0], current_class_ref[1], orm_index
+            )
+        if orm_symbol is None:
+            # Conservative fallback for unimported/self-contained ORM snippets with PascalCase Model.objects.<op>()
+            if (
+                isinstance(model_expr, ast.Name)
+                and model_expr.id not in shadowed_set
+                and model_expr.id not in bindings.ambiguous_names
+                and model_expr.id[:1].isupper()
+                and model_expr.id not in {"self", "cls"}
+            ):
+                orm_symbol = f"orm:{model_expr.id}"
+        consumed_calls = frozenset(id(c) for c in chain_calls[:-1])
+        consumed_attrs = frozenset({id(cur)})
+        desc = f"{_dotted_name(model_expr) or '<dynamic>'}.objects.{'.'.join(chain_ops)}()"
+
+        if orm_symbol is None:
+            model_desc = _dotted_name(model_expr) or "<dynamic>"
+            reason = (
+                f"{file_name}:{fn_label}:{call_node.lineno}: ORM .objects.{last_op}() on "
+                f"'{model_desc}' has uncertain model identity and cannot be mapped statically."
+            )
+            return OrmCallClassification(
+                kind="uncertain",
+                orm_symbol=None,
+                mode="WRITE" if last_op in _ORM_WRITE_METHODS else "READ",
+                operation=last_op,
+                description=desc,
+                consumed_call_ids=consumed_calls,
+                consumed_attr_ids=consumed_attrs,
+                reason=reason,
+            )
+
+        is_write = any(op in _ORM_WRITE_METHODS for op in chain_ops)
+        mode = "WRITE" if is_write else "READ"
+        op_name = (
+            last_op
+            if last_op in _ORM_WRITE_METHODS
+            else next((op for op in reversed(chain_ops) if op in _ORM_WRITE_METHODS), last_op)
+        )
+        ret_inst_sym = orm_symbol if last_op in _ORM_INSTANCE_METHODS else None
+        ret_inst_cls = cls_ref if last_op in _ORM_INSTANCE_METHODS else None
+        ret_tuple_sym = orm_symbol if last_op in _ORM_TUPLE_RETURN_WRITES else None
+        ret_qs_sym = (
+            orm_symbol if (not is_write and last_op in _ORM_QUERYSET_CHAIN_METHODS) else None
+        )
+        return OrmCallClassification(
+            kind="resolved",
+            orm_symbol=orm_symbol,
+            mode=mode,
+            operation=op_name,
+            description=desc,
+            consumed_call_ids=consumed_calls,
+            consumed_attr_ids=consumed_attrs,
+            returns_instance_symbol=ret_inst_sym,
+            returns_instance_class=ret_inst_cls,
+            returns_tuple_symbol=ret_tuple_sym,
+            returns_queryset_symbol=ret_qs_sym,
+        )
+
+    # Case 2: Chained operations on a tracked local QuerySet variable (e.g., `qs = Order.objects.filter(...); qs.delete()`)
+    if (
+        isinstance(cur, ast.Name)
+        and cur.id in local_querysets
+        and last_op in _ORM_ALL_MANAGER_METHODS
+    ):
+        orm_symbol = local_querysets[cur.id]
+        consumed_calls = frozenset(id(c) for c in chain_calls[:-1])
+        is_write = any(op in _ORM_WRITE_METHODS for op in chain_ops)
+        mode = "WRITE" if is_write else "READ"
+        op_name = (
+            last_op
+            if last_op in _ORM_WRITE_METHODS
+            else next((op for op in reversed(chain_ops) if op in _ORM_WRITE_METHODS), last_op)
+        )
+        ret_inst_sym = orm_symbol if last_op in _ORM_INSTANCE_METHODS else None
+        ret_tuple_sym = orm_symbol if last_op in _ORM_TUPLE_RETURN_WRITES else None
+        ret_qs_sym = (
+            orm_symbol if (not is_write and last_op in _ORM_QUERYSET_CHAIN_METHODS) else None
+        )
+        return OrmCallClassification(
+            kind="resolved",
+            orm_symbol=orm_symbol,
+            mode=mode,
+            operation=op_name,
+            description=f"{cur.id}.{'.'.join(chain_ops)}()",
+            consumed_call_ids=consumed_calls,
+            returns_instance_symbol=ret_inst_sym,
+            returns_tuple_symbol=ret_tuple_sym,
+            returns_queryset_symbol=ret_qs_sym,
+        )
+
+    # Case 3: Direct instance `instance.save()` / `instance.delete()` (single call, not chained `.objects`)
+    if len(chain_calls) == 1 and last_op in {"save", "delete"}:
+        recv = call_node.func.value
+        # 3a. Known `self.save()` / `self.delete()` inside a Django Model class
+        if (
+            isinstance(recv, ast.Name)
+            and receiver_name
+            and recv.id == receiver_name
+            and current_class_ref is not None
+        ):
+            if current_class_ref in orm_index.model_symbols:
+                return OrmCallClassification(
+                    kind="resolved",
+                    orm_symbol=orm_index.model_symbols[current_class_ref],
+                    mode="WRITE",
+                    operation=last_op,
+                    description=f"{recv.id}.{last_op}()",
+                )
+            return None
+
+        # 3b. Statically typed local/annotated ORM model instance
+        if isinstance(recv, ast.Name) and recv.id in local_orm_instances:
+            return OrmCallClassification(
+                kind="resolved",
+                orm_symbol=local_orm_instances[recv.id],
+                mode="WRITE",
+                operation=last_op,
+                description=f"{recv.id}.{last_op}()",
+            )
+
+        # 3c. Conservative uncertain ORM model identity detection (`obj.save()` / `obj.delete()` with 0 positional args)
+        if call_node.args:
+            return None
+        kw_names = {kw.arg for kw in call_node.keywords if kw.arg is not None}
+        if "commit" in kw_names or (kw_names and not kw_names.issubset(_ORM_INSTANCE_CALL_KWARGS)):
+            return None
+        if isinstance(recv, ast.Name):
+            recv_lower = recv.id.lower()
+            if (
+                recv_lower in _NON_ORM_RECEIVER_NAMES
+                or recv.id == receiver_name
+                or recv.id in bindings.module_aliases
+                or recv.id in bindings.class_aliases
+            ):
+                return None
+        file_has_django = orm_index.file_django_context.get(file_name, False)
+        has_orm_kwargs = bool(kw_names & _ORM_INSTANCE_CALL_KWARGS)
+        if not (file_has_django or has_orm_kwargs or in_flag_scope):
+            return None
+
+        recv_desc = _dotted_name(recv) or "<expr>"
+        reason = (
+            f"{file_name}:{fn_label}:{call_node.lineno}: ORM .{last_op}() on "
+            f"'{recv_desc}' has uncertain model identity and cannot be mapped statically."
+        )
+        return OrmCallClassification(
+            kind="uncertain",
+            orm_symbol=None,
+            mode="WRITE",
+            operation=last_op,
+            description=f"{recv_desc}.{last_op}()",
+            reason=reason,
+        )
+
+    return None
+
+
+def _build_dependency_context(parsed_files, files):
+    """Build shared function/class/import/ORM context once for dependency and unsupported analysis."""
+    known_files = set(files)
+    functions = _index_functions(parsed_files)
+    functions_by_file = {file_name: set(names) for file_name, names in functions.items()}
+    classes_by_file = _index_classes(parsed_files)
+    module_bindings_by_file = _build_module_scope_bindings(
+        parsed_files, known_files, functions_by_file, classes_by_file
+    )
+    orm_index = _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
+    return {
+        "known_files": known_files,
+        "functions": functions,
+        "functions_by_file": functions_by_file,
+        "classes_by_file": classes_by_file,
+        "module_bindings_by_file": module_bindings_by_file,
+        "orm_index": orm_index,
+    }
+
+
+def _file_has_flag_check(tree):
+    """Lightweight check whether a file mentions flag APIs for conservative ORM uncertainty filtering."""
+    for sub in ast.walk(tree):
+        if isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Name) and sub.func.id in {
+                "is_enabled",
+                "switch_is_active",
+                "sample_is_active",
+                "flag_is_active",
+            }:
+                return True
+            if isinstance(sub.func, ast.Attribute) and sub.func.attr in {
+                "feature",
+                "has_feature",
+            }:
+                return True
+    return False
 
 
 def build_graph(
@@ -69,7 +962,8 @@ def build_graph(
 
     parsed_files = parsed_project.parsed_files
     files = [file_name for file_name, _tree in parsed_files]
-    functions = _index_functions(parsed_files)
+    dep_ctx = _build_dependency_context(parsed_files, files)
+    functions = dep_ctx["functions"]
 
     graph = nx.DiGraph()
     _add_files_and_functions(graph, parsed_files)
@@ -92,10 +986,12 @@ def build_graph(
         files,
         functions,
         module_scope_files=module_scope_files,
+        dep_ctx=dep_ctx,
     )
     graph.graph["shared_variables"] = _find_shared_variables(
         parsed_files,
         module_scope_files=module_scope_files,
+        dep_ctx=dep_ctx,
     )
     return graph
 
@@ -421,13 +1317,16 @@ def _index_celery_tasks(parsed_files):
     return tasks_by_file
 
 
-def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=None):
+def _add_call_edges(
+    graph, parsed_files, files, functions, module_scope_files=None, *, dep_ctx=None
+):
     """Connect functions, class methods, and flagged module scopes to callees."""
-    known_files = set(files)
-    functions_by_file = {
-        file_name: set(names) for file_name, names in functions.items()
-    }
-    classes_by_file = _index_classes(parsed_files)
+    if dep_ctx is None:
+        dep_ctx = _build_dependency_context(parsed_files, files)
+    known_files = dep_ctx["known_files"]
+    functions_by_file = dep_ctx["functions_by_file"]
+    classes_by_file = dep_ctx["classes_by_file"]
+    module_bindings_by_file = dep_ctx["module_bindings_by_file"]
     celery_tasks_by_file = _index_celery_tasks(parsed_files)
     flagged_modules = set(module_scope_files or ())
 
@@ -439,21 +1338,21 @@ def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=No
                 graph.add_edge(caller_id, async_id, relation="dispatches_async")
 
     for file_name, tree in parsed_files:
-        aliases = _function_aliases(tree, file_name, known_files, functions_by_file)
-        class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
-        modules = _module_aliases(tree, file_name, known_files)
+        base_bindings = module_bindings_by_file[file_name]
 
         if file_name in flagged_modules:
             caller_id = _function_id(file_name, "<module>")
             mod_visitor = _CallVisitor(
                 caller_id=caller_id,
                 current_file=file_name,
-                aliases=aliases,
-                class_aliases=class_aliases,
-                modules=modules,
+                aliases=base_bindings.function_aliases,
+                class_aliases=base_bindings.class_aliases,
+                modules=base_bindings.module_aliases,
                 functions_by_file=functions_by_file,
                 classes_by_file=classes_by_file,
                 celery_tasks_by_file=celery_tasks_by_file,
+                known_files=known_files,
+                base_bindings=base_bindings,
             )
             for stmt in tree.body:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -467,12 +1366,14 @@ def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=No
                 visitor = _CallVisitor(
                     caller_id=caller_id,
                     current_file=file_name,
-                    aliases=aliases,
-                    class_aliases=class_aliases,
-                    modules=modules,
+                    aliases=base_bindings.function_aliases,
+                    class_aliases=base_bindings.class_aliases,
+                    modules=base_bindings.module_aliases,
                     functions_by_file=functions_by_file,
                     classes_by_file=classes_by_file,
                     celery_tasks_by_file=celery_tasks_by_file,
+                    known_files=known_files,
+                    base_bindings=base_bindings,
                 )
                 visitor.visit(node)
                 _record_edges(caller_id, visitor)
@@ -487,15 +1388,17 @@ def _add_call_edges(graph, parsed_files, files, functions, module_scope_files=No
                     visitor = _CallVisitor(
                         caller_id=caller_id,
                         current_file=file_name,
-                        aliases=aliases,
-                        class_aliases=class_aliases,
-                        modules=modules,
+                        aliases=base_bindings.function_aliases,
+                        class_aliases=base_bindings.class_aliases,
+                        modules=base_bindings.module_aliases,
                         functions_by_file=functions_by_file,
                         classes_by_file=classes_by_file,
                         current_class=node.name,
                         receiver_name=receiver_name,
                         receiver_kind=receiver_kind,
                         celery_tasks_by_file=celery_tasks_by_file,
+                        known_files=known_files,
+                        base_bindings=base_bindings,
                     )
                     visitor.visit(item)
                     _record_edges(caller_id, visitor)
@@ -510,24 +1413,39 @@ def _method_receiver(fn_node, method_kind):
     return args[0].arg, method_kind
 
 
-def _find_shared_variables(parsed_files, module_scope_files=None):
+def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=None):
     """Return names used by at least two functions, methods, or flagged module scopes.
 
-    Counts module variables, dictionary keys, and class-scoped instance/class
-    attributes (`ClassName.attr`) so attributes on different classes stay isolated.
+    Counts module variables, dictionary keys, class-scoped instance/class
+    attributes (`ClassName.attr`), and statically resolved Django ORM models (`orm:<Model>`).
     """
     users = {}
-    classes_by_file = _index_classes(parsed_files)
-    known_files = {file_name for file_name, _tree in parsed_files}
+    if dep_ctx is None:
+        files = [file_name for file_name, _tree in parsed_files]
+        dep_ctx = _build_dependency_context(parsed_files, files)
+    known_files = dep_ctx["known_files"]
+    functions_by_file = dep_ctx["functions_by_file"]
+    classes_by_file = dep_ctx["classes_by_file"]
+    module_bindings_by_file = dep_ctx["module_bindings_by_file"]
+    orm_index = dep_ctx["orm_index"]
     flagged_modules = set(module_scope_files or ())
 
     for file_name, tree in parsed_files:
         module_names = _module_level_names(tree)
-        class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
+        base_bindings = module_bindings_by_file[file_name]
+        in_flag_file = _file_has_flag_check(tree)
         if file_name in flagged_modules:
             mod_collector = _NameUseCollector(
                 module_names=module_names,
-                class_aliases=class_aliases,
+                class_aliases=base_bindings.class_aliases,
+                file_name=file_name,
+                fn_label="<module>",
+                known_files=known_files,
+                functions_by_file=functions_by_file,
+                classes_by_file=classes_by_file,
+                base_bindings=base_bindings,
+                orm_index=orm_index,
+                in_flag_scope=True,
             )
             for stmt in tree.body:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -541,7 +1459,15 @@ def _find_shared_variables(parsed_files, module_scope_files=None):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 collector = _NameUseCollector(
                     module_names=module_names,
-                    class_aliases=class_aliases,
+                    class_aliases=base_bindings.class_aliases,
+                    file_name=file_name,
+                    fn_label=node.name,
+                    known_files=known_files,
+                    functions_by_file=functions_by_file,
+                    classes_by_file=classes_by_file,
+                    base_bindings=base_bindings,
+                    orm_index=orm_index,
+                    in_flag_scope=in_flag_file,
                 )
                 collector.visit(node)
                 for name in collector.names:
@@ -557,9 +1483,17 @@ def _find_shared_variables(parsed_files, module_scope_files=None):
                     receiver_name, _kind = _method_receiver(item, method_kind)
                     collector = _NameUseCollector(
                         module_names=module_names,
-                        class_aliases=class_aliases,
+                        class_aliases=base_bindings.class_aliases,
                         current_class=node.name,
                         receiver_name=receiver_name,
+                        file_name=file_name,
+                        fn_label=qual_name,
+                        known_files=known_files,
+                        functions_by_file=functions_by_file,
+                        classes_by_file=classes_by_file,
+                        base_bindings=base_bindings,
+                        orm_index=orm_index,
+                        in_flag_scope=in_flag_file,
                     )
                     collector.visit(item)
                     for name in collector.names:
@@ -577,60 +1511,35 @@ def _find_shared_variables(parsed_files, module_scope_files=None):
 
 
 def _class_aliases(tree, file_name, known_files, classes_by_file):
-    """Map local class names and imported classes to (file_name, class_name)."""
-    aliases = {}
-    for node in tree.body:
-        if not isinstance(node, ast.ImportFrom):
-            continue
-        module_file = _resolve_import_from(file_name, node.module, node.level, known_files)
-        if module_file is None:
-            continue
-        for alias in node.names:
-            if alias.name in classes_by_file.get(module_file, {}):
-                aliases[alias.asname or alias.name] = (module_file, alias.name)
+    """Map local class names and unambiguous imported classes to (file_name, class_name)."""
+    raw = _collect_raw_scope_bindings(
+        tree.body, file_name, known_files, {}, classes_by_file, is_function_scope=False
+    )
+    finalized = _finalize_scope_bindings(raw)
+    aliases = dict(finalized.class_aliases)
     for class_name in classes_by_file.get(file_name, {}):
         aliases[class_name] = (file_name, class_name)
     return aliases
 
 
 def _function_aliases(tree, file_name, known_files, functions_by_file):
-    """Map a local name to the project function it refers to."""
-    aliases = {}
-    for node in tree.body:
-        if not isinstance(node, ast.ImportFrom):
-            continue
-        module_file = _resolve_import_from(file_name, node.module, node.level, known_files)
-        if module_file is None:
-            continue
-        for alias in node.names:
-            if alias.name not in functions_by_file.get(module_file, set()):
-                continue
-            local_name = alias.asname or alias.name
-            aliases[local_name] = (module_file, alias.name)
+    """Map a local name to the unambiguous project function it refers to."""
+    raw = _collect_raw_scope_bindings(
+        tree.body, file_name, known_files, functions_by_file, {}, is_function_scope=False
+    )
+    finalized = _finalize_scope_bindings(raw)
+    aliases = dict(finalized.function_aliases)
     for function_name in functions_by_file.get(file_name, set()):
         aliases[function_name] = (file_name, function_name)
     return aliases
 
 
 def _module_aliases(tree, file_name, known_files):
-    """Map `import orders` or `from pkg import orders` so orders.place_order resolves."""
-    modules = {}
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                module_file = _module_to_file(alias.name, known_files)
-                if module_file is not None:
-                    modules[alias.asname or alias.name] = module_file
-        elif isinstance(node, ast.ImportFrom):
-            base_parts = _resolve_base_parts(file_name, node.module, node.level)
-            if base_parts is None:
-                continue
-            for alias in node.names:
-                candidate_parts = [*base_parts, *alias.name.split(".")]
-                module_file = _parts_to_file(candidate_parts, known_files)
-                if module_file is not None:
-                    modules[alias.asname or alias.name] = module_file
-    return modules
+    """Map `import orders`, `import pkg.orders`, or `from pkg import orders` to project files."""
+    raw = _collect_raw_scope_bindings(
+        tree.body, file_name, known_files, {}, {}, is_function_scope=False
+    )
+    return _finalize_scope_bindings(raw).module_aliases
 
 
 def _resolve_import_from(file_name, module_name, level, known_files):
@@ -669,13 +1578,14 @@ def _module_to_file(module_name, known_files):
 def collect_unsupported_constructs(
     source_dir, *, parsed_project: ParsedProject | None = None
 ):
-    """Report Python constructs not modeled statically (inheritance, super, dynamic dispatch)."""
+    """Report Python constructs not modeled statically (inheritance, super, dynamic dispatch, uncertain ORM models)."""
     source_dir = Path(source_dir)
     if parsed_project is not None:
         validate_parsed_project_root(parsed_project, source_dir)
         parsed = parsed_project.parsed_files
     else:
         parsed = _parse_python_files(source_dir, skip_syntax_errors=True)
+    dep_ctx = _build_dependency_context(parsed, [file_name for file_name, _tree in parsed])
     constructs = []
     for file_name, tree in parsed:
         inherited = [
@@ -711,7 +1621,51 @@ def collect_unsupported_constructs(
             constructs.append(
                 f"{file_name}: dynamic dispatch/evaluation calls (getattr/eval/exec) cannot be resolved statically."
             )
-    return constructs
+
+        base_bindings = dep_ctx["module_bindings_by_file"][file_name]
+        orm_index = dep_ctx["orm_index"]
+        module_names = _module_level_names(tree)
+        in_flag_file = _file_has_flag_check(tree)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                collector = _NameUseCollector(
+                    module_names=module_names,
+                    class_aliases=base_bindings.class_aliases,
+                    file_name=file_name,
+                    fn_label=node.name,
+                    known_files=dep_ctx["known_files"],
+                    functions_by_file=dep_ctx["functions_by_file"],
+                    classes_by_file=dep_ctx["classes_by_file"],
+                    base_bindings=base_bindings,
+                    orm_index=orm_index,
+                    in_flag_scope=in_flag_file,
+                )
+                collector.visit(node)
+                constructs.extend(collector.uncertain_orm)
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    qual_name = f"{node.name}.{item.name}"
+                    method_kind = _classify_method_kind(item)
+                    receiver_name, _kind = _method_receiver(item, method_kind)
+                    collector = _NameUseCollector(
+                        module_names=module_names,
+                        class_aliases=base_bindings.class_aliases,
+                        current_class=node.name,
+                        receiver_name=receiver_name,
+                        file_name=file_name,
+                        fn_label=qual_name,
+                        known_files=dep_ctx["known_files"],
+                        functions_by_file=dep_ctx["functions_by_file"],
+                        classes_by_file=dep_ctx["classes_by_file"],
+                        base_bindings=base_bindings,
+                        orm_index=orm_index,
+                        in_flag_scope=in_flag_file,
+                    )
+                    collector.visit(item)
+                    constructs.extend(collector.uncertain_orm)
+    return list(dict.fromkeys(constructs))
 
 
 def _module_level_names(tree):
@@ -812,18 +1766,26 @@ class _CallVisitor(ast.NodeVisitor):
         receiver_name=None,
         receiver_kind=None,
         celery_tasks_by_file=None,
+        known_files=None,
+        base_bindings=None,
     ):
         self.caller_id = caller_id
         self.current_file = current_file
-        self.aliases = aliases
-        self.class_aliases = class_aliases
-        self.modules = modules
+        self.aliases = dict(aliases)
+        self.class_aliases = dict(class_aliases)
+        self.modules = dict(modules)
         self.functions_by_file = functions_by_file
         self.classes_by_file = classes_by_file
         self.current_class = current_class
         self.receiver_name = receiver_name
         self.receiver_kind = receiver_kind
         self.celery_tasks_by_file = celery_tasks_by_file or {}
+        self.known_files = set(known_files or functions_by_file.keys())
+        self.base_bindings = base_bindings or ScopeBindings(
+            function_aliases=self.aliases,
+            class_aliases=self.class_aliases,
+            module_aliases=self.modules,
+        )
         self.local_instance_types = {}
         self._shadowed_params = set()
         self.calls = []
@@ -881,10 +1843,10 @@ class _CallVisitor(ast.NodeVisitor):
             if target and target[1] in self.celery_tasks_by_file.get(target[0], ()):
                 return _function_id(target[0], target[1])
             return None
-        if isinstance(target_expr, ast.Attribute) and isinstance(target_expr.value, ast.Name):
-            if target_expr.value.id in self._shadowed_params:
-                return None
-            module_file = self.modules.get(target_expr.value.id)
+        if isinstance(target_expr, ast.Attribute):
+            module_file = _resolve_module_expr(
+                target_expr.value, self.modules, shadowed=self._shadowed_params
+            )
             if module_file and target_expr.attr in self.celery_tasks_by_file.get(module_file, ()):
                 return _function_id(module_file, target_expr.attr)
         return None
@@ -898,19 +1860,34 @@ class _CallVisitor(ast.NodeVisitor):
             if node.args.kwarg is not None:
                 all_args.append(node.args.kwarg)
             self._shadowed_params = {arg.arg for arg in all_args}
+            scoped = merge_function_scope_bindings(
+                self.base_bindings,
+                node.body,
+                self.current_file,
+                self.known_files,
+                self.functions_by_file,
+                self.classes_by_file,
+                shadowed_params=self._shadowed_params,
+            )
+            prev = (self.aliases, self.class_aliases, self.modules, self._shadowed_params)
+            self.aliases = scoped.function_aliases
+            self.class_aliases = scoped.class_aliases
+            self.modules = scoped.module_aliases
+            self._shadowed_params = self._shadowed_params | set(scoped.assigned_non_imports)
             for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
                 if arg.arg != self.receiver_name and arg.annotation is not None:
                     inferred = self._class_from_annotation(arg.annotation)
                     if inferred:
                         self.local_instance_types[arg.arg] = inferred
             self.generic_visit(node)
+            self.aliases, self.class_aliases, self.modules, self._shadowed_params = prev
         self._depth -= 1
 
     def _class_from_annotation(self, ann):
         if isinstance(ann, ast.Name):
             return self.class_aliases.get(ann.id)
-        if isinstance(ann, ast.Attribute) and isinstance(ann.value, ast.Name):
-            mod_file = self.modules.get(ann.value.id)
+        if isinstance(ann, ast.Attribute):
+            mod_file = _resolve_module_expr(ann.value, self.modules, shadowed=self._shadowed_params)
             if mod_file and ann.attr in self.classes_by_file.get(mod_file, {}):
                 return (mod_file, ann.attr)
         return None
@@ -920,8 +1897,10 @@ class _CallVisitor(ast.NodeVisitor):
             return None
         if isinstance(expr.func, ast.Name):
             return self.class_aliases.get(expr.func.id)
-        if isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name):
-            mod_file = self.modules.get(expr.func.value.id)
+        if isinstance(expr.func, ast.Attribute):
+            mod_file = _resolve_module_expr(
+                expr.func.value, self.modules, shadowed=self._shadowed_params
+            )
             if mod_file and expr.func.attr in self.classes_by_file.get(mod_file, {}):
                 return (mod_file, expr.func.attr)
         return None
@@ -933,17 +1912,15 @@ class _CallVisitor(ast.NodeVisitor):
                 return _function_id(target[0], target[1])
             return None
         if isinstance(func, ast.Attribute):
-            # mod.ClassName.method()
-            if (
-                isinstance(func.value, ast.Attribute)
-                and isinstance(func.value.value, ast.Name)
-            ):
-                mod_file = self.modules.get(func.value.value.id)
+            # mod.ClassName.method() or pkg.submod.ClassName.method()
+            if isinstance(func.value, ast.Attribute):
+                mod_file = _resolve_module_expr(
+                    func.value.value, self.modules, shadowed=self._shadowed_params
+                )
                 cls_name = func.value.attr
                 methods = self.classes_by_file.get(mod_file, {}).get(cls_name, {})
                 if mod_file and func.attr in methods:
                     return _function_id(mod_file, f"{cls_name}.{func.attr}")
-                return None
 
             if isinstance(func.value, ast.Name):
                 base = func.value.id
@@ -973,16 +1950,27 @@ class _CallVisitor(ast.NodeVisitor):
                     if func.attr in methods:
                         return _function_id(cls_file, f"{cls_name}.{func.attr}")
                     return None
-                # module.func()
-                module_file = self.modules.get(base)
-                known = self.functions_by_file.get(module_file, set())
-                if module_file and func.attr in known:
-                    return _function_id(module_file, func.attr)
+
+            # module.func() or pkg.submod.func()
+            module_file = _resolve_module_expr(
+                func.value, self.modules, shadowed=self._shadowed_params
+            )
+            known = self.functions_by_file.get(module_file, set())
+            if module_file and func.attr in known:
+                return _function_id(module_file, func.attr)
+
+            # Worker().method() or ph.Worker().method()
+            cls_ref = self._infer_class_ref(func.value)
+            if cls_ref is not None:
+                cls_file, cls_name = cls_ref
+                methods = self.classes_by_file.get(cls_file, {}).get(cls_name, {})
+                if func.attr in methods:
+                    return _function_id(cls_file, f"{cls_name}.{func.attr}")
         return None
 
 
 class _NameUseCollector(ast.NodeVisitor):
-    """Collect module variables, dict fields, and class-scoped instance attributes."""
+    """Collect module variables, dict fields, class-scoped attributes, and Django ORM model accesses."""
 
     def __init__(
         self,
@@ -990,15 +1978,43 @@ class _NameUseCollector(ast.NodeVisitor):
         class_aliases=None,
         current_class=None,
         receiver_name=None,
+        *,
+        file_name="",
+        fn_label="",
+        known_files=None,
+        functions_by_file=None,
+        classes_by_file=None,
+        base_bindings=None,
+        orm_index=None,
+        in_flag_scope=False,
     ):
         self.module_names = module_names
-        self.class_aliases = class_aliases or {}
+        self.class_aliases = dict(class_aliases or {})
         self.current_class = current_class
         self.receiver_name = receiver_name
+        self.file_name = file_name
+        self.fn_label = fn_label
+        self.known_files = set(known_files or ())
+        self.functions_by_file = functions_by_file or {}
+        self.classes_by_file = classes_by_file or {}
+        self.base_bindings = base_bindings or ScopeBindings(
+            function_aliases={},
+            class_aliases=self.class_aliases,
+            module_aliases={},
+        )
+        self.bindings = self.base_bindings
+        self.orm_index = orm_index or DjangoModelIndex({}, {}, {}, False)
+        self.in_flag_scope = in_flag_scope
         self.local_instance_types = {}
+        self.local_orm_instances = {}
+        self.local_querysets = {}
+        self._shadowed_params = set()
         self.names = set()
+        self.uncertain_orm = []
         self._depth = 0
         self._call_func_ids = set()
+        self._consumed_orm_calls = set()
+        self._consumed_orm_attrs = set()
 
     def visit_FunctionDef(self, node):
         self._walk_function(node)
@@ -1018,7 +2034,11 @@ class _NameUseCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node):
-        if id(node) not in self._call_func_ids and isinstance(node.value, ast.Name):
+        if (
+            id(node) not in self._call_func_ids
+            and id(node) not in self._consumed_orm_attrs
+            and isinstance(node.value, ast.Name)
+        ):
             base = node.value.id
             if self.current_class and base == self.receiver_name:
                 self.names.add(f"{self.current_class}.{node.attr}")
@@ -1027,8 +2047,41 @@ class _NameUseCollector(ast.NodeVisitor):
                 self.names.add(f"{cls_name}.{node.attr}")
         self.generic_visit(node)
 
+    def _classify_orm(self, node):
+        if id(node) in self._consumed_orm_calls:
+            return None
+        current_class_ref = (
+            (self.file_name, self.current_class)
+            if (self.current_class and self.file_name)
+            else None
+        )
+        orm_res = classify_orm_call(
+            node,
+            bindings=self.bindings,
+            classes_by_file=self.classes_by_file,
+            orm_index=self.orm_index,
+            local_orm_instances=self.local_orm_instances,
+            local_querysets=self.local_querysets,
+            current_class_ref=current_class_ref,
+            receiver_name=self.receiver_name,
+            shadowed=self._shadowed_params,
+            file_name=self.file_name,
+            fn_label=self.fn_label,
+            in_flag_scope=self.in_flag_scope,
+        )
+        if orm_res is not None:
+            self._consumed_orm_calls.update(orm_res.consumed_call_ids)
+            self._consumed_orm_attrs.update(orm_res.consumed_attr_ids)
+        return orm_res
+
     def visit_Call(self, node):
         self._call_func_ids.add(id(node.func))
+        orm_res = self._classify_orm(node)
+        if orm_res is not None:
+            if orm_res.kind == "resolved" and orm_res.orm_symbol:
+                self.names.add(orm_res.orm_symbol)
+            elif orm_res.kind == "uncertain" and orm_res.reason:
+                self.uncertain_orm.append(orm_res.reason)
         if (
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "get"
@@ -1040,11 +2093,46 @@ class _NameUseCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Assign(self, node):
+        orm_res = None
+        if isinstance(node.value, ast.Call):
+            orm_res = self._classify_orm(node.value)
+            if orm_res is not None:
+                self._consumed_orm_calls.add(id(node.value))
+                if orm_res.kind == "resolved" and orm_res.orm_symbol:
+                    self.names.add(orm_res.orm_symbol)
+                elif orm_res.kind == "uncertain" and orm_res.reason:
+                    self.uncertain_orm.append(orm_res.reason)
+
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-                cls_ref = self.class_aliases.get(node.value.func.id)
+            target_name = node.targets[0].id
+            self.local_instance_types.pop(target_name, None)
+            self.local_orm_instances.pop(target_name, None)
+            self.local_querysets.pop(target_name, None)
+            if orm_res is not None:
+                if orm_res.returns_instance_symbol:
+                    self.local_orm_instances[target_name] = orm_res.returns_instance_symbol
+                if orm_res.returns_instance_class:
+                    self.local_instance_types[target_name] = orm_res.returns_instance_class
+                if orm_res.returns_queryset_symbol:
+                    self.local_querysets[target_name] = orm_res.returns_queryset_symbol
+            elif isinstance(node.value, ast.Call):
+                cls_ref = self._infer_call_class_ref(node.value.func)
                 if cls_ref:
-                    self.local_instance_types[node.targets[0].id] = cls_ref
+                    self.local_instance_types[target_name] = cls_ref
+                    if cls_ref in self.orm_index.model_symbols:
+                        self.local_orm_instances[target_name] = self.orm_index.model_symbols[cls_ref]
+                elif isinstance(node.value.func, ast.Name) and node.value.func.id in self.bindings.external_models:
+                    self.local_orm_instances[target_name] = self.bindings.external_models[node.value.func.id]
+        elif (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], (ast.Tuple, ast.List))
+            and node.targets[0].elts
+            and isinstance(node.targets[0].elts[0], ast.Name)
+            and orm_res is not None
+            and orm_res.returns_tuple_symbol
+        ):
+            self.local_orm_instances[node.targets[0].elts[0].id] = orm_res.returns_tuple_symbol
+
         if isinstance(node.value, ast.Dict):
             for key in node.value.keys:
                 text = _string_constant(key)
@@ -1052,10 +2140,102 @@ class _NameUseCollector(ast.NodeVisitor):
                     self.names.add(text)
         self.generic_visit(node)
 
+    def visit_AnnAssign(self, node):
+        orm_res = None
+        if isinstance(node.value, ast.Call):
+            orm_res = self._classify_orm(node.value)
+            if orm_res is not None:
+                self._consumed_orm_calls.add(id(node.value))
+                if orm_res.kind == "resolved" and orm_res.orm_symbol:
+                    self.names.add(orm_res.orm_symbol)
+                elif orm_res.kind == "uncertain" and orm_res.reason:
+                    self.uncertain_orm.append(orm_res.reason)
+        if isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            self.local_instance_types.pop(target_name, None)
+            self.local_orm_instances.pop(target_name, None)
+            self.local_querysets.pop(target_name, None)
+            orm_sym, ann_cls_ref = _resolve_orm_model_expr(
+                node.annotation,
+                self.bindings,
+                self.classes_by_file,
+                self.orm_index,
+                shadowed=self._shadowed_params,
+            )
+            if orm_res is not None:
+                if orm_res.returns_instance_symbol:
+                    self.local_orm_instances[target_name] = orm_res.returns_instance_symbol
+                if orm_res.returns_instance_class:
+                    self.local_instance_types[target_name] = orm_res.returns_instance_class
+                if orm_res.returns_queryset_symbol:
+                    self.local_querysets[target_name] = orm_res.returns_queryset_symbol
+            elif isinstance(node.value, ast.Call):
+                cls_ref = self._infer_call_class_ref(node.value.func) or ann_cls_ref
+                if cls_ref:
+                    self.local_instance_types[target_name] = cls_ref
+                    if cls_ref in self.orm_index.model_symbols:
+                        self.local_orm_instances[target_name] = self.orm_index.model_symbols[cls_ref]
+                elif orm_sym:
+                    self.local_orm_instances[target_name] = orm_sym
+            elif ann_cls_ref or orm_sym:
+                if ann_cls_ref:
+                    self.local_instance_types[target_name] = ann_cls_ref
+                if orm_sym:
+                    self.local_orm_instances[target_name] = orm_sym
+        self.generic_visit(node)
+
+    def _infer_call_class_ref(self, func):
+        if isinstance(func, ast.Name):
+            return self.bindings.class_aliases.get(func.id)
+        if isinstance(func, ast.Attribute):
+            mod_file = _resolve_module_expr(
+                func.value, self.bindings.module_aliases, shadowed=self._shadowed_params
+            )
+            if mod_file and func.attr in self.classes_by_file.get(mod_file, {}):
+                return (mod_file, func.attr)
+        return None
+
     def _walk_function(self, node):
         self._depth += 1
         if self._depth == 1:
+            all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+            if node.args.vararg is not None:
+                all_args.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                all_args.append(node.args.kwarg)
+            shadowed = {arg.arg for arg in all_args}
+            scoped = merge_function_scope_bindings(
+                self.base_bindings,
+                node.body,
+                self.file_name,
+                self.known_files,
+                self.functions_by_file,
+                self.classes_by_file,
+                shadowed_params=shadowed,
+            )
+            prev_bindings = self.bindings
+            prev_shadowed = self._shadowed_params
+            self.bindings = scoped
+            self.class_aliases = dict(scoped.class_aliases)
+            self._shadowed_params = shadowed
+            for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                if arg.arg != self.receiver_name and arg.annotation is not None:
+                    orm_sym, cls_ref = _resolve_orm_model_expr(
+                        arg.annotation,
+                        scoped,
+                        self.classes_by_file,
+                        self.orm_index,
+                    )
+                    if cls_ref is not None:
+                        self.local_instance_types[arg.arg] = cls_ref
+                    if orm_sym is not None and (
+                        cls_ref is None or cls_ref in self.orm_index.model_symbols
+                    ):
+                        self.local_orm_instances[arg.arg] = orm_sym
             self.generic_visit(node)
+            self.bindings = prev_bindings
+            self.class_aliases = dict(prev_bindings.class_aliases)
+            self._shadowed_params = prev_shadowed
         self._depth -= 1
 
 

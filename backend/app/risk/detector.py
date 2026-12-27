@@ -12,6 +12,9 @@ from typing import Any
 import networkx as nx
 
 from app.dependencies.analyzer import (
+    DjangoModelIndex,
+    ScopeBindings,
+    _build_dependency_context,
     _class_aliases,
     _classify_method_kind,
     _function_aliases,
@@ -19,7 +22,11 @@ from app.dependencies.analyzer import (
     _index_functions,
     _method_receiver,
     _module_aliases,
+    _resolve_module_expr,
+    _resolve_orm_model_expr,
     build_graph,
+    classify_orm_call,
+    merge_function_scope_bindings,
 )
 from app.discovery.scanner import (
     DiscoveryBundle,
@@ -70,6 +77,8 @@ class _SymbolEvent:
     positive_guard_symbols: tuple[str, ...] = ()
     negative_guard_symbols: tuple[str, ...] = ()
     uncertain_conditions: tuple[str, ...] = ()
+    orm_operation: str | None = None
+    is_orm: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,6 +113,8 @@ class _ExceptionEvent:
     positive_guard_symbols: tuple[str, ...] = ()
     negative_guard_symbols: tuple[str, ...] = ()
     uncertain_conditions: tuple[str, ...] = ()
+    orm_operation: str | None = None
+    is_orm: bool = False
 
     @property
     def label(self) -> str:
@@ -130,6 +141,7 @@ class _FunctionFacts:
     call_events: list[_CallEvent] = None  # type: ignore[assignment]
     precedence_events: list[_PrecedenceEvent] = field(default_factory=list)
     async_call_events: list[_CallEvent] = field(default_factory=list)
+    uncertain_orm_events: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.call_events is None:
@@ -337,6 +349,32 @@ def detect_risks(
         )
         if scope_note not in report_limitations:
             report_limitations.append(scope_note)
+
+    has_resolved_orm = any(
+        ev.is_orm
+        for facts in function_facts.values()
+        for ev in facts.symbol_events
+    )
+    if has_resolved_orm:
+        orm_note = (
+            "Django ORM operations track statically resolvable model READ/WRITE access (orm:<Model>); "
+            "exact database rows, query predicates, and transaction execution order are not resolved."
+        )
+        if orm_note not in report_limitations:
+            report_limitations.append(orm_note)
+
+    uncertain_orm_notes = list(
+        dict.fromkeys(
+            note
+            for facts in function_facts.values()
+            for note in facts.uncertain_orm_events
+        )
+    )
+    for note in uncertain_orm_notes:
+        if note not in report_warnings:
+            report_warnings.append(note)
+        if note not in report_limitations:
+            report_limitations.append(note)
 
     return RiskReport(
         schema_version=SCHEMA_VERSION,
@@ -793,8 +831,11 @@ def _analyze_functions(
         file_name: _module_level_names(tree) for file_name, tree in parsed_files
     }
     known_files = {file_name for file_name, _ in parsed_files}
-    functions_by_file = _index_functions(parsed_files)
-    classes_by_file = _index_classes(parsed_files)
+    dep_ctx = _build_dependency_context(parsed_files, sorted(known_files))
+    functions_by_file = dep_ctx["functions_by_file"]
+    classes_by_file = dep_ctx["classes_by_file"]
+    module_bindings_by_file = dep_ctx["module_bindings_by_file"]
+    orm_index = dep_ctx["orm_index"]
     call_targets_by_fn: dict[str, dict[str, str]] = {}
     call_target_ids_by_fn: dict[str, set[str]] = {}
     async_target_ids_by_fn: dict[str, set[str]] = {}
@@ -828,9 +869,10 @@ def _analyze_functions(
             else collect_file_feature_bindings(file_name, tree, feature_registry)
         )
         module_names = module_names_by_file.get(file_name, set())
-        fn_aliases = _function_aliases(tree, file_name, known_files, functions_by_file)
-        class_aliases = _class_aliases(tree, file_name, known_files, classes_by_file)
-        module_aliases = _module_aliases(tree, file_name, known_files)
+        base_bindings = module_bindings_by_file[file_name]
+        fn_aliases = base_bindings.function_aliases
+        class_aliases = base_bindings.class_aliases
+        module_aliases = base_bindings.module_aliases
 
         specs: list[
             tuple[
@@ -887,6 +929,10 @@ def _analyze_functions(
                 feature_registry=feature_registry,
                 async_target_ids=async_target_ids_by_fn.get(fn_id, set()),
                 function_aliases=fn_aliases,
+                known_files=known_files,
+                functions_by_file=functions_by_file,
+                base_bindings=base_bindings,
+                orm_index=orm_index,
             )
             analyzer.analyze(fn_node)
             facts[fn_id] = analyzer.result()
@@ -912,6 +958,10 @@ def _analyze_functions(
                 feature_registry=feature_registry,
                 async_target_ids=async_target_ids_by_fn.get(module_fn_id, set()),
                 function_aliases=fn_aliases,
+                known_files=known_files,
+                functions_by_file=functions_by_file,
+                base_bindings=base_bindings,
+                orm_index=orm_index,
             )
             mod_analyzer.analyze_statements(tree.body)
             facts[module_fn_id] = mod_analyzer.result()
@@ -955,6 +1005,10 @@ class _FunctionBodyAnalyzer:
         feature_registry: FeatureRegistry | None = None,
         async_target_ids: set[str] | None = None,
         function_aliases: dict[str, tuple[str, str]] | None = None,
+        known_files: set[str] | None = None,
+        functions_by_file: dict[str, set[str]] | None = None,
+        base_bindings: ScopeBindings | None = None,
+        orm_index: DjangoModelIndex | None = None,
     ) -> None:
         self.function_id = function_id
         self.file_name = file_name
@@ -967,17 +1021,31 @@ class _FunctionBodyAnalyzer:
         self.class_name = class_name
         self.receiver_name = receiver_name
         self.classes_by_file = classes_by_file or {}
-        self.class_aliases = class_aliases or {}
-        self.module_aliases = module_aliases or {}
+        self.class_aliases = dict(class_aliases or {})
+        self.module_aliases = dict(module_aliases or {})
         self.waffle_bindings = waffle_bindings
         self.feature_bindings = feature_bindings
         self.feature_registry = feature_registry
         self.async_target_ids = async_target_ids or set()
-        self.function_aliases = function_aliases or {}
+        self.function_aliases = dict(function_aliases or {})
+        self.known_files = set(known_files or ())
+        self.functions_by_file = functions_by_file or {}
+        self.base_bindings = base_bindings or ScopeBindings(
+            function_aliases=self.function_aliases,
+            class_aliases=self.class_aliases,
+            module_aliases=self.module_aliases,
+        )
+        self.bindings = self.base_bindings
+        self.orm_index = orm_index or DjangoModelIndex({}, {}, {}, False)
         self._shadowed_names: set[str] = set()
 
         self.local_symbol_aliases: dict[str, str] = {}
         self.local_instance_types: dict[str, tuple[str, str]] = {}
+        self.local_orm_instances: dict[str, str] = {}
+        self.local_querysets: dict[str, str] = {}
+        self._processed_orm_calls: set[int] = set()
+        self._consumed_orm_attrs: set[int] = set()
+        self.uncertain_orm_events: list[str] = []
         self._pending_local_reads: dict[str, tuple[str, int, BranchContext, BranchContext]] = {}
         self._local_read_uses: dict[str, list[tuple[int, BranchContext, BranchContext, bool]]] = {}
         self._processed_elif_ids: set[int] = set()
@@ -1000,12 +1068,33 @@ class _FunctionBodyAnalyzer:
             all_args.append(fn_node.args.vararg)
         if fn_node.args.kwarg is not None:
             all_args.append(fn_node.args.kwarg)
-        self._shadowed_names = {arg.arg for arg in all_args}
+        param_shadow = {arg.arg for arg in all_args}
+        scoped = merge_function_scope_bindings(
+            self.base_bindings,
+            fn_node.body,
+            self.file_name,
+            self.known_files,
+            self.functions_by_file,
+            self.classes_by_file,
+            shadowed_params=param_shadow,
+        )
+        self.bindings = scoped
+        self.function_aliases = dict(scoped.function_aliases)
+        self.class_aliases = dict(scoped.class_aliases)
+        self.module_aliases = dict(scoped.module_aliases)
+        self._shadowed_names = param_shadow | set(scoped.assigned_non_imports)
         for arg in all_args:
             if arg.annotation is not None:
-                inferred = self._infer_class_ref(arg.annotation)
+                orm_sym, cls_ref = _resolve_orm_model_expr(
+                    arg.annotation, scoped, self.classes_by_file, self.orm_index
+                )
+                inferred = cls_ref or self._infer_class_ref(arg.annotation)
                 if inferred is not None:
                     self.local_instance_types[arg.arg] = inferred
+                if orm_sym is not None and (
+                    cls_ref is None or cls_ref in self.orm_index.model_symbols
+                ):
+                    self.local_orm_instances[arg.arg] = orm_sym
         self.analyze_statements(fn_node.body)
 
     def analyze_statements(self, statements: list[ast.stmt]) -> None:
@@ -1031,6 +1120,7 @@ class _FunctionBodyAnalyzer:
             call_events=self.call_events,
             precedence_events=self.precedence_events,
             async_call_events=self.async_call_events,
+            uncertain_orm_events=tuple(dict.fromkeys(self.uncertain_orm_events)),
         )
 
     def _walk_block(
@@ -1438,10 +1528,24 @@ class _FunctionBodyAnalyzer:
             self._local_read_uses[local_name] = []
             return
 
+        orm_assign_res = None
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and isinstance(value, ast.Call):
+            orm_assign_res = self._handle_orm_call(value, branch_ctx, branch_path)
+
         if value is not None:
             self._scan_value_expr(value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards)
 
         val_kind = _classify_value_kind(value)
+
+        if (
+            orm_assign_res is not None
+            and orm_assign_res.returns_tuple_symbol
+            and len(targets) == 1
+            and isinstance(targets[0], (ast.Tuple, ast.List))
+            and targets[0].elts
+            and isinstance(targets[0].elts[0], ast.Name)
+        ):
+            self.local_orm_instances[targets[0].elts[0].id] = orm_assign_res.returns_tuple_symbol
 
         for target in targets:
             if isinstance(target, ast.Name):
@@ -1457,6 +1561,8 @@ class _FunctionBodyAnalyzer:
                 else:
                     self._flush_pending_local_read(target.id)
                     self.local_symbol_aliases.pop(target.id, None)
+                    self.local_orm_instances.pop(target.id, None)
+                    self.local_querysets.pop(target.id, None)
                     aliased = self._infer_pure_symbol_read(value)
                     if aliased:
                         self.local_symbol_aliases[target.id] = aliased
@@ -1465,8 +1571,39 @@ class _FunctionBodyAnalyzer:
                         if isinstance(stmt, ast.AnnAssign) and stmt.annotation is not None
                         else None
                     )
-                    if inferred_cls is None and isinstance(value, ast.Call):
+                    ann_orm_sym = None
+                    if isinstance(stmt, ast.AnnAssign) and stmt.annotation is not None:
+                        ann_orm_sym, ann_cls = _resolve_orm_model_expr(
+                            stmt.annotation,
+                            self.bindings,
+                            self.classes_by_file,
+                            self.orm_index,
+                            shadowed=self._shadowed_names,
+                        )
+                        if inferred_cls is None:
+                            inferred_cls = ann_cls
+                    if orm_assign_res is not None:
+                        if orm_assign_res.returns_instance_symbol:
+                            self.local_orm_instances[target.id] = orm_assign_res.returns_instance_symbol
+                        if orm_assign_res.returns_instance_class:
+                            inferred_cls = orm_assign_res.returns_instance_class
+                        if orm_assign_res.returns_queryset_symbol:
+                            self.local_querysets[target.id] = orm_assign_res.returns_queryset_symbol
+                    elif inferred_cls is None and isinstance(value, ast.Call):
                         inferred_cls = self._infer_class_ref(value.func)
+                        if inferred_cls is not None and inferred_cls in self.orm_index.model_symbols:
+                            self.local_orm_instances[target.id] = self.orm_index.model_symbols[inferred_cls]
+                        elif (
+                            isinstance(value.func, ast.Name)
+                            and value.func.id in self.bindings.external_models
+                        ):
+                            self.local_orm_instances[target.id] = self.bindings.external_models[
+                                value.func.id
+                            ]
+                    if target.id not in self.local_orm_instances and ann_orm_sym is not None and (
+                        inferred_cls is None or inferred_cls in self.orm_index.model_symbols
+                    ):
+                        self.local_orm_instances[target.id] = ann_orm_sym
                     if inferred_cls is not None:
                         self.local_instance_types[target.id] = inferred_cls
                     else:
@@ -1684,6 +1821,7 @@ class _FunctionBodyAnalyzer:
                                     branch_context=clause_ctx,
                                 )
                             )
+                self._handle_orm_call(sub, branch_ctx, branch_path)
                 if (
                     isinstance(sub.func, ast.Attribute)
                     and sub.func.attr == "get"
@@ -1695,7 +1833,7 @@ class _FunctionBodyAnalyzer:
                             key, sub.lineno, branch_ctx, branch_path, pos_guards, def_syms
                         )
             elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
-                if id(sub) in call_func_ids:
+                if id(sub) in call_func_ids or id(sub) in self._consumed_orm_attrs:
                     continue
                 attr_sym = self._resolve_attr_symbol(sub)
                 if attr_sym:
@@ -1845,6 +1983,8 @@ class _FunctionBodyAnalyzer:
                         positive_guard_symbols=anchor.positive_guard_symbols,
                         negative_guard_symbols=anchor.negative_guard_symbols,
                         uncertain_conditions=anchor.uncertain_conditions,
+                        orm_operation=anchor.orm_operation,
+                        is_orm=anchor.is_orm,
                     )
                 )
 
@@ -1852,6 +1992,51 @@ class _FunctionBodyAnalyzer:
             [*non_writes, *collapsed_writes],
             key=lambda ev: (ev.line_number, ev.mode, ev.symbol),
         )
+
+    def _handle_orm_call(
+        self,
+        call_node: ast.Call,
+        branch_ctx: BranchContext,
+        branch_path: BranchContext,
+    ):
+        if id(call_node) in self._processed_orm_calls:
+            return None
+        current_class_ref = (
+            (self.file_name, self.class_name) if (self.class_name and self.file_name) else None
+        )
+        orm_res = classify_orm_call(
+            call_node,
+            bindings=self.bindings,
+            classes_by_file=self.classes_by_file,
+            orm_index=self.orm_index,
+            local_orm_instances=self.local_orm_instances,
+            local_querysets=self.local_querysets,
+            current_class_ref=current_class_ref,
+            receiver_name=self.receiver_name,
+            shadowed=self._shadowed_names,
+            file_name=self.file_name,
+            fn_label=self.function_name,
+            in_flag_scope=bool(branch_ctx),
+        )
+        if orm_res is None:
+            return None
+        self._processed_orm_calls.add(id(call_node))
+        self._processed_orm_calls.update(orm_res.consumed_call_ids)
+        self._consumed_orm_attrs.update(orm_res.consumed_attr_ids)
+        if orm_res.kind == "resolved" and orm_res.orm_symbol:
+            self._emit_symbol_event(
+                symbol=orm_res.orm_symbol,
+                mode=orm_res.mode,
+                line_number=call_node.lineno,
+                branch_ctx=branch_ctx,
+                value_kind="non_none",
+                branch_path=branch_path,
+                orm_operation=orm_res.operation,
+                is_orm=True,
+            )
+        elif orm_res.kind == "uncertain" and orm_res.reason:
+            self.uncertain_orm_events.append(orm_res.reason)
+        return orm_res
 
     def _emit_symbol_event(
         self,
@@ -1863,6 +2048,8 @@ class _FunctionBodyAnalyzer:
         branch_path: BranchContext = (),
         is_defensive_check: bool = False,
         guarded_by: tuple[str, ...] = (),
+        orm_operation: str | None = None,
+        is_orm: bool = False,
     ) -> None:
         self._event_seq += 1
         physical_event_id = f"{self.function_id}#{self._event_seq}"
@@ -1898,6 +2085,8 @@ class _FunctionBodyAnalyzer:
                     positive_guard_symbols=self._active_pos_path,
                     negative_guard_symbols=self._active_neg_path,
                     uncertain_conditions=self._active_uncertain,
+                    orm_operation=orm_operation,
+                    is_orm=is_orm,
                 )
             )
 
@@ -2154,13 +2343,11 @@ class _FunctionBodyAnalyzer:
     def _infer_class_ref(self, expr: ast.expr) -> tuple[str, str] | None:
         if isinstance(expr, ast.Name) and expr.id in self.class_aliases:
             return self.class_aliases[expr.id]
-        if (
-            isinstance(expr, ast.Attribute)
-            and isinstance(expr.value, ast.Name)
-            and expr.value.id in self.module_aliases
-        ):
-            mod_file = self.module_aliases[expr.value.id]
-            if expr.attr in self.classes_by_file.get(mod_file, set()):
+        if isinstance(expr, ast.Attribute):
+            mod_file = _resolve_module_expr(
+                expr.value, self.module_aliases, shadowed=self._shadowed_names
+            )
+            if mod_file and expr.attr in self.classes_by_file.get(mod_file, set()):
                 return (mod_file, expr.attr)
         return None
 
@@ -2182,6 +2369,9 @@ class _FunctionBodyAnalyzer:
 
     def _resolve_call_target(self, func: ast.expr) -> str | None:
         if isinstance(func, ast.Name):
+            if func.id in self.function_aliases:
+                owner_file, fn_name = self.function_aliases[func.id]
+                return self._match_callee(owner_file, fn_name)
             if func.id in self.call_targets:
                 return self.call_targets[func.id]
             if func.id in self.class_aliases:
@@ -2199,13 +2389,16 @@ class _FunctionBodyAnalyzer:
             if obj.id in self.local_instance_types:
                 owner_file, cls_name = self.local_instance_types[obj.id]
                 return self._match_callee(owner_file, f"{cls_name}.{func.attr}")
-            if obj.id in self.module_aliases:
-                owner_file = self.module_aliases[obj.id]
-                if func.attr in self.classes_by_file.get(owner_file, set()):
-                    return self._match_callee(owner_file, f"{func.attr}.__init__")
-                return self._match_callee(owner_file, func.attr)
 
-        cls_ref = self._infer_class_ref(obj)
+        mod_file = _resolve_module_expr(
+            obj, self.module_aliases, shadowed=self._shadowed_names
+        )
+        if mod_file is not None:
+            if func.attr in self.classes_by_file.get(mod_file, set()):
+                return self._match_callee(mod_file, f"{func.attr}.__init__")
+            return self._match_callee(mod_file, func.attr)
+
+        cls_ref = self._infer_class_ref(obj.func if isinstance(obj, ast.Call) else obj)
         if cls_ref is not None:
             owner_file, cls_name = cls_ref
             return self._match_callee(owner_file, f"{cls_name}.{func.attr}")
@@ -2231,10 +2424,10 @@ class _FunctionBodyAnalyzer:
             if candidate in self.async_target_ids:
                 return candidate
             return None
-        if isinstance(target_expr, ast.Attribute) and isinstance(target_expr.value, ast.Name):
-            if target_expr.value.id in self._shadowed_names:
-                return None
-            owner_file = self.module_aliases.get(target_expr.value.id)
+        if isinstance(target_expr, ast.Attribute):
+            owner_file = _resolve_module_expr(
+                target_expr.value, self.module_aliases, shadowed=self._shadowed_names
+            )
             if owner_file:
                 candidate = f"function:{owner_file}:{target_expr.attr}"
                 if candidate in self.async_target_ids:
@@ -3166,6 +3359,8 @@ def _evaluate_pair(
                 or_logic_seen = True
             if exc.uncertain_conditions:
                 uncertain_observations.extend(exc.uncertain_conditions)
+        if facts.uncertain_orm_events:
+            uncertain_observations.extend(facts.uncertain_orm_events)
 
     multi_flag_context: dict[str, Any] | None = None
     dedup_uncertain = tuple(dict.fromkeys(uncertain_observations))
@@ -3221,6 +3416,7 @@ def _evaluate_pair(
             )
         )
     elif dedup_uncertain or or_logic_seen:
+        has_orm_uncertainty = any("ORM" in msg or "model identity" in msg for msg in dedup_uncertain)
         multi_flag_context = {
             "interaction_scope": "uncertain_condition" if dedup_uncertain else "pairwise_or",
             "requires_third_flag": False,
@@ -3231,13 +3427,20 @@ def _evaluate_pair(
             "negative_guards": [],
             "uncertain_conditions": list(dedup_uncertain),
             "summary": (
-                "Static analysis observed mixed boolean/non-flag OR condition uncertainty."
-                if dedup_uncertain
-                else "Observed flag conditions allow alternative execution via OR branches."
+                "Static analysis observed ORM call(s) with uncertain model identity."
+                if has_orm_uncertainty and not any("Mixed OR" in msg for msg in dedup_uncertain)
+                else (
+                    "Static analysis observed mixed boolean/non-flag OR condition uncertainty."
+                    if dedup_uncertain
+                    else "Observed flag conditions allow alternative execution via OR branches."
+                )
             ),
         }
 
     risk_score = min(100, s_func + s_state + s_cond + s_exc)
+    orm_only_state = bool(shared_symbols) and all(sym.startswith("orm:") for sym in shared_symbols)
+    if orm_only_state and s_exc == 0 and risk_score >= HIGH_RISK_THRESHOLD:
+        risk_score = HIGH_RISK_THRESHOLD - 5
     risk_level = _classify_risk_level(risk_score)
     should_generate = risk_level in {"MEDIUM", "HIGH"}
 
@@ -3443,6 +3646,17 @@ def _evaluate_shared_variables(
             node_attrs = graph.nodes.get(anchor_fn_id, {})
             anchor_file = node_attrs.get("file", "")
             anchor_fn_name = node_attrs.get("label", anchor_fn_id)
+        ev_details: dict[str, Any] = {"access_pattern": pattern, "symbol": sym}
+        if sym.startswith("orm:") or getattr(anchor_event, "is_orm", False):
+            ev_details.update(
+                {
+                    "database_layer": "django_orm",
+                    "model": sym.removeprefix("orm:"),
+                    "orm_operation": anchor_event.orm_operation,
+                    "row_level_certainty": "unresolved_static",
+                    "transaction_order_guaranteed": False,
+                }
+            )
         evidences.append(
             RiskEvidence(
                 evidence_id=next_evidence_id(),
@@ -3458,7 +3672,7 @@ def _evaluate_shared_variables(
                     graph, flag_a, flag_b, events_a[0][0], events_b[0][0]
                 ),
                 summary=summary,
-                details={"access_pattern": pattern, "symbol": sym},
+                details=ev_details,
             )
         )
 
@@ -3591,64 +3805,69 @@ def _classify_symbol_conflict(
     """Detect whether a shared symbol varies across flag branches and conflicts."""
     pos_guard_flag_map = pos_guard_flag_map or {}
     neg_guard_flag_map = neg_guard_flag_map or {}
+    is_orm_symbol = any(
+        ev.is_orm or ev.symbol.startswith("orm:")
+        for _fn, ev in [*events_a, *events_b]
+    )
 
-    # Check both directions for CONDITIONAL_OMIT -> READ
-    for f_prod, evs_prod, f_cons, evs_cons in (
-        (flag_a, events_a, flag_b, events_b),
-        (flag_b, events_b, flag_a, events_a),
-    ):
-        false_writes = [
-            (fn, e)
-            for fn, e in evs_prod
-            if e.mode == "WRITE"
-            and e.value_kind == "non_none"
-            and _event_compatible_with_both_enabled(e, f_prod, f_cons, required_state=False)
-        ]
-        true_writes = [
-            (fn, e)
-            for fn, e in evs_prod
-            if e.mode == "WRITE"
-            and e.value_kind == "non_none"
-            and _event_compatible_with_both_enabled(e, f_prod, f_cons, required_state=True)
-        ]
-        raw_cons_reads = [
-            (fn, e)
-            for fn, e in evs_cons
-            if e.mode == "READ"
-            and dict(e.branch_context).get(f_prod) is not False
-            and (
-                not e.branch_context
-                or _event_compatible_with_both_enabled(e, f_cons, f_prod, required_state=True)
+    # Check both directions for CONDITIONAL_OMIT -> READ (non-ORM in-process state only)
+    if not is_orm_symbol:
+        for f_prod, evs_prod, f_cons, evs_cons in (
+            (flag_a, events_a, flag_b, events_b),
+            (flag_b, events_b, flag_a, events_a),
+        ):
+            false_writes = [
+                (fn, e)
+                for fn, e in evs_prod
+                if e.mode == "WRITE"
+                and e.value_kind == "non_none"
+                and _event_compatible_with_both_enabled(e, f_prod, f_cons, required_state=False)
+            ]
+            true_writes = [
+                (fn, e)
+                for fn, e in evs_prod
+                if e.mode == "WRITE"
+                and e.value_kind == "non_none"
+                and _event_compatible_with_both_enabled(e, f_prod, f_cons, required_state=True)
+            ]
+            raw_cons_reads = [
+                (fn, e)
+                for fn, e in evs_cons
+                if e.mode == "READ"
+                and dict(e.branch_context).get(f_prod) is not False
+                and (
+                    not e.branch_context
+                    or _event_compatible_with_both_enabled(e, f_cons, f_prod, required_state=True)
+                )
+                and any(e.event_id != fw.event_id for _ffn, fw in false_writes)
+            ]
+            cons_reads = _filter_pair_sufficient_events(
+                raw_cons_reads,
+                {f_prod: True, f_cons: True},
+                pos_guard_flag_map,
+                neg_guard_flag_map,
+                third_flag_observations=third_flag_observations,
+                function_facts=function_facts,
+                target_label="shared state read",
             )
-            and any(e.event_id != fw.event_id for _ffn, fw in false_writes)
-        ]
-        cons_reads = _filter_pair_sufficient_events(
-            raw_cons_reads,
-            {f_prod: True, f_cons: True},
-            pos_guard_flag_map,
-            neg_guard_flag_map,
-            third_flag_observations=third_flag_observations,
-            function_facts=function_facts,
-            target_label="shared state read",
-        )
-        unsafe_cons_reads = [
-            (fn, e)
-            for fn, e in cons_reads
-            if not e.is_defensive_check and e.symbol not in e.guarded_by
-        ]
-        if false_writes and not true_writes and unsafe_cons_reads:
-            fn_id, anchor = false_writes[0]
-            return (
-                "CONDITIONAL_OMIT -> READ_REQUIRED",
-                30,
-                "HIGH",
-                fn_id,
-                anchor,
-                (
-                    f"When {f_prod} is enabled, setting '{anchor.symbol}' is skipped "
-                    f"(only populated when {f_prod} is off), while {f_cons}'s path reads it without a defensive presence guard."
-                ),
-            )
+            unsafe_cons_reads = [
+                (fn, e)
+                for fn, e in cons_reads
+                if not e.is_defensive_check and e.symbol not in e.guarded_by
+            ]
+            if false_writes and not true_writes and unsafe_cons_reads:
+                fn_id, anchor = false_writes[0]
+                return (
+                    "CONDITIONAL_OMIT -> READ_REQUIRED",
+                    30,
+                    "HIGH",
+                    fn_id,
+                    anchor,
+                    (
+                        f"When {f_prod} is enabled, setting '{anchor.symbol}' is skipped "
+                        f"(only populated when {f_prod} is off), while {f_cons}'s path reads it without a defensive presence guard."
+                    ),
+                )
 
     # Check flag-dependent WRITE_WRITE (ignore identical physical AST write shared under nested conditions)
     raw_writes_a = [
@@ -3686,7 +3905,22 @@ def _classify_symbol_conflict(
         if (fn_a != fn_b) or not ea.event_id or not eb.event_id or (ea.event_id != eb.event_id)
     ]
     if distinct_write_pairs:
-        fn_id, anchor, _, _ = distinct_write_pairs[0]
+        fn_id, anchor, _fn_b, eb = distinct_write_pairs[0]
+        if is_orm_symbol:
+            model_name = anchor.symbol.removeprefix("orm:")
+            op_a = anchor.orm_operation or "write"
+            op_b = eb.orm_operation or "write"
+            return (
+                "ORM_WRITE_WRITE",
+                20,
+                "MEDIUM",
+                fn_id,
+                anchor,
+                (
+                    f"Both {flag_a} ({op_a}) and {flag_b} ({op_b}) perform ORM writes on model "
+                    f"'{model_name}'; static analysis cannot verify overlapping database rows or transaction order."
+                ),
+            )
         return (
             "WRITE_WRITE",
             25,
@@ -3745,7 +3979,23 @@ def _classify_symbol_conflict(
             for _fnw, _ew, _fnr, er in distinct_cond_wr
         )
         if distinct_cond_wr and not ((only_nulling_writes or writer_also_sets_none) and all_reads_guarded):
-            fn_id, anchor, _, _ = distinct_cond_wr[0]
+            fn_id, anchor, _fnr, er = distinct_cond_wr[0]
+            if is_orm_symbol:
+                model_name = anchor.symbol.removeprefix("orm:")
+                w_op = anchor.orm_operation or "write"
+                r_op = er.orm_operation or "read"
+                return (
+                    "ORM_WRITE_READ",
+                    15,
+                    "MEDIUM",
+                    fn_id,
+                    anchor,
+                    (
+                        f"{f_writer} executes an ORM write ({w_op}) on model '{model_name}' while "
+                        f"{f_reader}'s enabled branch executes an ORM read ({r_op}); static analysis "
+                        "cannot verify shared database rows or transaction order."
+                    ),
+                )
             return (
                 "WRITE_READ",
                 20,
@@ -3766,6 +4016,21 @@ def _classify_symbol_conflict(
         ]
         if cond_writes and cross_fn_uncond_reads:
             fn_id, anchor = cond_writes[0]
+            if is_orm_symbol:
+                model_name = anchor.symbol.removeprefix("orm:")
+                w_op = anchor.orm_operation or "write"
+                r_op = cross_fn_uncond_reads[0][1].orm_operation or "read"
+                return (
+                    "ORM_WRITE_READ_UNCONDITIONAL",
+                    8,
+                    "LOW",
+                    fn_id,
+                    anchor,
+                    (
+                        f"{f_writer} performs an ORM write ({w_op}) on model '{model_name}', while "
+                        f"{f_reader}'s reachable function queries it unconditionally ({r_op})."
+                    ),
+                )
             return (
                 "WRITE_READ_UNCONDITIONAL",
                 10,

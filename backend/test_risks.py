@@ -659,13 +659,172 @@ def route_excl(ctx):
     return True
 
 
+def check_orm_and_cross_module_risks():
+    """Verify Django ORM read/write/delete, ambiguity, cross-module ORM, and no auto-HIGH co-occurrence."""
+    # 1. ORM read/write + write/write + flag-controlled delete + queryset + instance.save() across modules + no false HIGH
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "shop").mkdir()
+        (src / "shop" / "__init__.py").write_text("", encoding="utf-8")
+        (src / "shop" / "models.py").write_text(
+            "from django.db import models\n\n"
+            "class Order(models.Model):\n"
+            "    total = 0\n\n"
+            "class AuditLog(models.Model):\n"
+            "    note = ''\n",
+            encoding="utf-8",
+        )
+        (src / "shop" / "writers.py").write_text(
+            "from shop.models import AuditLog, Order\n"
+            "from django_flags import is_enabled\n\n"
+            "def purge_orders():\n"
+            "    if is_enabled('ORM_DELETE'):\n"
+            "        Order.objects.filter(expired=True).delete()\n"
+            "        AuditLog.objects.create(note='deleted')\n\n"
+            "def update_order(order_id):\n"
+            "    if is_enabled('ORM_SAVE'):\n"
+            "        order = Order.objects.get(id=order_id)\n"
+            "        order.save()\n"
+            "        AuditLog.objects.filter(active=True).update(note='updated')\n",
+            encoding="utf-8",
+        )
+        (src / "shop" / "readers.py").write_text(
+            "import shop.models as sm\n"
+            "from django_flags import is_enabled\n\n"
+            "def read_order(oid):\n"
+            "    if is_enabled('ORM_READ'):\n"
+            "        return sm.Order.objects.get(id=oid)\n\n"
+            "def read_other_order(oid):\n"
+            "    if is_enabled('ORM_READ_ONLY'):\n"
+            "        qs = sm.Order.objects.filter(id=oid)\n"
+            "        return qs.first()\n",
+            encoding="utf-8",
+        )
+        (src / "shop" / "flow.py").write_text(
+            "from shop.writers import purge_orders, update_order\n"
+            "from shop.readers import read_order\n\n"
+            "def run_pipeline(oid):\n"
+            "    purge_orders()\n"
+            "    update_order(oid)\n"
+            "    read_order(oid)\n",
+            encoding="utf-8",
+        )
+
+        report = detect_risks(src)
+        with tempfile.TemporaryDirectory() as out_dir:
+            risks_path = save_risks(report, Path(out_dir) / "risks.json")
+            exp_report = generate_explanations(risks_path=risks_path, results_path=None, project_root=src)
+            exp_map = {e.pair_id: e for e in exp_report.explanations}
+
+        # ORM write/write + flag-controlled delete (shared orchestrator, TWO shared ORM models, no exception)
+        p_ww = _find_pair(report, "ORM_DELETE", "ORM_SAVE")
+        assert p_ww is not None
+        assert p_ww.risk_level == "MEDIUM", p_ww  # Never auto-HIGH even with 2 ORM models!
+        assert p_ww.risk_score < 70, p_ww
+        assert "orm:Order" in p_ww.shared_symbols and "orm:AuditLog" in p_ww.shared_symbols
+        patterns_ww = {ev.details.get("access_pattern") for ev in p_ww.evidence if ev.signal_type == "SHARED_STATE"}
+        assert "ORM_WRITE_WRITE" in patterns_ww
+        assert "Django ORM model state" in exp_map[p_ww.pair_id].explanation
+        assert "transaction" in exp_map[p_ww.pair_id].explanation
+
+        # ORM flag-controlled delete (WRITE) vs read (READ) across modules
+        p_wr = _find_pair(report, "ORM_DELETE", "ORM_READ")
+        assert p_wr is not None
+        assert p_wr.risk_level == "MEDIUM", p_wr
+        assert "orm:Order" in p_wr.shared_symbols
+        patterns_wr = {ev.details.get("access_pattern") for ev in p_wr.evidence if ev.signal_type == "SHARED_STATE"}
+        assert "ORM_WRITE_READ" in patterns_wr
+
+        # ORM read-only + read-only must stay benign LOW with no shared_state conflict
+        p_rr = _find_pair(report, "ORM_READ", "ORM_READ_ONLY")
+        assert p_rr is not None and p_rr.risk_level == "LOW", p_rr
+        assert p_rr.shared_symbols == []
+
+    # 2. ORM model ambiguity / uncertain identity + queryset delete + external Django model import
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "handlers.py").write_text(
+            "from django.contrib.auth.models import User\n\n"
+            "def is_enabled(name):\n    return False\n\n"
+            "def f1(dynamic_obj, cache):\n"
+            "    if is_enabled('DEL_FLAG'):\n"
+            "        qs = User.objects.filter(expired=True)\n"
+            "        qs.delete()\n"
+            "        dynamic_obj.save()\n"
+            "        cache.delete('session_key')\n\n"
+            "def f2(model_cls):\n"
+            "    if is_enabled('OTHER_FLAG'):\n"
+            "        model_cls.objects.filter(active=False).delete()\n"
+            "        return User.objects.get(id=1)\n",
+            encoding="utf-8",
+        )
+        rep = detect_risks(src)
+        pair = _find_pair(rep, "DEL_FLAG", "OTHER_FLAG")
+        assert pair is not None
+        assert "orm:User" in pair.shared_symbols
+        assert pair.risk_level != "HIGH"
+        assert pair.multi_flag_context is not None
+        uncertain = pair.multi_flag_context.get("uncertain_conditions", [])
+        assert any("'.save()'" in msg or (".save()" in msg and "'dynamic_obj'" in msg and "uncertain model identity" in msg) for msg in uncertain), uncertain
+        assert any("model_cls" in msg and "uncertain model identity" in msg for msg in uncertain), uncertain
+        assert not any("cache.delete" in msg for msg in uncertain), uncertain
+        assert any(".save()" in w and "'dynamic_obj'" in w for w in rep.warnings), rep.warnings
+
+        with tempfile.TemporaryDirectory() as out_dir:
+            risks_path = save_risks(rep, Path(out_dir) / "risks.json")
+            exp_rep = generate_explanations(risks_path=risks_path, results_path=None, project_root=src)
+            exp_txt = exp_rep.explanations[0].explanation
+            assert "Django ORM" in exp_txt
+            assert "uncertain" in exp_txt.lower()
+            assert "mixed boolean conditions" not in exp_txt
+
+    # 3. Cross-module Waffle + Celery + ORM preservation check (no false HIGH)
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.db import models\n"
+            "class Ticket(models.Model):\n    pass\n",
+            encoding="utf-8",
+        )
+        (src / "workers.py").write_text(
+            "from celery import shared_task\n"
+            "from waffle import switch_is_active\n"
+            "from waffle.decorators import waffle_flag\n"
+            "from models import Ticket\n\n"
+            "@shared_task\n"
+            "@waffle_flag('ASYNC_TICKET')\n"
+            "def close_ticket(tid):\n"
+            "    if switch_is_active('ARCHIVE_TICKET'):\n"
+            "        Ticket.objects.filter(id=tid).delete()\n",
+            encoding="utf-8",
+        )
+        (src / "views.py").write_text(
+            "from waffle import switch_is_active\n"
+            "import workers as w\n\n"
+            "def submit_view():\n"
+            "    if switch_is_active('WEB_CREATE'):\n"
+            "        w.close_ticket.delay(1)\n",
+            encoding="utf-8",
+        )
+        wrep = detect_risks(src)
+        pair_async = _find_pair(wrep, "ARCHIVE_TICKET", "WEB_CREATE")
+        assert pair_async is not None and pair_async.risk_level == "LOW", pair_async
+        assert any(
+            (ev.details or {}).get("async_dispatch") is True for ev in pair_async.evidence
+        ), pair_async
+
+    print("ORM read/write/delete, ambiguity, cross-module ORM, and Waffle/Celery preservation: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
     reachability_ok = check_reachability_optimization_regressions()
     celery_ok = check_celery_async_semantics_and_negative_cases()
     multi_ok = check_multi_flag_guard_and_explainability()
-    if sample_ok and synthetic_ok and reachability_ok and celery_ok and multi_ok:
+    orm_ok = check_orm_and_cross_module_risks()
+    if sample_ok and synthetic_ok and reachability_ok and celery_ok and multi_ok and orm_ok:
         return 0
     return 1
 
