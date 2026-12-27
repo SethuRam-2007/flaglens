@@ -17,11 +17,15 @@ from app.dependencies.analyzer import (
     _build_dependency_context,
     _class_aliases,
     _classify_method_kind,
+    _collect_fn_drf_serializer_vars,
     _function_aliases,
     _index_classes,
     _index_functions,
+    _is_get_user_model_call,
+    _is_verified_drf_ctor_or_getter,
     _method_receiver,
     _module_aliases,
+    _resolve_drf_serializer_annotation,
     _resolve_module_expr,
     _resolve_orm_model_expr,
     build_graph,
@@ -1043,6 +1047,8 @@ class _FunctionBodyAnalyzer:
         self.local_instance_types: dict[str, tuple[str, str]] = {}
         self.local_orm_instances: dict[str, str] = {}
         self.local_querysets: dict[str, str] = {}
+        self.local_active_user_models: set[str] = set()
+        self.local_drf_serializers: set[str] = set()
         self._processed_orm_calls: set[int] = set()
         self._consumed_orm_attrs: set[int] = set()
         self.uncertain_orm_events: list[str] = []
@@ -1083,6 +1089,15 @@ class _FunctionBodyAnalyzer:
         self.class_aliases = dict(scoped.class_aliases)
         self.module_aliases = dict(scoped.module_aliases)
         self._shadowed_names = param_shadow | set(scoped.assigned_non_imports)
+        self.local_active_user_models = set()
+        self.local_drf_serializers = _collect_fn_drf_serializer_vars(
+            fn_node,
+            bindings=scoped,
+            orm_index=self.orm_index,
+            file_name=self.file_name,
+            receiver_name=self.receiver_name,
+            shadowed=self._shadowed_names,
+        )
         for arg in all_args:
             if arg.annotation is not None:
                 orm_sym, cls_ref = _resolve_orm_model_expr(
@@ -1563,6 +1578,11 @@ class _FunctionBodyAnalyzer:
                     self.local_symbol_aliases.pop(target.id, None)
                     self.local_orm_instances.pop(target.id, None)
                     self.local_querysets.pop(target.id, None)
+                    self.local_active_user_models.discard(target.id)
+                    if isinstance(value, ast.Call) and _is_get_user_model_call(
+                        value, self.bindings, shadowed=self._shadowed_names
+                    ):
+                        self.local_active_user_models.add(target.id)
                     aliased = self._infer_pure_symbol_read(value)
                     if aliased:
                         self.local_symbol_aliases[target.id] = aliased
@@ -1608,6 +1628,45 @@ class _FunctionBodyAnalyzer:
                         self.local_instance_types[target.id] = inferred_cls
                     else:
                         self.local_instance_types.pop(target.id, None)
+                    is_verified_drf = (
+                        (
+                            isinstance(stmt, ast.AnnAssign)
+                            and stmt.annotation is not None
+                            and _resolve_drf_serializer_annotation(
+                                stmt.annotation,
+                                self.bindings,
+                                self.orm_index,
+                                shadowed=self._shadowed_names,
+                            )
+                        )
+                        or (
+                            isinstance(value, ast.Call)
+                            and _is_verified_drf_ctor_or_getter(
+                                value,
+                                self.bindings,
+                                self.orm_index,
+                                self.file_name,
+                                receiver_name=self.receiver_name,
+                                shadowed=self._shadowed_names,
+                            )
+                        )
+                    )
+                    if is_verified_drf:
+                        self.local_drf_serializers.add(target.id)
+                    elif (
+                        (
+                            orm_assign_res is not None
+                            and (
+                                orm_assign_res.returns_instance_symbol
+                                or orm_assign_res.returns_instance_class
+                                or orm_assign_res.returns_queryset_symbol
+                            )
+                        )
+                        or (inferred_cls is not None and inferred_cls in self.orm_index.model_symbols)
+                        or (target.id in self.local_orm_instances)
+                        or (target.id in self.local_querysets)
+                    ):
+                        self.local_drf_serializers.discard(target.id)
             elif isinstance(target, ast.Attribute):
                 attr_sym = self._resolve_attr_symbol(target)
                 if attr_sym:
@@ -2011,6 +2070,8 @@ class _FunctionBodyAnalyzer:
             orm_index=self.orm_index,
             local_orm_instances=self.local_orm_instances,
             local_querysets=self.local_querysets,
+            local_active_user_models=self.local_active_user_models,
+            local_drf_serializers=self.local_drf_serializers,
             current_class_ref=current_class_ref,
             receiver_name=self.receiver_name,
             shadowed=self._shadowed_names,
@@ -2034,8 +2095,14 @@ class _FunctionBodyAnalyzer:
                 orm_operation=orm_res.operation,
                 is_orm=True,
             )
+            if orm_res.uncertainty_note:
+                self.uncertain_orm_events.append(orm_res.uncertainty_note)
+                if self._active_uncertain:
+                    self.uncertain_orm_events.extend(self._active_uncertain)
         elif orm_res.kind == "uncertain" and orm_res.reason:
             self.uncertain_orm_events.append(orm_res.reason)
+            if self._active_uncertain:
+                self.uncertain_orm_events.extend(self._active_uncertain)
         return orm_res
 
     def _emit_symbol_event(
@@ -3416,7 +3483,22 @@ def _evaluate_pair(
             )
         )
     elif dedup_uncertain or or_logic_seen:
-        has_orm_uncertainty = any("ORM" in msg or "model identity" in msg for msg in dedup_uncertain)
+        has_orm_uncertainty = any(
+            "ORM" in msg or "model identity" in msg or "AUTH_USER_MODEL" in msg
+            for msg in dedup_uncertain
+        )
+        has_bool_uncertainty = any("Mixed OR" in msg or "boolean" in msg for msg in dedup_uncertain)
+        if has_orm_uncertainty and has_bool_uncertainty:
+            uncertain_summary = (
+                "Static analysis observed both mixed boolean/non-flag OR condition uncertainty "
+                "and ORM model-identity uncertainty."
+            )
+        elif has_orm_uncertainty:
+            uncertain_summary = "Static analysis observed ORM call(s) with uncertain model identity."
+        elif dedup_uncertain:
+            uncertain_summary = "Static analysis observed mixed boolean/non-flag OR condition uncertainty."
+        else:
+            uncertain_summary = "Observed flag conditions allow alternative execution via OR branches."
         multi_flag_context = {
             "interaction_scope": "uncertain_condition" if dedup_uncertain else "pairwise_or",
             "requires_third_flag": False,
@@ -3426,15 +3508,7 @@ def _evaluate_pair(
             "positive_guards": [],
             "negative_guards": [],
             "uncertain_conditions": list(dedup_uncertain),
-            "summary": (
-                "Static analysis observed ORM call(s) with uncertain model identity."
-                if has_orm_uncertainty and not any("Mixed OR" in msg for msg in dedup_uncertain)
-                else (
-                    "Static analysis observed mixed boolean/non-flag OR condition uncertainty."
-                    if dedup_uncertain
-                    else "Observed flag conditions allow alternative execution via OR branches."
-                )
-            ),
+            "summary": uncertain_summary,
         }
 
     risk_score = min(100, s_func + s_state + s_cond + s_exc)

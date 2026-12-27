@@ -340,11 +340,97 @@ def check_cross_module_and_orm_graph_resolution():
     return True
 
 
+def check_orm_precision_drf_and_get_user_model():
+    from app.dependencies.analyzer import collect_unsupported_constructs
+
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.db import models\n\n"
+            "class Order(models.Model):\n"
+            "    def commit(self):\n"
+            "        self.save()\n",
+            encoding="utf-8",
+        )
+        (src / "api_views.py").write_text(
+            "from rest_framework import serializers, viewsets\n"
+            "from django.contrib.auth import get_user_model\n"
+            "from django.contrib.auth import get_user_model as resolve_user\n"
+            "from models import Order\n\n"
+            "class OrderSerializer(serializers.ModelSerializer):\n"
+            "    pass\n\n"
+            "class OrderViewSet(viewsets.ModelViewSet):\n"
+            "    serializer_class = OrderSerializer\n"
+            "    def perform_update(self, serializer):\n"
+            "        serializer.save()\n"
+            "    def create_via_getter(self, request):\n"
+            "        ser = self.get_serializer(data=request.data)\n"
+            "        ser.is_valid(raise_exception=True)\n"
+            "        ser.save()\n\n"
+            "def direct_django_save():\n"
+            "    item = Order.objects.get(id=1)\n"
+            "    item.save()\n\n"
+            "def active_users():\n"
+            "    User = get_user_model()\n"
+            "    User.objects.filter(is_active=True).delete()\n\n"
+            "def aliased_users():\n"
+            "    Account = resolve_user()\n"
+            "    Account.objects.filter(is_staff=False)\n\n"
+            "def shadowed_user(get_user_model):\n"
+            "    FakeUser = get_user_model()\n"
+            "    FakeUser.objects.filter(id=1)\n",
+            encoding="utf-8",
+        )
+        (src / "plain_helpers.py").write_text(
+            "from django.db import models\n"
+            "def save_untyped_serializer(serializer):\n"
+            "    serializer.save()\n",
+            encoding="utf-8",
+        )
+
+        graph = build_graph(src)
+        order_fns = _shared_functions(graph, "orm:Order")
+        assert order_fns is not None
+        assert ("models.py", "Order.commit") in order_fns
+        assert ("api_views.py", "direct_django_save") in order_fns
+
+        user_fns = _shared_functions(graph, "orm:<AUTH_USER_MODEL>")
+        assert user_fns is not None
+        assert ("api_views.py", "active_users") in user_fns
+        assert ("api_views.py", "aliased_users") in user_fns
+        assert ("api_views.py", "shadowed_user") not in user_fns
+
+        unsupported = collect_unsupported_constructs(src)
+        # Verified DRF serializer.save() calls inside OrderViewSet must NOT emit uncertain ORM warnings
+        assert not any(
+            "OrderViewSet" in msg and "save" in msg for msg in unsupported
+        ), unsupported
+        # Plain helper receiving untyped `serializer` without DRF evidence MUST still warn
+        assert any(
+            "save_untyped_serializer" in msg and "'serializer'" in msg for msg in unsupported
+        ), unsupported
+        # Shadowed get_user_model() must report uncertain ORM model identity
+        assert any(
+            "shadowed_user" in msg and "FakeUser" in msg for msg in unsupported
+        ), unsupported
+        # Runtime AUTH_USER_MODEL dependency on direct/aliased get_user_model() must be reported
+        assert any(
+            "AUTH_USER_MODEL" in msg and "active_users" in msg for msg in unsupported
+        ), unsupported
+        assert any(
+            "AUTH_USER_MODEL" in msg and "aliased_users" in msg for msg in unsupported
+        ), unsupported
+
+    print("DRF serializer filtering, get_user_model(), aliasing, and shadowing: PASSED.")
+    return True
+
+
 def main():
     if (
         check_sample_app()
         and check_celery_async_task_dispatch()
         and check_cross_module_and_orm_graph_resolution()
+        and check_orm_precision_drf_and_get_user_model()
     ):
         return 0
     return 1

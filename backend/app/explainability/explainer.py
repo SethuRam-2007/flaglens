@@ -148,7 +148,10 @@ def _build_explanation_item(
         (item.get("details") or {}).get("database_layer") == "django_orm"
         for item in evidence_list
     )
-    has_orm_uncertainty = any("ORM" in note or "model identity" in note for note in uncertain_notes)
+    has_orm_uncertainty = any(
+        "ORM" in note or "model identity" in note or "AUTH_USER_MODEL" in note
+        for note in uncertain_notes
+    )
     has_bool_uncertainty = any("Mixed OR" in note or "boolean" in note for note in uncertain_notes)
     if requires_third:
         sentences.append(
@@ -159,17 +162,50 @@ def _build_explanation_item(
     elif cond_logic == "UNCERTAIN" or uncertain_notes:
         if has_orm_state:
             sym_text = ", ".join(shared_symbols)
-            sentences.append(
-                f"{flag_a} and {flag_b} were classified as {risk_level} risk "
-                f"(score {risk_score}/100) because static AST analysis links them through shared Django ORM model access ({sym_text}); "
-                "additional uncertain static details are noted below (exact database rows and transaction order are not established statically)."
-            )
+            if has_orm_uncertainty and has_bool_uncertainty:
+                sentences.append(
+                    f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                    f"(score {risk_score}/100) because static AST analysis links them through shared Django ORM model access ({sym_text}); "
+                    "static analysis also observed both mixed boolean/non-flag OR condition uncertainty and ORM model-identity uncertainty noted below "
+                    "(exact database rows and transaction order are not established statically)."
+                )
+            elif has_bool_uncertainty:
+                sentences.append(
+                    f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                    f"(score {risk_score}/100) because static AST analysis links them through shared Django ORM model access ({sym_text}); "
+                    "mixed boolean/non-flag OR condition uncertainty is also noted below "
+                    "(exact database rows and transaction order are not established statically)."
+                )
+            else:
+                sentences.append(
+                    f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                    f"(score {risk_score}/100) because static AST analysis links them through shared Django ORM model access ({sym_text}); "
+                    "additional uncertain static details are noted below (exact database rows and transaction order are not established statically)."
+                )
         elif shared_symbols:
             sym_text = ", ".join(shared_symbols)
+            if has_orm_uncertainty and has_bool_uncertainty:
+                sentences.append(
+                    f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                    f"(score {risk_score}/100) because static AST analysis links them through the shared variable {sym_text}, "
+                    "with both mixed boolean/non-flag OR condition uncertainty and static ORM model-identity uncertainty noted below."
+                )
+            elif has_orm_uncertainty:
+                sentences.append(
+                    f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                    f"(score {risk_score}/100) because static AST analysis links them through the shared variable {sym_text}, "
+                    "alongside static ORM call(s) whose model identity cannot be resolved without runtime types."
+                )
+            else:
+                sentences.append(
+                    f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                    f"(score {risk_score}/100) because static AST analysis links them through the shared variable {sym_text}, "
+                    "subject to uncertain static conditions that cannot be resolved without runtime context."
+                )
+        elif has_orm_uncertainty and has_bool_uncertainty:
             sentences.append(
                 f"{flag_a} and {flag_b} were classified as {risk_level} risk "
-                f"(score {risk_score}/100) because static AST analysis links them through the shared variable {sym_text}, "
-                "subject to uncertain static conditions that cannot be resolved without runtime context."
+                f"(heuristic score {risk_score}/100) with both unsupported or uncertain boolean conditions and static ORM call(s) whose model identity cannot be resolved without runtime types."
             )
         elif has_orm_uncertainty and not has_bool_uncertainty:
             sentences.append(

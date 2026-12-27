@@ -817,6 +817,159 @@ def check_orm_and_cross_module_risks():
     return True
 
 
+def check_orm_precision_and_hardening():
+    # 1. Verified DRF serializer.save() is suppressed, while non-DRF serializer.save() and actual model.save() remain
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.db import models\n"
+            "class Order(models.Model):\n"
+            "    def commit_self(self):\n"
+            "        self.save()\n",
+            encoding="utf-8",
+        )
+        (src / "views.py").write_text(
+            "from rest_framework import serializers, viewsets\n"
+            "from waffle import switch_is_active\n"
+            "from models import Order\n\n"
+            "class OrderSerializer(serializers.ModelSerializer):\n"
+            "    pass\n\n"
+            "class OrderViewSet(viewsets.ModelViewSet):\n"
+            "    def perform_update(self, serializer):\n"
+            "        if switch_is_active('DRF_AUDIT') and switch_is_active('DRF_SAVE'):\n"
+            "            serializer.save()\n\n"
+            "def model_save_flow():\n"
+            "    if switch_is_active('MODEL_EDIT'):\n"
+            "        obj = Order.objects.get(id=1)\n"
+            "        obj.save()\n"
+            "    if switch_is_active('MODEL_PURGE'):\n"
+            "        Order.objects.filter(old=True).delete()\n\n"
+            "def untyped_serializer_flow(serializer, extra):\n"
+            "    if switch_is_active('AMBIG_A') or extra:\n"
+            "        serializer.save()\n"
+            "    if switch_is_active('AMBIG_B'):\n"
+            "        extra_step = 1\n",
+            encoding="utf-8",
+        )
+        rep = detect_risks(src)
+        drf_pair = _find_pair(rep, "DRF_AUDIT", "DRF_SAVE")
+        assert drf_pair is not None
+        assert drf_pair.shared_symbols == []
+        assert not (
+            (drf_pair.multi_flag_context or {}).get("uncertain_conditions")
+        ), drf_pair.multi_flag_context
+
+        model_pair = _find_pair(rep, "MODEL_EDIT", "MODEL_PURGE")
+        assert model_pair is not None
+        assert "orm:Order" in model_pair.shared_symbols
+        assert model_pair.risk_score >= 35
+
+        ambig_pair = _find_pair(rep, "AMBIG_A", "AMBIG_B")
+        assert ambig_pair is not None
+        ambig_notes = (ambig_pair.multi_flag_context or {}).get("uncertain_conditions") or []
+        assert any("ORM .save() on 'serializer'" in m for m in ambig_notes), ambig_notes
+        assert any("Mixed OR" in m for m in ambig_notes), ambig_notes
+        summary = (ambig_pair.multi_flag_context or {}).get("summary") or ""
+        assert "mixed boolean" in summary.lower() and "orm model-identity uncertainty" in summary.lower(), summary
+
+        # 2. Mixed boolean + ORM uncertainty explanation mentions both and avoids runtime conflict claims
+        with tempfile.TemporaryDirectory() as out_dir:
+            risks_path = Path(out_dir) / "risks.json"
+            risks_path.write_text(json.dumps(rep.to_dict()), encoding="utf-8")
+            exp_rep = generate_explanations(risks_path=risks_path, results_path=None, project_root=src)
+            ambig_exp = next(e for e in exp_rep.explanations if e.pair_id == "AMBIG_A+AMBIG_B")
+            txt_low = ambig_exp.explanation.lower()
+            assert "boolean" in txt_low and "orm" in txt_low and "model identity" in txt_low, ambig_exp.explanation
+            assert "confirmed runtime conflict" not in txt_low
+            assert ambig_exp.risk_score == ambig_pair.risk_score
+
+    # 3. Conservative get_user_model() direct + aliased + custom user uncertainty + shadowed negative case
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.contrib.auth.models import AbstractUser\n"
+            "class CustomUser(AbstractUser):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        (src / "tasks.py").write_text(
+            "from django.contrib.auth import get_user_model\n"
+            "from django.contrib.auth import get_user_model as current_user_model\n"
+            "from waffle import switch_is_active\n"
+            "from models import CustomUser\n\n"
+            "def user_lifecycle(get_user_model_arg):\n"
+            "    User = get_user_model()\n"
+            "    Account = current_user_model()\n"
+            "    if switch_is_active('USER_CLEANUP'):\n"
+            "        User.objects.filter(expired=True).delete()\n"
+            "    if switch_is_active('USER_AUDIT'):\n"
+            "        Account.objects.filter(active=True)\n"
+            "    if switch_is_active('CUSTOM_DIRECT'):\n"
+            "        CustomUser.objects.filter(active=False).delete()\n\n"
+            "def shadowed_helper(get_user_model):\n"
+            "    ShadowUser = get_user_model()\n"
+            "    if switch_is_active('SHADOW_A'):\n"
+            "        ShadowUser.objects.filter(active=True).delete()\n"
+            "    if switch_is_active('SHADOW_B'):\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        rep = detect_risks(src)
+        direct_alias_pair = _find_pair(rep, "USER_AUDIT", "USER_CLEANUP")
+        assert direct_alias_pair is not None
+        assert "orm:<AUTH_USER_MODEL>" in direct_alias_pair.shared_symbols
+        notes = (direct_alias_pair.multi_flag_context or {}).get("uncertain_conditions") or []
+        assert any("AUTH_USER_MODEL" in m for m in notes), notes
+
+        # Must NOT fabricate cross-model identity between get_user_model() and CustomUser when AUTH_USER_MODEL isn't static
+        cross_pair = _find_pair(rep, "CUSTOM_DIRECT", "USER_CLEANUP")
+        assert cross_pair is not None
+        assert cross_pair.shared_symbols == [], cross_pair.shared_symbols
+        cross_notes = (cross_pair.multi_flag_context or {}).get("uncertain_conditions") or []
+        assert any("AUTH_USER_MODEL" in m for m in cross_notes), cross_notes
+
+        # Shadowed parameter get_user_model must NOT resolve to orm:<AUTH_USER_MODEL> or orm:ShadowUser
+        shadow_pair = _find_pair(rep, "SHADOW_A", "SHADOW_B")
+        assert shadow_pair is not None
+        assert shadow_pair.shared_symbols == [], shadow_pair.shared_symbols
+        shadow_notes = (shadow_pair.multi_flag_context or {}).get("uncertain_conditions") or []
+        assert any("ShadowUser" in m and "uncertain model identity" in m for m in shadow_notes), shadow_notes
+
+    # 4. When settings statically defines AUTH_USER_MODEL = "accounts.CustomUser", concrete identity resolves safely
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "settings.py").write_text("AUTH_USER_MODEL = 'accounts.CustomUser'\n", encoding="utf-8")
+        (src / "accounts").mkdir()
+        (src / "accounts" / "__init__.py").write_text("", encoding="utf-8")
+        (src / "accounts" / "models.py").write_text(
+            "from django.contrib.auth.models import AbstractUser\n"
+            "class CustomUser(AbstractUser):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        (src / "tasks.py").write_text(
+            "from django.contrib.auth import get_user_model\n"
+            "from waffle import switch_is_active\n"
+            "from accounts.models import CustomUser\n\n"
+            "def verified_flow():\n"
+            "    User = get_user_model()\n"
+            "    if switch_is_active('V_A'):\n"
+            "        User.objects.filter(expired=True).delete()\n"
+            "    if switch_is_active('V_B'):\n"
+            "        CustomUser.objects.filter(active=True)\n",
+            encoding="utf-8",
+        )
+        rep = detect_risks(src)
+        verified_pair = _find_pair(rep, "V_A", "V_B")
+        assert verified_pair is not None
+        assert "orm:CustomUser" in verified_pair.shared_symbols
+        notes = (verified_pair.multi_flag_context or {}).get("uncertain_conditions") or []
+        assert not any("AUTH_USER_MODEL" in m for m in notes), notes
+
+    print("DRF filtering, mixed uncertainty explanations, and get_user_model() regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
@@ -824,7 +977,16 @@ def main():
     celery_ok = check_celery_async_semantics_and_negative_cases()
     multi_ok = check_multi_flag_guard_and_explainability()
     orm_ok = check_orm_and_cross_module_risks()
-    if sample_ok and synthetic_ok and reachability_ok and celery_ok and multi_ok and orm_ok:
+    precision_ok = check_orm_precision_and_hardening()
+    if (
+        sample_ok
+        and synthetic_ok
+        and reachability_ok
+        and celery_ok
+        and multi_ok
+        and orm_ok
+        and precision_ok
+    ):
         return 0
     return 1
 

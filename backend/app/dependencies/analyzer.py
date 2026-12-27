@@ -125,6 +125,11 @@ _NON_ORM_RECEIVER_NAMES = frozenset(
 _DJANGO_MODEL_BASE_NAMES = frozenset(
     {"Model", "AbstractUser", "AbstractBaseUser", "PermissionsMixin"}
 )
+_DJANGO_CUSTOM_USER_BASES = frozenset({"AbstractUser", "AbstractBaseUser"})
+_DRF_SERIALIZER_BASES = frozenset(
+    {"Serializer", "ModelSerializer", "HyperlinkedModelSerializer", "BaseSerializer"}
+)
+_ACTIVE_USER_MODEL_SYMBOL = "orm:<AUTH_USER_MODEL>"
 
 
 @dataclass(frozen=True)
@@ -140,16 +145,26 @@ class ScopeBindings:
     has_django_import: bool = False
     ambiguous_names: frozenset[str] = field(default_factory=frozenset)
     assigned_non_imports: frozenset[str] = field(default_factory=frozenset)
+    get_user_model_funcs: frozenset[str] = field(default_factory=frozenset)
+    django_auth_modules: frozenset[str] = field(default_factory=frozenset)
+    drf_serializer_modules: frozenset[str] = field(default_factory=frozenset)
+    drf_serializer_bases: frozenset[str] = field(default_factory=frozenset)
+    external_drf_serializers: frozenset[str] = field(default_factory=frozenset)
+    has_drf_import: bool = False
 
 
 @dataclass(frozen=True)
 class DjangoModelIndex:
-    """Indexed project Django models, external model imports, and per-file Django context."""
+    """Indexed project Django models, DRF serializers, and active user-model resolution."""
 
     model_symbols: dict[tuple[str, str], str]
     external_models_by_file: dict[str, dict[str, str]]
     file_django_context: dict[str, bool]
     has_django_context: bool
+    drf_serializer_classes: frozenset[tuple[str, str]] = frozenset()
+    file_drf_context: dict[str, bool] = field(default_factory=dict)
+    active_user_model_symbol: str = _ACTIVE_USER_MODEL_SYMBOL
+    active_user_model_certain: bool = False
 
 
 @dataclass(frozen=True)
@@ -168,6 +183,7 @@ class OrmCallClassification:
     returns_tuple_symbol: str | None = None
     returns_queryset_symbol: str | None = None
     reason: str | None = None
+    uncertainty_note: str | None = None
 
 
 def _dotted_name(expr):
@@ -255,6 +271,12 @@ def _collect_raw_scope_bindings(
     models_mods = set()
     model_bases = set()
     has_django = False
+    gum_cands = {}
+    auth_mods = set()
+    drf_ser_mods = set()
+    drf_ser_bases = set()
+    ext_drf_ser_cands = set()
+    has_drf = False
     assigned_non_imports = set()
     imported_local_names = set()
     unresolved_from_init = []
@@ -268,6 +290,12 @@ def _collect_raw_scope_bindings(
                     has_django = True
                     if alias.name == "django.db.models" and alias.asname:
                         models_mods.add(alias.asname)
+                    if alias.name == "django.contrib.auth":
+                        auth_mods.add(alias.asname or "django.contrib.auth")
+                elif alias.name == "rest_framework" or alias.name.startswith("rest_framework."):
+                    has_drf = True
+                    if alias.name == "rest_framework.serializers":
+                        drf_ser_mods.add(alias.asname or "rest_framework.serializers")
                 module_file = _module_to_file(alias.name, known_files)
                 if module_file is not None:
                     mod_cands.setdefault(local_name, set()).add(module_file)
@@ -285,6 +313,17 @@ def _collect_raw_scope_bindings(
                     for alias in stmt.names:
                         if alias.name in _DJANGO_MODEL_BASE_NAMES:
                             model_bases.add(alias.asname or alias.name)
+                elif full_mod == "django.contrib":
+                    for alias in stmt.names:
+                        if alias.name == "auth":
+                            auth_mods.add(alias.asname or alias.name)
+                elif full_mod == "django.contrib.auth":
+                    for alias in stmt.names:
+                        if alias.name == "*":
+                            continue
+                        local_name = alias.asname or alias.name
+                        if alias.name == "get_user_model":
+                            gum_cands.setdefault(local_name, set()).add("django.contrib.auth.get_user_model")
                 elif full_mod == "django.contrib.auth.models":
                     for alias in stmt.names:
                         if alias.name == "*":
@@ -294,6 +333,18 @@ def _collect_raw_scope_bindings(
                             model_bases.add(local_name)
                         if alias.name[:1].isupper():
                             ext_model_cands.setdefault(local_name, set()).add(f"orm:{alias.name}")
+            elif stmt.level == 0 and (
+                full_mod == "rest_framework" or full_mod.startswith("rest_framework.")
+            ):
+                has_drf = True
+                if full_mod == "rest_framework":
+                    for alias in stmt.names:
+                        if alias.name == "serializers":
+                            drf_ser_mods.add(alias.asname or alias.name)
+                elif full_mod == "rest_framework.serializers":
+                    for alias in stmt.names:
+                        if alias.name in _DRF_SERIALIZER_BASES:
+                            drf_ser_bases.add(alias.asname or alias.name)
             elif full_mod == "models" or full_mod.endswith(".models"):
                 has_django = True
                 module_file_check = _resolve_import_from(
@@ -306,6 +357,17 @@ def _collect_raw_scope_bindings(
                         local_name = alias.asname or alias.name
                         if alias.name[:1].isupper():
                             ext_model_cands.setdefault(local_name, set()).add(f"orm:{alias.name}")
+            elif full_mod == "serializers" or full_mod.endswith(".serializers"):
+                has_drf = True
+                module_file_check = _resolve_import_from(
+                    file_name, stmt.module, stmt.level, known_files
+                )
+                if module_file_check is None:
+                    for alias in stmt.names:
+                        if alias.name == "*":
+                            continue
+                        if alias.name[:1].isupper():
+                            ext_drf_ser_cands.add(alias.asname or alias.name)
 
             module_file = _resolve_import_from(file_name, stmt.module, stmt.level, known_files)
             base_parts = _resolve_base_parts(file_name, stmt.module, stmt.level)
@@ -314,6 +376,8 @@ def _collect_raw_scope_bindings(
                     continue
                 local_name = alias.asname or alias.name
                 imported_local_names.add(local_name)
+                if not (full_mod == "django.contrib.auth" and alias.name == "get_user_model"):
+                    gum_cands.setdefault(local_name, set()).add(None)
                 matched = False
                 if module_file is not None:
                     if alias.name in functions_by_file.get(module_file, set()):
@@ -344,6 +408,12 @@ def _collect_raw_scope_bindings(
         "models_mods": models_mods,
         "model_bases": model_bases,
         "has_django": has_django,
+        "gum_cands": gum_cands,
+        "auth_mods": auth_mods,
+        "drf_ser_mods": drf_ser_mods,
+        "drf_ser_bases": drf_ser_bases,
+        "ext_drf_ser_cands": ext_drf_ser_cands,
+        "has_drf": has_drf,
         "assigned_non_imports": assigned_non_imports - imported_local_names,
         "unresolved_from_init": unresolved_from_init,
     }
@@ -380,6 +450,14 @@ def _finalize_scope_bindings(raw):
         if len(cands) == 1 and name not in cls_aliases and name not in ambiguous:
             ext_models[name] = next(iter(cands))
 
+    gum_funcs = set()
+    for name, cands in raw["gum_cands"].items():
+        real = {c for c in cands if c is not None}
+        if len(cands) == 1 and len(real) == 1 and name not in ambiguous:
+            gum_funcs.add(name)
+        elif len(cands) > 1 and "django.contrib.auth.get_user_model" in real:
+            ambiguous.add(name)
+
     return ScopeBindings(
         function_aliases=fn_aliases,
         class_aliases=cls_aliases,
@@ -390,6 +468,12 @@ def _finalize_scope_bindings(raw):
         has_django_import=bool(raw["has_django"]),
         ambiguous_names=frozenset(ambiguous),
         assigned_non_imports=frozenset(raw["assigned_non_imports"]),
+        get_user_model_funcs=frozenset(gum_funcs),
+        django_auth_modules=frozenset(raw["auth_mods"]),
+        drf_serializer_modules=frozenset(raw["drf_ser_mods"]),
+        drf_serializer_bases=frozenset(raw["drf_ser_bases"]),
+        external_drf_serializers=frozenset(raw["ext_drf_ser_cands"]),
+        has_drf_import=bool(raw["has_drf"]),
     )
 
 
@@ -434,6 +518,12 @@ def _build_module_scope_bindings(parsed_files, known_files, functions_by_file, c
                     raw["ext_model_cands"].setdefault(local_name, set()).add(
                         init_b.external_models[exported_name]
                     )
+                elif exported_name in init_b.get_user_model_funcs:
+                    raw["gum_cands"].setdefault(local_name, set()).add(
+                        "django.contrib.auth.get_user_model"
+                    )
+                elif exported_name in init_b.external_drf_serializers:
+                    raw["ext_drf_ser_cands"].add(local_name)
         finalized = _finalize_scope_bindings(raw)
         fn_aliases = dict(finalized.function_aliases)
         for fn_name in functions_by_file.get(file_name, set()):
@@ -451,6 +541,12 @@ def _build_module_scope_bindings(parsed_files, known_files, functions_by_file, c
             has_django_import=finalized.has_django_import,
             ambiguous_names=finalized.ambiguous_names,
             assigned_non_imports=finalized.assigned_non_imports,
+            get_user_model_funcs=finalized.get_user_model_funcs,
+            django_auth_modules=finalized.django_auth_modules,
+            drf_serializer_modules=finalized.drf_serializer_modules,
+            drf_serializer_bases=finalized.drf_serializer_bases,
+            external_drf_serializers=finalized.external_drf_serializers,
+            has_drf_import=finalized.has_drf_import,
         )
     return bindings_by_file
 
@@ -477,6 +573,11 @@ def merge_function_scope_bindings(
     local_b = _finalize_scope_bindings(raw)
     blocked = set(shadowed_params) | set(local_b.assigned_non_imports) | set(local_b.ambiguous_names)
 
+    # Function defs/nested assignments shadow module-level get_user_model or module names.
+    for sub_stmt in fn_body or ():
+        if isinstance(sub_stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            blocked.add(sub_stmt.name)
+
     if (
         not local_b.function_aliases
         and not local_b.class_aliases
@@ -484,6 +585,12 @@ def merge_function_scope_bindings(
         and not local_b.external_models
         and not local_b.ambiguous_names
         and not local_b.has_django_import
+        and not local_b.get_user_model_funcs
+        and not local_b.django_auth_modules
+        and not local_b.drf_serializer_modules
+        and not local_b.drf_serializer_bases
+        and not local_b.external_drf_serializers
+        and not local_b.has_drf_import
     ):
         fn_aliases = (
             {k: v for k, v in base_bindings.function_aliases.items() if k not in blocked}
@@ -510,6 +617,16 @@ def merge_function_scope_bindings(
             if not blocked.isdisjoint(base_bindings.external_models)
             else base_bindings.external_models
         )
+        gum_funcs = (
+            base_bindings.get_user_model_funcs - blocked
+            if not blocked.isdisjoint(base_bindings.get_user_model_funcs)
+            else base_bindings.get_user_model_funcs
+        )
+        auth_mods = (
+            frozenset(m for m in base_bindings.django_auth_modules if m.split(".", 1)[0] not in blocked)
+            if base_bindings.django_auth_modules
+            else base_bindings.django_auth_modules
+        )
         return ScopeBindings(
             function_aliases=fn_aliases,
             class_aliases=cls_aliases,
@@ -520,6 +637,12 @@ def merge_function_scope_bindings(
             has_django_import=base_bindings.has_django_import,
             ambiguous_names=base_bindings.ambiguous_names,
             assigned_non_imports=blocked,
+            get_user_model_funcs=gum_funcs,
+            django_auth_modules=auth_mods,
+            drf_serializer_modules=base_bindings.drf_serializer_modules,
+            drf_serializer_bases=base_bindings.drf_serializer_bases,
+            external_drf_serializers=base_bindings.external_drf_serializers - blocked,
+            has_drf_import=base_bindings.has_drf_import,
         )
 
     fn_aliases = {k: v for k, v in base_bindings.function_aliases.items() if k not in blocked}
@@ -538,6 +661,12 @@ def merge_function_scope_bindings(
     ext_models = {k: v for k, v in base_bindings.external_models.items() if k not in blocked}
     ext_models.update(local_b.external_models)
 
+    gum_funcs = (base_bindings.get_user_model_funcs - blocked) | local_b.get_user_model_funcs
+    auth_mods = frozenset(
+        m for m in base_bindings.django_auth_modules if m.split(".", 1)[0] not in blocked
+    ) | local_b.django_auth_modules
+    ext_drf_sers = (base_bindings.external_drf_serializers - blocked) | local_b.external_drf_serializers
+
     return ScopeBindings(
         function_aliases=fn_aliases,
         class_aliases=cls_aliases,
@@ -548,21 +677,56 @@ def merge_function_scope_bindings(
         has_django_import=base_bindings.has_django_import or local_b.has_django_import,
         ambiguous_names=base_bindings.ambiguous_names | local_b.ambiguous_names,
         assigned_non_imports=blocked,
+        get_user_model_funcs=gum_funcs,
+        django_auth_modules=auth_mods,
+        drf_serializer_modules=base_bindings.drf_serializer_modules | local_b.drf_serializer_modules,
+        drf_serializer_bases=base_bindings.drf_serializer_bases | local_b.drf_serializer_bases,
+        external_drf_serializers=ext_drf_sers,
+        has_drf_import=base_bindings.has_drf_import or local_b.has_drf_import,
     )
 
 
 def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file):
-    """Identify declared Django ORM Model subclasses and per-file Django usage context."""
+    """Identify Django ORM Models, DRF Serializers, and literal AUTH_USER_MODEL settings."""
     class_bases = {}
     confirmed = set()
+    custom_user_models = set()
+    drf_serializers = set()
     file_django_context = {}
+    file_drf_context = {}
+    literal_auth_user_models = set()
+    auth_user_model_dynamic = False
 
     for file_name, tree in parsed_files:
         bindings = module_bindings_by_file[file_name]
         models_mods = set(bindings.django_models_modules)
         if bindings.has_django_import:
             models_mods.add("models")
+        ser_mods = set(bindings.drf_serializer_modules)
+        if bindings.has_drf_import:
+            ser_mods.add("serializers")
         file_has_django = bindings.has_django_import or bool(bindings.external_models)
+        file_drf_context[file_name] = bindings.has_drf_import
+
+        # Detect literal vs dynamic AUTH_USER_MODEL settings at module scope.
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name) and t.id == "AUTH_USER_MODEL":
+                        if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                            literal_auth_user_models.add(stmt.value.value)
+                        else:
+                            auth_user_model_dynamic = True
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "AUTH_USER_MODEL"
+                and stmt.value is not None
+            ):
+                if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    literal_auth_user_models.add(stmt.value.value)
+                else:
+                    auth_user_model_dynamic = True
 
         for node in tree.body:
             if not isinstance(node, ast.ClassDef):
@@ -574,12 +738,27 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
                 if isinstance(base, ast.Name) and base.id in bindings.django_model_bases:
                     confirmed.add(ref)
                     file_has_django = True
+                    if base.id in _DJANGO_CUSTOM_USER_BASES:
+                        custom_user_models.add(ref)
                     break
                 if dotted and "." in dotted:
                     root, attr = dotted.rsplit(".", 1)
                     if root in models_mods and attr in _DJANGO_MODEL_BASE_NAMES:
                         confirmed.add(ref)
                         file_has_django = True
+                        if attr in _DJANGO_CUSTOM_USER_BASES:
+                            custom_user_models.add(ref)
+                        break
+
+                if isinstance(base, ast.Name) and base.id in bindings.drf_serializer_bases:
+                    drf_serializers.add(ref)
+                    file_drf_context[file_name] = True
+                    break
+                if dotted and "." in dotted:
+                    root, attr = dotted.rsplit(".", 1)
+                    if root in ser_mods and attr in _DRF_SERIALIZER_BASES:
+                        drf_serializers.add(ref)
+                        file_drf_context[file_name] = True
                         break
 
         if not file_has_django:
@@ -593,14 +772,12 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
                     break
         file_django_context[file_name] = file_has_django
 
-    # Propagate project-local subclasses of confirmed Django Models.
+    # Propagate project-local subclasses of confirmed Django Models and DRF Serializers.
     changed = True
     while changed:
         changed = False
         for (file_name, cls_name), bases in class_bases.items():
             ref = (file_name, cls_name)
-            if ref in confirmed:
-                continue
             bindings = module_bindings_by_file[file_name]
             for base in bases:
                 target = None
@@ -614,9 +791,16 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
                     )
                     if mod_file and base.attr in classes_by_file.get(mod_file, {}):
                         target = (mod_file, base.attr)
-                if target in confirmed:
+                if ref not in confirmed and target in confirmed:
                     confirmed.add(ref)
+                    if target in custom_user_models:
+                        custom_user_models.add(ref)
                     file_django_context[file_name] = True
+                    changed = True
+                    break
+                if ref not in drf_serializers and target in drf_serializers:
+                    drf_serializers.add(ref)
+                    file_drf_context[file_name] = True
                     changed = True
                     break
 
@@ -632,6 +816,27 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
         )
         for file_name, cls_name in confirmed
     }
+
+    # Conservative AUTH_USER_MODEL resolution: never assume auth.User unless statically confirmed.
+    active_user_symbol = _ACTIVE_USER_MODEL_SYMBOL
+    active_user_certain = False
+    if not auth_user_model_dynamic and len(literal_auth_user_models) == 1:
+        setting_val = next(iter(literal_auth_user_models))
+        if "." in setting_val:
+            app_label, model_name = setting_val.rsplit(".", 1)
+            if setting_val == "auth.User" and not custom_user_models:
+                active_user_symbol = "orm:User"
+                active_user_certain = True
+            else:
+                matches = [
+                    ref
+                    for ref in confirmed
+                    if ref[1] == model_name and (app_label in ref[0].split("/"))
+                ]
+                if len(matches) == 1:
+                    active_user_symbol = model_symbols[matches[0]]
+                    active_user_certain = True
+
     ext_models_by_file = {
         file_name: dict(module_bindings_by_file[file_name].external_models)
         for file_name, _tree in parsed_files
@@ -641,7 +846,164 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
         external_models_by_file=ext_models_by_file,
         file_django_context=file_django_context,
         has_django_context=any(file_django_context.values()),
+        drf_serializer_classes=frozenset(drf_serializers),
+        file_drf_context=file_drf_context,
+        active_user_model_symbol=active_user_symbol,
+        active_user_model_certain=active_user_certain,
     )
+
+
+def _is_get_user_model_call(expr, bindings, shadowed=None):
+    """Return True only when expr is an unambiguous, unshadowed django.contrib.auth.get_user_model() call."""
+    if not isinstance(expr, ast.Call):
+        return False
+    shadow_set = set(shadowed or ())
+    func = expr.func
+    if isinstance(func, ast.Name):
+        return (
+            func.id in bindings.get_user_model_funcs
+            and func.id not in shadow_set
+            and func.id not in bindings.ambiguous_names
+        )
+    dotted = _dotted_name(func)
+    if dotted and dotted.endswith(".get_user_model"):
+        mod_prefix = dotted[: -len(".get_user_model")]
+        root = mod_prefix.split(".", 1)[0]
+        if root in shadow_set or root in bindings.ambiguous_names:
+            return False
+        return mod_prefix in bindings.django_auth_modules
+    return False
+
+
+def _resolve_drf_serializer_annotation(ann, bindings, orm_index, shadowed=None):
+    """Return True when an annotation refers to a statically known DRF serializer class."""
+    if ann is None:
+        return False
+    shadow_set = set(shadowed or ())
+    if isinstance(ann, ast.Name):
+        if ann.id in shadow_set or ann.id in bindings.ambiguous_names:
+            return False
+        cls_ref = bindings.class_aliases.get(ann.id)
+        return (
+            cls_ref in orm_index.drf_serializer_classes
+            or ann.id in bindings.external_drf_serializers
+        )
+    if isinstance(ann, ast.Attribute):
+        mod_file = _resolve_module_expr(ann.value, bindings.module_aliases, shadowed=shadow_set)
+        return bool(mod_file and (mod_file, ann.attr) in orm_index.drf_serializer_classes)
+    return False
+
+
+def _is_verified_drf_ctor_or_getter(
+    expr, bindings, orm_index, file_name, receiver_name=None, shadowed=None
+):
+    """Return True when expr invokes a verified DRF Serializer class or ViewSet.get_serializer()."""
+    if not isinstance(expr, ast.Call):
+        return False
+    shadow_set = set(shadowed or ())
+    recv_names = {"self", "cls"}
+    if receiver_name:
+        recv_names.add(receiver_name)
+    func = expr.func
+    if isinstance(func, ast.Name):
+        if func.id in shadow_set or func.id in bindings.ambiguous_names:
+            return False
+        cls_ref = bindings.class_aliases.get(func.id)
+        if cls_ref in orm_index.drf_serializer_classes:
+            return True
+        if func.id in bindings.external_drf_serializers:
+            return True
+        return False
+    if isinstance(func, ast.Attribute):
+        if func.attr == "get_serializer" and orm_index.file_drf_context.get(file_name, False):
+            if isinstance(func.value, ast.Name) and func.value.id in recv_names:
+                return True
+        mod_file = _resolve_module_expr(func.value, bindings.module_aliases, shadowed=shadow_set)
+        if mod_file and (mod_file, func.attr) in orm_index.drf_serializer_classes:
+            return True
+    return False
+
+
+def _collect_fn_drf_serializer_vars(
+    fn_node,
+    *,
+    bindings,
+    orm_index,
+    file_name,
+    receiver_name=None,
+    shadowed=None,
+):
+    """Identify parameters and local variables with statically verified DRF serializer identity."""
+    if fn_node is None:
+        return set()
+    file_has_drf = orm_index.file_drf_context.get(file_name, False)
+    ser_vars = set()
+    shadow_set = set(shadowed or ())
+
+    # 1. Parameter annotations or standard DRF ViewSet perform_create/perform_update hook parameter.
+    if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        args = list(fn_node.args.posonlyargs) + list(fn_node.args.args) + list(fn_node.args.kwonlyargs)
+        for arg in args:
+            if _resolve_drf_serializer_annotation(
+                arg.annotation, bindings, orm_index, shadowed=shadow_set
+            ):
+                ser_vars.add(arg.arg)
+        if file_has_drf and fn_node.name in {"perform_create", "perform_update"} and receiver_name:
+            non_recv = [a.arg for a in fn_node.args.posonlyargs + fn_node.args.args if a.arg != receiver_name]
+            if non_recv:
+                ser_vars.add(non_recv[0])
+
+    # 2. Local assignments / DRF protocol (`.is_valid(...)` or `.validated_data`) inside a verified DRF file.
+    stmts = fn_node.body if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)) else fn_node
+    for stmt in _iter_scope_statements(stmts):
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            tname = stmt.targets[0].id
+            if _is_verified_drf_ctor_or_getter(
+                stmt.value,
+                bindings,
+                orm_index,
+                file_name,
+                receiver_name=receiver_name,
+                shadowed=shadow_set,
+            ):
+                ser_vars.add(tname)
+            else:
+                ser_vars.discard(tname)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            tname = stmt.target.id
+            ann_is_ser = _resolve_drf_serializer_annotation(
+                stmt.annotation, bindings, orm_index, shadowed=shadow_set
+            )
+            if ann_is_ser or (
+                stmt.value is not None
+                and _is_verified_drf_ctor_or_getter(
+                    stmt.value,
+                    bindings,
+                    orm_index,
+                    file_name,
+                    receiver_name=receiver_name,
+                    shadowed=shadow_set,
+                )
+            ):
+                ser_vars.add(tname)
+            elif stmt.value is not None:
+                ser_vars.discard(tname)
+        if file_has_drf:
+            for sub in ast.walk(stmt):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "is_valid"
+                    and isinstance(sub.func.value, ast.Name)
+                ):
+                    ser_vars.add(sub.func.value.id)
+                elif (
+                    isinstance(sub, ast.Attribute)
+                    and sub.attr == "validated_data"
+                    and isinstance(sub.value, ast.Name)
+                ):
+                    ser_vars.add(sub.value.id)
+    return ser_vars
 
 
 def _canonical_orm_symbol_for_class(owner_file, cls_name, orm_index):
@@ -682,6 +1044,8 @@ def classify_orm_call(
     orm_index,
     local_orm_instances=None,
     local_querysets=None,
+    local_active_user_models=None,
+    local_drf_serializers=None,
     current_class_ref=None,
     receiver_name=None,
     shadowed=None,
@@ -692,6 +1056,8 @@ def classify_orm_call(
     """Conservatively classify Django ORM manager chains and model instance save/delete calls."""
     local_orm_instances = local_orm_instances or {}
     local_querysets = local_querysets or {}
+    local_active_user_models = set(local_active_user_models or ())
+    local_drf_serializers = set(local_drf_serializers or ())
     shadowed_set = set(shadowed or ())
 
     # Walk chained call expressions (e.g., Model.objects.filter(...).exclude(...).delete()).
@@ -717,33 +1083,55 @@ def classify_orm_call(
         and last_op in _ORM_ALL_MANAGER_METHODS
     ):
         model_expr = cur.value
-        orm_symbol, cls_ref = _resolve_orm_model_expr(
-            model_expr, bindings, classes_by_file, orm_index, shadowed=shadowed_set
-        )
-        if (
-            orm_symbol is None
-            and isinstance(model_expr, ast.Name)
-            and receiver_name
-            and model_expr.id == receiver_name
-            and current_class_ref is not None
-        ):
-            cls_ref = current_class_ref
-            orm_symbol = _canonical_orm_symbol_for_class(
-                current_class_ref[0], current_class_ref[1], orm_index
+        uncertainty_note = None
+        via_get_user_model = False
+        if isinstance(model_expr, ast.Name) and model_expr.id in local_active_user_models:
+            orm_symbol = orm_index.active_user_model_symbol
+            cls_ref = None
+            via_get_user_model = True
+        elif _is_get_user_model_call(model_expr, bindings, shadowed=shadowed_set):
+            orm_symbol = orm_index.active_user_model_symbol
+            cls_ref = None
+            via_get_user_model = True
+        else:
+            orm_symbol, cls_ref = _resolve_orm_model_expr(
+                model_expr, bindings, classes_by_file, orm_index, shadowed=shadowed_set
             )
-        if orm_symbol is None:
-            # Conservative fallback for unimported/self-contained ORM snippets with PascalCase Model.objects.<op>()
             if (
-                isinstance(model_expr, ast.Name)
-                and model_expr.id not in shadowed_set
-                and model_expr.id not in bindings.ambiguous_names
-                and model_expr.id[:1].isupper()
-                and model_expr.id not in {"self", "cls"}
+                orm_symbol is None
+                and isinstance(model_expr, ast.Name)
+                and receiver_name
+                and model_expr.id == receiver_name
+                and current_class_ref is not None
             ):
-                orm_symbol = f"orm:{model_expr.id}"
+                cls_ref = current_class_ref
+                orm_symbol = _canonical_orm_symbol_for_class(
+                    current_class_ref[0], current_class_ref[1], orm_index
+                )
+            if orm_symbol is None:
+                # Conservative fallback for unimported/self-contained ORM snippets with PascalCase Model.objects.<op>()
+                if (
+                    isinstance(model_expr, ast.Name)
+                    and model_expr.id not in shadowed_set
+                    and model_expr.id not in bindings.ambiguous_names
+                    and model_expr.id[:1].isupper()
+                    and model_expr.id not in {"self", "cls"}
+                ):
+                    orm_symbol = f"orm:{model_expr.id}"
         consumed_calls = frozenset(id(c) for c in chain_calls[:-1])
         consumed_attrs = frozenset({id(cur)})
-        desc = f"{_dotted_name(model_expr) or '<dynamic>'}.objects.{'.'.join(chain_ops)}()"
+        if via_get_user_model and isinstance(model_expr, ast.Call):
+            desc_prefix = f"{_dotted_name(model_expr.func) or 'get_user_model'}()"
+        else:
+            desc_prefix = _dotted_name(model_expr) or "<dynamic>"
+        desc = f"{desc_prefix}.objects.{'.'.join(chain_ops)}()"
+
+        if via_get_user_model and not orm_index.active_user_model_certain:
+            uncertainty_note = (
+                f"{file_name}:{fn_label}:{call_node.lineno}: ORM .objects.{last_op}() via "
+                f"get_user_model() depends on runtime AUTH_USER_MODEL; concrete user model "
+                f"identity cannot be established statically."
+            )
 
         if orm_symbol is None:
             model_desc = _dotted_name(model_expr) or "<dynamic>"
@@ -787,6 +1175,7 @@ def classify_orm_call(
             returns_instance_class=ret_inst_cls,
             returns_tuple_symbol=ret_tuple_sym,
             returns_queryset_symbol=ret_qs_sym,
+            uncertainty_note=uncertainty_note,
         )
 
     # Case 2: Chained operations on a tracked local QuerySet variable (e.g., `qs = Order.objects.filter(...); qs.delete()`)
@@ -809,6 +1198,13 @@ def classify_orm_call(
         ret_qs_sym = (
             orm_symbol if (not is_write and last_op in _ORM_QUERYSET_CHAIN_METHODS) else None
         )
+        qs_uncertainty = None
+        if orm_symbol == orm_index.active_user_model_symbol and not orm_index.active_user_model_certain:
+            qs_uncertainty = (
+                f"{file_name}:{fn_label}:{call_node.lineno}: ORM QuerySet .{last_op}() via "
+                f"get_user_model() depends on runtime AUTH_USER_MODEL; concrete user model "
+                f"identity cannot be established statically."
+            )
         return OrmCallClassification(
             kind="resolved",
             orm_symbol=orm_symbol,
@@ -819,6 +1215,7 @@ def classify_orm_call(
             returns_instance_symbol=ret_inst_sym,
             returns_tuple_symbol=ret_tuple_sym,
             returns_queryset_symbol=ret_qs_sym,
+            uncertainty_note=qs_uncertainty,
         )
 
     # Case 3: Direct instance `instance.save()` / `instance.delete()` (single call, not chained `.objects`)
@@ -843,13 +1240,33 @@ def classify_orm_call(
 
         # 3b. Statically typed local/annotated ORM model instance
         if isinstance(recv, ast.Name) and recv.id in local_orm_instances:
+            inst_symbol = local_orm_instances[recv.id]
+            inst_uncertainty = None
+            if (
+                inst_symbol == orm_index.active_user_model_symbol
+                and not orm_index.active_user_model_certain
+            ):
+                inst_uncertainty = (
+                    f"{file_name}:{fn_label}:{call_node.lineno}: ORM .{last_op}() via "
+                    f"get_user_model() depends on runtime AUTH_USER_MODEL; concrete user model "
+                    f"identity cannot be established statically."
+                )
             return OrmCallClassification(
                 kind="resolved",
-                orm_symbol=local_orm_instances[recv.id],
+                orm_symbol=inst_symbol,
                 mode="WRITE",
                 operation=last_op,
                 description=f"{recv.id}.{last_op}()",
+                uncertainty_note=inst_uncertainty,
             )
+
+        # 3b-drf. Suppress statically verified DRF serializer `.save()` calls before uncertain ORM heuristic
+        if (
+            last_op == "save"
+            and isinstance(recv, ast.Name)
+            and recv.id in local_drf_serializers
+        ):
+            return None
 
         # 3c. Conservative uncertain ORM model identity detection (`obj.save()` / `obj.delete()` with 0 positional args)
         if call_node.args:
@@ -2008,6 +2425,8 @@ class _NameUseCollector(ast.NodeVisitor):
         self.local_instance_types = {}
         self.local_orm_instances = {}
         self.local_querysets = {}
+        self.local_active_user_models = set()
+        self.local_drf_serializers = set()
         self._shadowed_params = set()
         self.names = set()
         self.uncertain_orm = []
@@ -2062,6 +2481,8 @@ class _NameUseCollector(ast.NodeVisitor):
             orm_index=self.orm_index,
             local_orm_instances=self.local_orm_instances,
             local_querysets=self.local_querysets,
+            local_active_user_models=self.local_active_user_models,
+            local_drf_serializers=self.local_drf_serializers,
             current_class_ref=current_class_ref,
             receiver_name=self.receiver_name,
             shadowed=self._shadowed_params,
@@ -2080,6 +2501,8 @@ class _NameUseCollector(ast.NodeVisitor):
         if orm_res is not None:
             if orm_res.kind == "resolved" and orm_res.orm_symbol:
                 self.names.add(orm_res.orm_symbol)
+                if orm_res.uncertainty_note:
+                    self.uncertain_orm.append(orm_res.uncertainty_note)
             elif orm_res.kind == "uncertain" and orm_res.reason:
                 self.uncertain_orm.append(orm_res.reason)
         if (
@@ -2100,6 +2523,8 @@ class _NameUseCollector(ast.NodeVisitor):
                 self._consumed_orm_calls.add(id(node.value))
                 if orm_res.kind == "resolved" and orm_res.orm_symbol:
                     self.names.add(orm_res.orm_symbol)
+                    if orm_res.uncertainty_note:
+                        self.uncertain_orm.append(orm_res.uncertainty_note)
                 elif orm_res.kind == "uncertain" and orm_res.reason:
                     self.uncertain_orm.append(orm_res.reason)
 
@@ -2108,6 +2533,38 @@ class _NameUseCollector(ast.NodeVisitor):
             self.local_instance_types.pop(target_name, None)
             self.local_orm_instances.pop(target_name, None)
             self.local_querysets.pop(target_name, None)
+            self.local_active_user_models.discard(target_name)
+            if isinstance(node.value, ast.Call) and _is_get_user_model_call(
+                node.value, self.bindings, shadowed=self._shadowed_params
+            ):
+                self.local_active_user_models.add(target_name)
+            if isinstance(node.value, ast.Call) and _is_verified_drf_ctor_or_getter(
+                node.value,
+                self.bindings,
+                self.orm_index,
+                self.file_name,
+                receiver_name=self.receiver_name,
+                shadowed=self._shadowed_params,
+            ):
+                self.local_drf_serializers.add(target_name)
+            elif (
+                (orm_res is not None and (
+                    orm_res.returns_instance_symbol
+                    or orm_res.returns_instance_class
+                    or orm_res.returns_queryset_symbol
+                ))
+                or (
+                    isinstance(node.value, ast.Call)
+                    and (
+                        self._infer_call_class_ref(node.value.func) in self.orm_index.model_symbols
+                        or (
+                            isinstance(node.value.func, ast.Name)
+                            and node.value.func.id in self.bindings.external_models
+                        )
+                    )
+                )
+            ):
+                self.local_drf_serializers.discard(target_name)
             if orm_res is not None:
                 if orm_res.returns_instance_symbol:
                     self.local_orm_instances[target_name] = orm_res.returns_instance_symbol
@@ -2148,6 +2605,8 @@ class _NameUseCollector(ast.NodeVisitor):
                 self._consumed_orm_calls.add(id(node.value))
                 if orm_res.kind == "resolved" and orm_res.orm_symbol:
                     self.names.add(orm_res.orm_symbol)
+                    if orm_res.uncertainty_note:
+                        self.uncertain_orm.append(orm_res.uncertainty_note)
                 elif orm_res.kind == "uncertain" and orm_res.reason:
                     self.uncertain_orm.append(orm_res.reason)
         if isinstance(node.target, ast.Name):
@@ -2155,6 +2614,30 @@ class _NameUseCollector(ast.NodeVisitor):
             self.local_instance_types.pop(target_name, None)
             self.local_orm_instances.pop(target_name, None)
             self.local_querysets.pop(target_name, None)
+            self.local_active_user_models.discard(target_name)
+            if isinstance(node.value, ast.Call) and _is_get_user_model_call(
+                node.value, self.bindings, shadowed=self._shadowed_params
+            ):
+                self.local_active_user_models.add(target_name)
+            if _is_verified_drf_ctor_or_getter(
+                node.value,
+                self.bindings,
+                self.orm_index,
+                self.file_name,
+                receiver_name=self.receiver_name,
+                shadowed=self._shadowed_params,
+            ) or _resolve_drf_serializer_annotation(
+                node.annotation, self.bindings, self.orm_index, shadowed=self._shadowed_params
+            ):
+                self.local_drf_serializers.add(target_name)
+            elif (
+                orm_res is not None and (
+                    orm_res.returns_instance_symbol
+                    or orm_res.returns_instance_class
+                    or orm_res.returns_queryset_symbol
+                )
+            ):
+                self.local_drf_serializers.discard(target_name)
             orm_sym, ann_cls_ref = _resolve_orm_model_expr(
                 node.annotation,
                 self.bindings,
@@ -2203,7 +2686,7 @@ class _NameUseCollector(ast.NodeVisitor):
                 all_args.append(node.args.vararg)
             if node.args.kwarg is not None:
                 all_args.append(node.args.kwarg)
-            shadowed = {arg.arg for arg in all_args}
+            param_shadow = {arg.arg for arg in all_args}
             scoped = merge_function_scope_bindings(
                 self.base_bindings,
                 node.body,
@@ -2211,13 +2694,25 @@ class _NameUseCollector(ast.NodeVisitor):
                 self.known_files,
                 self.functions_by_file,
                 self.classes_by_file,
-                shadowed_params=shadowed,
+                shadowed_params=param_shadow,
             )
+            shadowed = param_shadow | set(scoped.assigned_non_imports)
             prev_bindings = self.bindings
             prev_shadowed = self._shadowed_params
+            prev_drf = self.local_drf_serializers
+            prev_active_user = self.local_active_user_models
             self.bindings = scoped
             self.class_aliases = dict(scoped.class_aliases)
             self._shadowed_params = shadowed
+            self.local_active_user_models = set()
+            self.local_drf_serializers = _collect_fn_drf_serializer_vars(
+                node,
+                bindings=scoped,
+                orm_index=self.orm_index,
+                file_name=self.file_name,
+                receiver_name=self.receiver_name,
+                shadowed=shadowed,
+            )
             for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
                 if arg.arg != self.receiver_name and arg.annotation is not None:
                     orm_sym, cls_ref = _resolve_orm_model_expr(
@@ -2236,6 +2731,8 @@ class _NameUseCollector(ast.NodeVisitor):
             self.bindings = prev_bindings
             self.class_aliases = dict(prev_bindings.class_aliases)
             self._shadowed_params = prev_shadowed
+            self.local_drf_serializers = prev_drf
+            self.local_active_user_models = prev_active_user
         self._depth -= 1
 
 
