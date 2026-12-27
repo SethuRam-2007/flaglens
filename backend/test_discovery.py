@@ -260,12 +260,75 @@ def check_parsed_project_reuse_and_strict_mode():
     return True
 
 
+def check_dynamic_is_enabled_diagnostics():
+    """Verify unresolved is_enabled(<dynamic>) emits diagnostics without inventing flags."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        (root / "app.py").write_text(
+            "KNOWN_CONST = 'KNOWN_CONST'\n"
+            "alias_var = KNOWN_CONST\n"
+            "def is_enabled(flag):\n"
+            "    return False\n"
+            "def resolve_cases(flag_name, env, helper_obj):\n"
+            "    if is_enabled('LITERAL_FLAG'):\n"
+            "        pass\n"
+            "    if is_enabled(KNOWN_CONST):\n"
+            "        pass\n"
+            "    if is_enabled(alias_var):\n"
+            "        pass\n"
+            "    if helper_obj.is_enabled():\n"
+            "        pass\n"
+            "    if is_enabled(flag_name):\n"
+            "        return 1\n"
+            "    if is_enabled(f'FLAG_{env}'):\n"
+            "        return 2\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        usages, diagnostics = discover_flags_with_diagnostics(root)
+        discovered_names = {u.flag_name for u in usages}
+        if discovered_names != {"LITERAL_FLAG", "KNOWN_CONST"}:
+            print(f"FAIL: expected only static flags, got {sorted(discovered_names)}")
+            return False
+
+        dyn_entries = [
+            p for p in diagnostics.unsupported_patterns if p.get("pattern") == "is_enabled(<dynamic>)"
+        ]
+        dyn_lines = sorted(p.get("line_number") for p in dyn_entries)
+        if dyn_lines != [14, 16]:
+            print(f"FAIL: expected dynamic is_enabled diagnostics at lines [14, 16], got {dyn_entries}")
+            return False
+        if not all(p.get("file_name") == "app.py" for p in dyn_entries):
+            print(f"FAIL: missing file_name on dynamic diagnostics: {dyn_entries}")
+            return False
+        if not any("unsupported or dynamic feature-flag" in w for w in diagnostics.warnings):
+            print(f"FAIL: expected unsupported-pattern summary warning, got {diagnostics.warnings}")
+            return False
+
+        graph = build_graph(root, skip_syntax_errors=True)
+        flag_nodes = [
+            attrs["label"] for _nid, attrs in graph.nodes(data=True) if attrs.get("kind") == "flag"
+        ]
+        if set(flag_nodes) != {"LITERAL_FLAG", "KNOWN_CONST"}:
+            print(f"FAIL: dynamic calls leaked into graph flags: {flag_nodes}")
+            return False
+        report = detect_risks(root, skip_syntax_errors=True, warnings=diagnostics.warnings)
+        for pair in report.risks:
+            if "flag_name" in pair.flags or any("FLAG_" in f for f in pair.flags):
+                print(f"FAIL: dynamic argument turned into risk pair: {pair}")
+                return False
+
+    print("dynamic is_enabled(<dynamic>) diagnostics (positive & negative): PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     ignore_ok = check_comments_and_strings_are_ignored()
     file_access_ok = check_unreadable_python_files_skipped_with_warning()
     reuse_ok = check_parsed_project_reuse_and_strict_mode()
-    if sample_ok and ignore_ok and file_access_ok and reuse_ok:
+    dynamic_ok = check_dynamic_is_enabled_diagnostics()
+    if sample_ok and ignore_ok and file_access_ok and reuse_ok and dynamic_ok:
         return 0
     return 1
 

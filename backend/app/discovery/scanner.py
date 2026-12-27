@@ -224,15 +224,19 @@ def discover_flags_with_bundle(
         )
         scanner.visit(tree)
         usages.extend(scanner.usages)
-        unsupported_patterns.extend(
-            _detect_unsupported_patterns(
-                file_name,
-                tree,
-                waffle_bindings=waffle_bindings,
-                feature_bindings=feature_bindings,
-                feature_registry=feature_registry,
-            )
+        combined_unsup = list(scanner.unresolved_calls) + _detect_unsupported_patterns(
+            file_name,
+            tree,
+            waffle_bindings=waffle_bindings,
+            feature_bindings=feature_bindings,
+            feature_registry=feature_registry,
         )
+        seen_unsup = set()
+        for item in combined_unsup:
+            key = (item.get("file_name"), item.get("line_number"), item.get("pattern"))
+            if key not in seen_unsup:
+                seen_unsup.add(key)
+                unsupported_patterns.append(item)
 
     definition_order = {name: index for index, name in enumerate(known_flags_order)}
     usages.sort(
@@ -1080,6 +1084,8 @@ class _FlagCheckVisitor(ast.NodeVisitor):
         self._in_function = False
         self._seen = set()
         self.usages = []
+        self._seen_unresolved = set()
+        self.unresolved_calls = []
 
     def visit_Module(self, node):
         if self.waffle_bindings is None:
@@ -1145,9 +1151,26 @@ class _FlagCheckVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node):
         if _is_flag_check_call(node):
-            flag_name = self._flag_name_from_argument(_flag_argument(node))
+            argument = _flag_argument(node)
+            flag_name = self._flag_name_from_argument(argument)
             if flag_name:
                 self._record(flag_name, getattr(node, "lineno", None))
+            elif argument is not None or node.args or node.keywords:
+                lineno = getattr(node, "lineno", None)
+                key = (self.file_name, lineno, "is_enabled")
+                if key not in self._seen_unresolved:
+                    self._seen_unresolved.add(key)
+                    self.unresolved_calls.append(
+                        {
+                            "file_name": self.file_name,
+                            "line_number": lineno,
+                            "pattern": "is_enabled(<dynamic>)",
+                            "summary": (
+                                f"Call to 'is_enabled(...)' at {self.file_name}:{lineno} "
+                                "uses a non-literal or unresolved flag argument and cannot be resolved statically."
+                            ),
+                        }
+                    )
         else:
             req_flag = extract_request_feature_flag(node)
             if req_flag:

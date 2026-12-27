@@ -127,24 +127,35 @@ def _build_explanation_item(
     evidence_list = list(risk.get("evidence", []))
 
     prec_evs = [item for item in evidence_list if item.get("signal_type") == "CONDITIONAL_PRECEDENCE"]
+    async_evs = [
+        item
+        for item in evidence_list
+        if item.get("signal_type") == "SHARED_FUNCTION"
+        and (
+            bool((item.get("details") or {}).get("async_dispatch"))
+            or (item.get("details") or {}).get("relationship") in {"async_task_dispatch", "async_dispatch"}
+        )
+    ]
     multi_ctx = risk.get("multi_flag_context") or {}
     multi_guard_evs = [item for item in evidence_list if item.get("signal_type") == "MULTI_FLAG_GUARD"]
+    requires_third = bool(multi_ctx.get("requires_third_flag"))
+    cond_logic = multi_ctx.get("condition_logic")
+    extra_map = multi_ctx.get("additional_required_flags") or {}
+    extra_text = ", ".join(f"{k}={v}" for k, v in sorted(extra_map.items()))
     sentences: list[str] = []
-    if multi_ctx.get("requires_third_flag"):
-        extra_map = multi_ctx.get("additional_required_flags") or {}
-        extra_text = ", ".join(f"{k}={v}" for k, v in sorted(extra_map.items()))
+    if requires_third:
         sentences.append(
             f"{flag_a} and {flag_b} were classified as {risk_level} risk "
-            f"(score {risk_score}/100) because the observed condition is conditional on a third flag "
+            f"(score {risk_score}/100) based on static AST signals, because the observed condition is conditional on a third flag "
             f"({extra_text}); {flag_a} and {flag_b} alone are not sufficient to trigger it."
         )
-    elif multi_ctx.get("condition_logic") == "UNCERTAIN" or multi_ctx.get("uncertain_conditions"):
+    elif cond_logic == "UNCERTAIN" or multi_ctx.get("uncertain_conditions"):
         if shared_symbols:
             sym_text = ", ".join(shared_symbols)
             sentences.append(
                 f"{flag_a} and {flag_b} were classified as {risk_level} risk "
-                f"(score {risk_score}/100) because they interact through the shared variable {sym_text}, "
-                "subject to uncertain mixed boolean conditions."
+                f"(score {risk_score}/100) because static AST analysis links them through the shared variable {sym_text}, "
+                "subject to uncertain mixed boolean conditions that cannot be resolved statically."
             )
         else:
             sentences.append(
@@ -158,6 +169,12 @@ def _build_explanation_item(
             f"(score {risk_score}/100) because they interact through the shared variable "
             f"{sym_text}."
         )
+    elif async_evs:
+        sentences.append(
+            f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+            f"(score {risk_score}/100) because static call analysis found an asynchronous Celery task dispatch "
+            f"connecting {flag_a} and {flag_b}, with no shared in-process state detected."
+        )
     elif prec_evs:
         sentences.append(
             f"{flag_a} and {flag_b} were classified as {risk_level} risk "
@@ -169,13 +186,14 @@ def _build_explanation_item(
             f"(score {risk_score}/100) with no conflicting shared state detected."
         )
 
-    if multi_ctx.get("condition_logic") == "OR":
+    if cond_logic == "OR":
         sentences.append(
-            "Observed flag conditions use OR logic, so either participating flag can independently satisfy the branch."
+            "Observed flag conditions use OR logic, so enabling just one participating flag can independently satisfy the OR branch; "
+            "static evidence shows shared code or state across branches rather than proving both flags must be enabled simultaneously to trigger a failure."
         )
-    if multi_ctx.get("requires_third_flag"):
+    if requires_third:
         req_clauses = multi_ctx.get("required_conditions") or []
-        logic = multi_ctx.get("condition_logic") or "AND"
+        logic = cond_logic or "AND"
         if req_clauses:
             clause_strs = [
                 " AND ".join(f"{k}={v}" for k, v in sorted(clause.items()))
@@ -197,6 +215,15 @@ def _build_explanation_item(
         msg = mg.get("summary") or ""
         if msg and msg not in sentences:
             sentences.append(msg)
+    for async_ev in async_evs:
+        loc = f"{async_ev.get('file_path')}:{async_ev.get('function_name')}"
+        if async_ev.get("line_number") is not None:
+            loc = f"{loc}:{async_ev['line_number']}"
+        sentences.append(
+            f"[ASYNC_DISPATCH] At {loc}: {async_ev.get('summary', '')} "
+            "Static AST evidence establishes the queued task dispatch only; runtime execution order, "
+            "worker scheduling, and cross-process state effects are not guaranteed."
+        )
 
     highlights: list[str] = []
     for ev in evidence_list:
@@ -221,11 +248,20 @@ def _build_explanation_item(
                     exc_details.get("exception_type"),
                     exc_details.get("exception_message"),
                 )
-                sentences.append(
-                    f"When {owner} is enabled, {sym} becomes mandatory ({exc_label})."
-                )
+                if requires_third and extra_text:
+                    sentences.append(
+                        f"Only when {owner} is enabled alongside the remaining required guards ({extra_text}) does {sym} become mandatory ({exc_label})."
+                    )
+                else:
+                    sentences.append(
+                        f"When {owner} is enabled, {sym} becomes mandatory ({exc_label})."
+                    )
         elif sig == "SHARED_STATE":
             sentences.append(ev.get("summary", ""))
+            if cond_logic == "OR":
+                sentences.append(
+                    "Note: Because at least one write/read is inside an OR-guarded branch, this shared-state access can happen when only one flag is active."
+                )
         elif sig == "CONDITIONAL_PRECEDENCE":
             loc = f"{ev.get('file_path')}:{ev.get('function_name')}:{ev.get('line_number')}"
             sup_when = details.get("suppressed_when") or {}
@@ -260,7 +296,8 @@ def _build_explanation_item(
     elif not risk.get("should_generate_tests"):
         verification_status = "SKIPPED_LOW_RISK"
         sentences.append(
-            "Targeted interaction testing was skipped because the pair scored below the risk threshold."
+            "Targeted interaction testing was skipped because the pair scored below the risk threshold. "
+            "Static inference only: runtime verification was not executed, and a LOW score reflects limited static signals rather than proven runtime safety."
         )
     else:
         verification_status = "NOT_EXECUTED"
