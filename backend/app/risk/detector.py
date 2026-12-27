@@ -13,6 +13,7 @@ import networkx as nx
 
 from app.dependencies.analyzer import (
     DjangoModelIndex,
+    FunctionOrmReturnSummary,
     ScopeBindings,
     _build_dependency_context,
     _class_aliases,
@@ -28,6 +29,7 @@ from app.dependencies.analyzer import (
     _resolve_drf_serializer_annotation,
     _resolve_module_expr,
     _resolve_orm_model_expr,
+    _resolve_project_callable,
     build_graph,
     classify_orm_call,
     merge_function_scope_bindings,
@@ -840,6 +842,7 @@ def _analyze_functions(
     classes_by_file = dep_ctx["classes_by_file"]
     module_bindings_by_file = dep_ctx["module_bindings_by_file"]
     orm_index = dep_ctx["orm_index"]
+    orm_return_summaries = dep_ctx.get("orm_return_summaries", {})
     call_targets_by_fn: dict[str, dict[str, str]] = {}
     call_target_ids_by_fn: dict[str, set[str]] = {}
     async_target_ids_by_fn: dict[str, set[str]] = {}
@@ -937,6 +940,7 @@ def _analyze_functions(
                 functions_by_file=functions_by_file,
                 base_bindings=base_bindings,
                 orm_index=orm_index,
+                orm_return_summaries=orm_return_summaries,
             )
             analyzer.analyze(fn_node)
             facts[fn_id] = analyzer.result()
@@ -966,6 +970,7 @@ def _analyze_functions(
                 functions_by_file=functions_by_file,
                 base_bindings=base_bindings,
                 orm_index=orm_index,
+                orm_return_summaries=orm_return_summaries,
             )
             mod_analyzer.analyze_statements(tree.body)
             facts[module_fn_id] = mod_analyzer.result()
@@ -1013,6 +1018,7 @@ class _FunctionBodyAnalyzer:
         functions_by_file: dict[str, set[str]] | None = None,
         base_bindings: ScopeBindings | None = None,
         orm_index: DjangoModelIndex | None = None,
+        orm_return_summaries: dict[str, FunctionOrmReturnSummary] | None = None,
     ) -> None:
         self.function_id = function_id
         self.file_name = file_name
@@ -1041,6 +1047,7 @@ class _FunctionBodyAnalyzer:
         )
         self.bindings = self.base_bindings
         self.orm_index = orm_index or DjangoModelIndex({}, {}, {}, False)
+        self.orm_return_summaries = orm_return_summaries or {}
         self._shadowed_names: set[str] = set()
 
         self.local_symbol_aliases: dict[str, str] = {}
@@ -1547,20 +1554,66 @@ class _FunctionBodyAnalyzer:
         if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and isinstance(value, ast.Call):
             orm_assign_res = self._handle_orm_call(value, branch_ctx, branch_path)
 
+        ret_summary: FunctionOrmReturnSummary | None = None
+        if (
+            orm_assign_res is None
+            and isinstance(stmt, (ast.Assign, ast.AnnAssign))
+            and isinstance(value, ast.Call)
+            and self.orm_return_summaries
+            and not _is_get_user_model_call(value, self.bindings, shadowed=self._shadowed_names)
+        ):
+            callee_id = _resolve_project_callable(
+                value.func,
+                current_file=self.file_name,
+                bindings=self.bindings,
+                functions_by_file=self.functions_by_file,
+                classes_by_file=self.classes_by_file,
+                current_class=self.class_name,
+                receiver_name=self.receiver_name,
+                local_instance_types=self.local_instance_types,
+                shadowed=self._shadowed_names,
+            )
+            if callee_id:
+                ret_summary = self.orm_return_summaries.get(callee_id)
+
         if value is not None:
             self._scan_value_expr(value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards)
 
         val_kind = _classify_value_kind(value)
 
-        if (
-            orm_assign_res is not None
-            and orm_assign_res.returns_tuple_symbol
-            and len(targets) == 1
-            and isinstance(targets[0], (ast.Tuple, ast.List))
-            and targets[0].elts
-            and isinstance(targets[0].elts[0], ast.Name)
-        ):
-            self.local_orm_instances[targets[0].elts[0].id] = orm_assign_res.returns_tuple_symbol
+        if len(targets) == 1 and isinstance(targets[0], (ast.Tuple, ast.List)) and targets[0].elts:
+            elts = targets[0].elts
+            for elt in elts:
+                if isinstance(elt, ast.Name):
+                    self._flush_pending_local_read(elt.id)
+                    self.local_symbol_aliases.pop(elt.id, None)
+                    self.local_orm_instances.pop(elt.id, None)
+                    self.local_querysets.pop(elt.id, None)
+                    self.local_instance_types.pop(elt.id, None)
+                    self.local_active_user_models.discard(elt.id)
+            if (
+                orm_assign_res is not None
+                and orm_assign_res.returns_tuple_symbol
+                and isinstance(elts[0], ast.Name)
+            ):
+                self.local_orm_instances[elts[0].id] = orm_assign_res.returns_tuple_symbol
+                self.local_drf_serializers.discard(elts[0].id)
+            elif (
+                ret_summary is not None
+                and ret_summary.tuple_slots
+                and not any(isinstance(e, ast.Starred) for e in elts)
+            ):
+                for idx, elt in enumerate(elts):
+                    if isinstance(elt, ast.Name):
+                        slot = ret_summary.tuple_slots.get(idx)
+                        if slot is not None:
+                            self.local_drf_serializers.discard(elt.id)
+                            if slot.kind == "instance":
+                                self.local_orm_instances[elt.id] = slot.orm_symbol
+                                if slot.class_ref is not None:
+                                    self.local_instance_types[elt.id] = slot.class_ref
+                            elif slot.kind == "queryset":
+                                self.local_querysets[elt.id] = slot.orm_symbol
 
         for target in targets:
             if isinstance(target, ast.Name):
@@ -1609,6 +1662,14 @@ class _FunctionBodyAnalyzer:
                             inferred_cls = orm_assign_res.returns_instance_class
                         if orm_assign_res.returns_queryset_symbol:
                             self.local_querysets[target.id] = orm_assign_res.returns_queryset_symbol
+                    elif ret_summary is not None and ret_summary.direct is not None:
+                        slot = ret_summary.direct
+                        if slot.kind == "instance":
+                            self.local_orm_instances[target.id] = slot.orm_symbol
+                            if slot.class_ref is not None:
+                                inferred_cls = slot.class_ref
+                        elif slot.kind == "queryset":
+                            self.local_querysets[target.id] = slot.orm_symbol
                     elif inferred_cls is None and isinstance(value, ast.Call):
                         inferred_cls = self._infer_class_ref(value.func)
                         if inferred_cls is not None and inferred_cls in self.orm_index.model_symbols:
@@ -1620,7 +1681,7 @@ class _FunctionBodyAnalyzer:
                             self.local_orm_instances[target.id] = self.bindings.external_models[
                                 value.func.id
                             ]
-                    if target.id not in self.local_orm_instances and ann_orm_sym is not None and (
+                    if target.id not in self.local_orm_instances and target.id not in self.local_querysets and ann_orm_sym is not None and (
                         inferred_cls is None or inferred_cls in self.orm_index.model_symbols
                     ):
                         self.local_orm_instances[target.id] = ann_orm_sym
@@ -1662,6 +1723,7 @@ class _FunctionBodyAnalyzer:
                                 or orm_assign_res.returns_queryset_symbol
                             )
                         )
+                        or (ret_summary is not None and ret_summary.direct is not None)
                         or (inferred_cls is not None and inferred_cls in self.orm_index.model_symbols)
                         or (target.id in self.local_orm_instances)
                         or (target.id in self.local_querysets)

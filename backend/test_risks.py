@@ -970,6 +970,142 @@ def check_orm_precision_and_hardening():
     return True
 
 
+def check_single_hop_orm_return_propagation():
+    """Verify conservative single-hop return propagation in risk detection and negative safety."""
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.db import models\n"
+            "class Order(models.Model):\n"
+            "    pass\n"
+            "class Invoice(models.Model):\n"
+            "    pass\n"
+            "class Build(models.Model):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        (src / "helpers.py").write_text(
+            "from models import Order, Invoice, Build\n\n"
+            "def get_orders():\n"
+            "    return Order.objects.filter(active=True)\n\n"
+            "def get_order():\n"
+            "    return Order.objects.get(id=1)\n\n"
+            "def get_local_order():\n"
+            "    row = Order.objects.create(total=99)\n"
+            "    return row\n\n"
+            "def prepare_build(ok):\n"
+            "    if not ok:\n"
+            "        return (None, None)\n"
+            "    build = Build.objects.create(status='pending')\n"
+            "    return ('sig', build)\n\n"
+            "def ambiguous_union(flag):\n"
+            "    if flag:\n"
+            "        return Order.objects.get(id=1)\n"
+            "    return Invoice.objects.get(id=2)\n\n"
+            "def middle_wrapper():\n"
+            "    return get_order()\n",
+            encoding="utf-8",
+        )
+        (src / "tasks.py").write_text(
+            "from celery import shared_task\n"
+            "from waffle import switch_is_active\n"
+            "from waffle.decorators import waffle_flag\n"
+            "from models import Build\n"
+            "import helpers as hp\n\n"
+            "@shared_task\n"
+            "@waffle_flag('ASYNC_BUILD')\n"
+            "def async_cleanup():\n"
+            "    if switch_is_active('CLEAN_BUILD_DB'):\n"
+            "        Build.objects.filter(old=True).delete()\n\n"
+            "def workflow(get_order, flag):\n"
+            "    from helpers import get_orders as fetch_qs\n"
+            "    if switch_is_active('QS_DEL'):\n"
+            "        qs = fetch_qs()\n"
+            "        qs.delete()\n"
+            "    if switch_is_active('INST_SAVE'):\n"
+            "        inst = hp.get_order()\n"
+            "        inst.save()\n"
+            "    if switch_is_active('LOCAL_VAR_SAVE'):\n"
+            "        loc = hp.get_local_order()\n"
+            "        loc.save()\n"
+            "    if switch_is_active('TUPLE_BUILD'):\n"
+            "        _sig, bld = hp.prepare_build(flag)\n"
+            "        bld.save()\n"
+            "    if switch_is_active('BUILD_PURGE'):\n"
+            "        Build.objects.filter(old=True).delete()\n"
+            "    if switch_is_active('WEB_ASYNC'):\n"
+            "        async_cleanup.delay()\n\n"
+            "def neg_ambiguous(flag):\n"
+            "    if switch_is_active('AMBIG_RET'):\n"
+            "        amb = hp.ambiguous_union(flag)\n"
+            "        amb.save()\n"
+            "    if switch_is_active('AMBIG_OTHER'):\n"
+            "        pass\n\n"
+            "def neg_shadow(get_order):\n"
+            "    if switch_is_active('SHADOW_RET'):\n"
+            "        sh = get_order()\n"
+            "        sh.save()\n"
+            "    if switch_is_active('SHADOW_ORDER_W'):\n"
+            "        hp.get_order().save()\n\n"
+            "def neg_two_hop():\n"
+            "    if switch_is_active('TWO_HOP'):\n"
+            "        rec = hp.middle_wrapper()\n"
+            "        rec.save()\n"
+            "    if switch_is_active('TWO_HOP_ORDER_R'):\n"
+            "        Order = hp.get_orders()\n",
+            encoding="utf-8",
+        )
+
+        rep = detect_risks(src)
+
+        # Positive 1-hop propagations share concrete orm:Order / orm:Build cleanly
+        p_qs_inst = _find_pair(rep, "INST_SAVE", "QS_DEL")
+        assert p_qs_inst is not None and "orm:Order" in p_qs_inst.shared_symbols, p_qs_inst
+
+        p_qs_loc = _find_pair(rep, "LOCAL_VAR_SAVE", "QS_DEL")
+        assert p_qs_loc is not None and "orm:Order" in p_qs_loc.shared_symbols, p_qs_loc
+
+        p_build = _find_pair(rep, "BUILD_PURGE", "TUPLE_BUILD")
+        assert p_build is not None and "orm:Build" in p_build.shared_symbols, p_build
+        assert not (
+            (p_build.multi_flag_context or {}).get("uncertain_conditions")
+        ), p_build.multi_flag_context
+
+        # Celery/Waffle preservation check alongside return propagation (async boundary stays LOW)
+        p_async = _find_pair(rep, "CLEAN_BUILD_DB", "TUPLE_BUILD")
+        assert p_async is not None and p_async.risk_level == "LOW", p_async
+        assert any((ev.details or {}).get("async_dispatch") is True for ev in p_async.evidence)
+
+        # Negative bounds: ambiguous union, shadowed callee, and 2-hop recursion remain uncertain
+        p_ambig = _find_pair(rep, "AMBIG_OTHER", "AMBIG_RET")
+        assert p_ambig is not None and p_ambig.shared_symbols == [], p_ambig
+        assert any(
+            "'amb'" in m and "uncertain model identity" in m
+            for m in ((p_ambig.multi_flag_context or {}).get("uncertain_conditions") or [])
+        ), p_ambig.multi_flag_context
+
+        p_shadow = _find_pair(rep, "SHADOW_ORDER_W", "SHADOW_RET")
+        assert p_shadow is not None and p_shadow.shared_symbols == [], p_shadow
+        assert any(
+            "'sh'" in m and "uncertain model identity" in m
+            for m in ((p_shadow.multi_flag_context or {}).get("uncertain_conditions") or [])
+        ), p_shadow.multi_flag_context
+
+        p_two = _find_pair(rep, "INST_SAVE", "TWO_HOP")
+        assert p_two is not None
+        assert not any(
+            (ev.details or {}).get("orm_operation") == "save" and ev.function_name == "neg_two_hop"
+            for ev in p_two.evidence
+        ), p_two
+        assert any(
+            "'rec'" in m and "uncertain model identity" in m
+            for m in ((p_two.multi_flag_context or {}).get("uncertain_conditions") or [])
+        ), p_two.multi_flag_context
+
+    print("single-hop ORM return propagation risk regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
@@ -978,6 +1114,7 @@ def main():
     multi_ok = check_multi_flag_guard_and_explainability()
     orm_ok = check_orm_and_cross_module_risks()
     precision_ok = check_orm_precision_and_hardening()
+    ret_prop_ok = check_single_hop_orm_return_propagation()
     if (
         sample_ok
         and synthetic_ok
@@ -986,6 +1123,7 @@ def main():
         and multi_ok
         and orm_ok
         and precision_ok
+        and ret_prop_ok
     ):
         return 0
     return 1

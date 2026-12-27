@@ -186,6 +186,24 @@ class OrmCallClassification:
     uncertainty_note: str | None = None
 
 
+@dataclass(frozen=True)
+class OrmReturnSlot:
+    """Conservative static ORM return type for one direct return or fixed tuple slot."""
+
+    orm_symbol: str
+    kind: str  # "instance" | "queryset"
+    class_ref: tuple[str, str] | None = None
+    uncertainty_note: str | None = None
+
+
+@dataclass(frozen=True)
+class FunctionOrmReturnSummary:
+    """Request-scoped single-hop ORM return summary for a project function/method."""
+
+    direct: OrmReturnSlot | None = None
+    tuple_slots: dict[int, OrmReturnSlot] = field(default_factory=dict)
+
+
 def _dotted_name(expr):
     """Return dotted string for Name / chained Attribute expressions, else None."""
     parts = []
@@ -1305,6 +1323,574 @@ def classify_orm_call(
     return None
 
 
+def _infer_expr_class_ref(expr, bindings, classes_by_file, shadowed=None):
+    """Resolve explicit class name or module.ClassName expression cleanly."""
+    shadow_set = set(shadowed or ())
+    if isinstance(expr, ast.Name):
+        if expr.id in shadow_set or expr.id in bindings.ambiguous_names:
+            return None
+        return bindings.class_aliases.get(expr.id)
+    if isinstance(expr, ast.Attribute):
+        mod_file = _resolve_module_expr(expr.value, bindings.module_aliases, shadowed=shadow_set)
+        if mod_file and expr.attr in classes_by_file.get(mod_file, {}):
+            return (mod_file, expr.attr)
+    return None
+
+
+def _resolve_project_callable(
+    func,
+    *,
+    current_file,
+    bindings,
+    functions_by_file,
+    classes_by_file,
+    current_class=None,
+    receiver_name=None,
+    local_instance_types=None,
+    shadowed=None,
+):
+    """Conservatively resolve a call expression to `function:<file>:<fn>` when unambiguous."""
+    shadow_set = set(shadowed or ())
+    local_instance_types = local_instance_types or {}
+    if isinstance(func, ast.Name):
+        if func.id in shadow_set or func.id in bindings.ambiguous_names:
+            return None
+        target = bindings.function_aliases.get(func.id)
+        if target:
+            return _function_id(target[0], target[1])
+        return None
+    if isinstance(func, ast.Attribute):
+        if isinstance(func.value, ast.Attribute):
+            mod_file = _resolve_module_expr(
+                func.value.value, bindings.module_aliases, shadowed=shadow_set
+            )
+            cls_name = func.value.attr
+            methods = classes_by_file.get(mod_file, {}).get(cls_name, {})
+            if mod_file and func.attr in methods:
+                return _function_id(mod_file, f"{cls_name}.{func.attr}")
+        if isinstance(func.value, ast.Name):
+            base = func.value.id
+            if current_class and base == receiver_name:
+                methods = classes_by_file.get(current_file, {}).get(current_class, {})
+                if func.attr in methods:
+                    return _function_id(current_file, f"{current_class}.{func.attr}")
+                return None
+            if base in local_instance_types:
+                cls_file, cls_name = local_instance_types[base]
+                methods = classes_by_file.get(cls_file, {}).get(cls_name, {})
+                if func.attr in methods:
+                    return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                return None
+            if base in shadow_set or base in bindings.ambiguous_names:
+                return None
+            cls_ref = bindings.class_aliases.get(base)
+            if cls_ref:
+                cls_file, cls_name = cls_ref
+                methods = classes_by_file.get(cls_file, {}).get(cls_name, {})
+                if func.attr in methods:
+                    return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                return None
+        module_file = _resolve_module_expr(func.value, bindings.module_aliases, shadowed=shadow_set)
+        if module_file and func.attr in functions_by_file.get(module_file, ()):
+            return _function_id(module_file, func.attr)
+        if isinstance(func.value, ast.Call):
+            cls_ref = _infer_expr_class_ref(
+                func.value.func, bindings, classes_by_file, shadowed=shadow_set
+            )
+            if cls_ref is not None:
+                cls_file, cls_name = cls_ref
+                methods = classes_by_file.get(cls_file, {}).get(cls_name, {})
+                if func.attr in methods:
+                    return _function_id(cls_file, f"{cls_name}.{func.attr}")
+    return None
+
+
+def _clone_orm_env(env):
+    return {key: set(val) for key, val in env.items()}
+
+
+def _join_orm_envs(env_a, env_b):
+    merged = {}
+    for key in set(env_a.keys()) | set(env_b.keys()):
+        vals_a = env_a.get(key)
+        vals_b = env_b.get(key)
+        if vals_a is not None and vals_b is not None:
+            merged[key] = set(vals_a) | set(vals_b)
+        else:
+            existing = vals_a if vals_a is not None else vals_b
+            merged[key] = set(existing) | {"UNKNOWN"}
+    return merged
+
+
+def _merge_orm_slots(slots):
+    first = slots[0]
+    cls_refs = {s.class_ref for s in slots if s.class_ref is not None}
+    cls_ref = next(iter(cls_refs)) if len(cls_refs) == 1 else None
+    notes = [s.uncertainty_note for s in slots if s.uncertainty_note]
+    return OrmReturnSlot(
+        orm_symbol=first.orm_symbol,
+        kind=first.kind,
+        class_ref=cls_ref,
+        uncertainty_note=notes[0] if notes else None,
+    )
+
+
+def _reduce_slot_candidates(candidates):
+    """Return unique OrmReturnSlot if all non-None entries agree on (symbol, kind) without UNKNOWN."""
+    if not candidates or "UNKNOWN" in candidates:
+        return None
+    slots = [item for item in candidates if isinstance(item, OrmReturnSlot)]
+    if not slots:
+        return None
+    if len({(slot.orm_symbol, slot.kind) for slot in slots}) != 1:
+        return None
+    return _merge_orm_slots(slots)
+
+
+def _eval_single_hop_orm_value(
+    expr,
+    *,
+    env,
+    local_gum,
+    scoped,
+    classes_by_file,
+    orm_index,
+    current_class_ref,
+    receiver_name,
+    shadowed,
+    file_name,
+    fn_label,
+):
+    """Evaluate direct ORM identity of expr without inspecting callee function summaries."""
+    if expr is None or (isinstance(expr, ast.Constant) and expr.value is None):
+        return {"NONE"}
+    if isinstance(expr, ast.IfExp):
+        return _eval_single_hop_orm_value(
+            expr.body,
+            env=env,
+            local_gum=local_gum,
+            scoped=scoped,
+            classes_by_file=classes_by_file,
+            orm_index=orm_index,
+            current_class_ref=current_class_ref,
+            receiver_name=receiver_name,
+            shadowed=shadowed,
+            file_name=file_name,
+            fn_label=fn_label,
+        ) | _eval_single_hop_orm_value(
+            expr.orelse,
+            env=env,
+            local_gum=local_gum,
+            scoped=scoped,
+            classes_by_file=classes_by_file,
+            orm_index=orm_index,
+            current_class_ref=current_class_ref,
+            receiver_name=receiver_name,
+            shadowed=shadowed,
+            file_name=file_name,
+            fn_label=fn_label,
+        )
+    if isinstance(expr, ast.Name):
+        if expr.id in env:
+            return set(env[expr.id])
+        return {"UNKNOWN"}
+    if isinstance(expr, ast.Call):
+        inst_map = {}
+        qs_map = {}
+        for var_name, candidates in env.items():
+            if len(candidates) == 1:
+                only = next(iter(candidates))
+                if isinstance(only, OrmReturnSlot):
+                    if only.kind == "instance":
+                        inst_map[var_name] = only.orm_symbol
+                    elif only.kind == "queryset":
+                        qs_map[var_name] = only.orm_symbol
+        orm_res = classify_orm_call(
+            expr,
+            bindings=scoped,
+            classes_by_file=classes_by_file,
+            orm_index=orm_index,
+            local_orm_instances=inst_map,
+            local_querysets=qs_map,
+            local_active_user_models=local_gum,
+            current_class_ref=current_class_ref,
+            receiver_name=receiver_name,
+            shadowed=shadowed,
+            file_name=file_name,
+            fn_label=fn_label,
+            in_flag_scope=False,
+        )
+        if orm_res is not None and orm_res.kind == "resolved":
+            if orm_res.returns_instance_symbol:
+                return {
+                    OrmReturnSlot(
+                        orm_symbol=orm_res.returns_instance_symbol,
+                        kind="instance",
+                        class_ref=orm_res.returns_instance_class,
+                        uncertainty_note=orm_res.uncertainty_note,
+                    )
+                }
+            if orm_res.returns_queryset_symbol:
+                return {
+                    OrmReturnSlot(
+                        orm_symbol=orm_res.returns_queryset_symbol,
+                        kind="queryset",
+                        class_ref=orm_res.returns_instance_class,
+                        uncertainty_note=orm_res.uncertainty_note,
+                    )
+                }
+        cls_ref = _infer_expr_class_ref(expr.func, scoped, classes_by_file, shadowed=shadowed)
+        if cls_ref is not None and cls_ref in orm_index.model_symbols:
+            return {
+                OrmReturnSlot(
+                    orm_symbol=orm_index.model_symbols[cls_ref],
+                    kind="instance",
+                    class_ref=cls_ref,
+                )
+            }
+        if (
+            isinstance(expr.func, ast.Name)
+            and expr.func.id not in shadowed
+            and expr.func.id not in scoped.ambiguous_names
+            and expr.func.id in scoped.external_models
+        ):
+            return {
+                OrmReturnSlot(
+                    orm_symbol=scoped.external_models[expr.func.id],
+                    kind="instance",
+                    class_ref=None,
+                )
+            }
+    return {"UNKNOWN"}
+
+
+def _record_orm_return_stmt(value, returns_out, eval_kwargs):
+    if value is None or (isinstance(value, ast.Constant) and value.value is None):
+        returns_out.append(("scalar", frozenset({"NONE"})))
+        return
+    if isinstance(value, ast.Tuple):
+        returns_out.append(
+            (
+                "tuple",
+                [frozenset(_eval_single_hop_orm_value(el, **eval_kwargs)) for el in value.elts],
+            )
+        )
+        return
+    if isinstance(value, ast.IfExp) and (
+        isinstance(value.body, ast.Tuple) or isinstance(value.orelse, ast.Tuple)
+    ):
+        _record_orm_return_stmt(value.body, returns_out, eval_kwargs)
+        _record_orm_return_stmt(value.orelse, returns_out, eval_kwargs)
+        return
+    returns_out.append(("scalar", frozenset(_eval_single_hop_orm_value(value, **eval_kwargs))))
+
+
+def _walk_orm_return_block(stmts, env, local_gum, returns_out, *, static_ctx):
+    """Walk statements (excluding nested defs/classes) to summarize returned ORM identities."""
+    terminated = False
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.Return):
+            _record_orm_return_stmt(
+                stmt.value,
+                returns_out,
+                {**static_ctx, "env": env, "local_gum": local_gum},
+            )
+            terminated = True
+            break
+        if isinstance(stmt, ast.Raise):
+            terminated = True
+            break
+        if isinstance(stmt, ast.Assign):
+            eval_kwargs = {**static_ctx, "env": env, "local_gum": local_gum}
+            if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                tname = stmt.targets[0].id
+                local_gum.discard(tname)
+                if isinstance(stmt.value, ast.Call) and _is_get_user_model_call(
+                    stmt.value, static_ctx["scoped"], shadowed=static_ctx["shadowed"]
+                ):
+                    local_gum.add(tname)
+                    env[tname] = {"UNKNOWN"}
+                else:
+                    env[tname] = set(_eval_single_hop_orm_value(stmt.value, **eval_kwargs))
+            elif (
+                len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], (ast.Tuple, ast.List))
+                and stmt.targets[0].elts
+            ):
+                for elt in stmt.targets[0].elts:
+                    if isinstance(elt, ast.Name):
+                        local_gum.discard(elt.id)
+                        env[elt.id] = {"UNKNOWN"}
+                if (
+                    isinstance(stmt.targets[0].elts[0], ast.Name)
+                    and isinstance(stmt.value, ast.Call)
+                ):
+                    orm_res = classify_orm_call(
+                        stmt.value,
+                        bindings=static_ctx["scoped"],
+                        classes_by_file=static_ctx["classes_by_file"],
+                        orm_index=static_ctx["orm_index"],
+                        local_active_user_models=local_gum,
+                        current_class_ref=static_ctx["current_class_ref"],
+                        receiver_name=static_ctx["receiver_name"],
+                        shadowed=static_ctx["shadowed"],
+                        file_name=static_ctx["file_name"],
+                        fn_label=static_ctx["fn_label"],
+                        in_flag_scope=False,
+                    )
+                    if orm_res is not None and orm_res.returns_tuple_symbol:
+                        env[stmt.targets[0].elts[0].id] = {
+                            OrmReturnSlot(
+                                orm_symbol=orm_res.returns_tuple_symbol,
+                                kind="instance",
+                                uncertainty_note=orm_res.uncertainty_note,
+                            )
+                        }
+            continue
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            tname = stmt.target.id
+            local_gum.discard(tname)
+            if stmt.value is not None:
+                if isinstance(stmt.value, ast.Call) and _is_get_user_model_call(
+                    stmt.value, static_ctx["scoped"], shadowed=static_ctx["shadowed"]
+                ):
+                    local_gum.add(tname)
+                    env[tname] = {"UNKNOWN"}
+                else:
+                    env[tname] = set(
+                        _eval_single_hop_orm_value(
+                            stmt.value, **{**static_ctx, "env": env, "local_gum": local_gum}
+                        )
+                    )
+            else:
+                orm_sym, ann_cls = _resolve_orm_model_expr(
+                    stmt.annotation,
+                    static_ctx["scoped"],
+                    static_ctx["classes_by_file"],
+                    static_ctx["orm_index"],
+                    shadowed=static_ctx["shadowed"],
+                )
+                if orm_sym and (ann_cls is None or ann_cls in static_ctx["orm_index"].model_symbols):
+                    env[tname] = {OrmReturnSlot(orm_symbol=orm_sym, kind="instance", class_ref=ann_cls)}
+                else:
+                    env[tname] = {"UNKNOWN"}
+            continue
+        if isinstance(stmt, ast.If):
+            body_env = _clone_orm_env(env)
+            body_gum = set(local_gum)
+            body_term = _walk_orm_return_block(
+                stmt.body, body_env, body_gum, returns_out, static_ctx=static_ctx
+            )
+            else_env = _clone_orm_env(env)
+            else_gum = set(local_gum)
+            else_term = (
+                _walk_orm_return_block(
+                    stmt.orelse, else_env, else_gum, returns_out, static_ctx=static_ctx
+                )
+                if stmt.orelse
+                else False
+            )
+            if body_term and else_term:
+                terminated = True
+                break
+            if body_term and not else_term:
+                env.clear()
+                env.update(else_env)
+                local_gum.intersection_update(else_gum)
+            elif else_term and not body_term:
+                env.clear()
+                env.update(body_env)
+                local_gum.intersection_update(body_gum)
+            else:
+                joined = _join_orm_envs(body_env, else_env)
+                env.clear()
+                env.update(joined)
+                local_gum.intersection_update(body_gum & else_gum)
+            continue
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            if _walk_orm_return_block(
+                stmt.body, env, local_gum, returns_out, static_ctx=static_ctx
+            ):
+                terminated = True
+                break
+            continue
+        if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            loop_env = _clone_orm_env(env)
+            loop_gum = set(local_gum)
+            _walk_orm_return_block(
+                stmt.body, loop_env, loop_gum, returns_out, static_ctx=static_ctx
+            )
+            joined = _join_orm_envs(env, loop_env)
+            env.clear()
+            env.update(joined)
+            local_gum.intersection_update(loop_gum)
+            if stmt.orelse:
+                else_env = _clone_orm_env(env)
+                else_gum = set(local_gum)
+                _walk_orm_return_block(
+                    stmt.orelse, else_env, else_gum, returns_out, static_ctx=static_ctx
+                )
+                joined = _join_orm_envs(env, else_env)
+                env.clear()
+                env.update(joined)
+                local_gum.intersection_update(else_gum)
+            continue
+        if isinstance(stmt, ast.Try):
+            base_env = _clone_orm_env(env)
+            base_gum = set(local_gum)
+            body_env = _clone_orm_env(base_env)
+            body_gum = set(base_gum)
+            body_term = _walk_orm_return_block(
+                stmt.body, body_env, body_gum, returns_out, static_ctx=static_ctx
+            )
+            live_envs = [] if body_term else [(body_env, body_gum)]
+            if stmt.orelse and not body_term:
+                orelse_env = _clone_orm_env(body_env)
+                orelse_gum = set(body_gum)
+                orelse_term = _walk_orm_return_block(
+                    stmt.orelse, orelse_env, orelse_gum, returns_out, static_ctx=static_ctx
+                )
+                live_envs = [] if orelse_term else [(orelse_env, orelse_gum)]
+            for handler in stmt.handlers:
+                h_env = _clone_orm_env(base_env)
+                h_gum = set(base_gum)
+                if not _walk_orm_return_block(
+                    handler.body, h_env, h_gum, returns_out, static_ctx=static_ctx
+                ):
+                    live_envs.append((h_env, h_gum))
+            if not live_envs and not stmt.finalbody:
+                terminated = True
+                break
+            if live_envs:
+                acc_env, acc_gum = live_envs[0]
+                for nxt_env, nxt_gum in live_envs[1:]:
+                    acc_env = _join_orm_envs(acc_env, nxt_env)
+                    acc_gum = acc_gum & nxt_gum
+                env.clear()
+                env.update(acc_env)
+                local_gum.clear()
+                local_gum.update(acc_gum)
+            if stmt.finalbody:
+                if _walk_orm_return_block(
+                    stmt.finalbody, env, local_gum, returns_out, static_ctx=static_ctx
+                ):
+                    terminated = True
+                    break
+            elif not live_envs:
+                terminated = True
+                break
+    return terminated
+
+
+def _build_orm_return_summaries(
+    parsed_files,
+    *,
+    known_files,
+    functions_by_file,
+    classes_by_file,
+    module_bindings_by_file,
+    orm_index,
+):
+    """Build single-hop FunctionOrmReturnSummary objects without cross-function recursion."""
+    summaries = {}
+    for file_name, tree in parsed_files:
+        base_bindings = module_bindings_by_file[file_name]
+        fn_entries = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_entries.append((node.name, node, None, None))
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        method_kind = _classify_method_kind(item)
+                        receiver_name, _kind = _method_receiver(item, method_kind)
+                        fn_entries.append(
+                            (f"{node.name}.{item.name}", item, (file_name, node.name), receiver_name)
+                        )
+
+        for fn_label, fn_node, current_class_ref, receiver_name in fn_entries:
+            all_args = (
+                list(fn_node.args.posonlyargs)
+                + list(fn_node.args.args)
+                + list(fn_node.args.kwonlyargs)
+            )
+            if fn_node.args.vararg is not None:
+                all_args.append(fn_node.args.vararg)
+            if fn_node.args.kwarg is not None:
+                all_args.append(fn_node.args.kwarg)
+            param_shadow = {arg.arg for arg in all_args}
+            scoped = merge_function_scope_bindings(
+                base_bindings,
+                fn_node.body,
+                file_name,
+                known_files,
+                functions_by_file,
+                classes_by_file,
+                shadowed_params=param_shadow,
+            )
+            shadowed = param_shadow | set(scoped.assigned_non_imports)
+            env = {}
+            for arg in all_args:
+                if arg.arg != receiver_name and arg.annotation is not None:
+                    orm_sym, cls_ref = _resolve_orm_model_expr(
+                        arg.annotation,
+                        scoped,
+                        classes_by_file,
+                        orm_index,
+                        shadowed=shadowed,
+                    )
+                    if orm_sym and (cls_ref is None or cls_ref in orm_index.model_symbols):
+                        env[arg.arg] = {OrmReturnSlot(orm_sym, "instance", cls_ref)}
+            returns_out = []
+            terminated = _walk_orm_return_block(
+                fn_node.body,
+                env,
+                set(),
+                returns_out,
+                static_ctx={
+                    "scoped": scoped,
+                    "classes_by_file": classes_by_file,
+                    "orm_index": orm_index,
+                    "current_class_ref": current_class_ref,
+                    "receiver_name": receiver_name,
+                    "shadowed": shadowed,
+                    "file_name": file_name,
+                    "fn_label": fn_label,
+                },
+            )
+            if not returns_out:
+                continue
+            if not terminated:
+                returns_out.append(("scalar", frozenset({"NONE"})))
+
+            direct_slot = None
+            tuple_slots = {}
+            scalar_entries = [payload for rkind, payload in returns_out if rkind == "scalar"]
+            tuple_entries = [payload for rkind, payload in returns_out if rkind == "tuple"]
+
+            if not tuple_entries:
+                merged = set().union(*scalar_entries)
+                direct_slot = _reduce_slot_candidates(merged)
+            elif all(s == frozenset({"NONE"}) for s in scalar_entries):
+                arities = {len(slots) for slots in tuple_entries}
+                if len(arities) == 1:
+                    arity = next(iter(arities))
+                    for idx in range(arity):
+                        col = set().union(*(slots[idx] for slots in tuple_entries))
+                        reduced = _reduce_slot_candidates(col)
+                        if reduced is not None:
+                            tuple_slots[idx] = reduced
+
+            if direct_slot is not None or tuple_slots:
+                summaries[_function_id(file_name, fn_label)] = FunctionOrmReturnSummary(
+                    direct=direct_slot,
+                    tuple_slots=tuple_slots,
+                )
+    return summaries
+
+
 def _build_dependency_context(parsed_files, files):
     """Build shared function/class/import/ORM context once for dependency and unsupported analysis."""
     known_files = set(files)
@@ -1315,6 +1901,14 @@ def _build_dependency_context(parsed_files, files):
         parsed_files, known_files, functions_by_file, classes_by_file
     )
     orm_index = _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
+    orm_return_summaries = _build_orm_return_summaries(
+        parsed_files,
+        known_files=known_files,
+        functions_by_file=functions_by_file,
+        classes_by_file=classes_by_file,
+        module_bindings_by_file=module_bindings_by_file,
+        orm_index=orm_index,
+    )
     return {
         "known_files": known_files,
         "functions": functions,
@@ -1322,6 +1916,7 @@ def _build_dependency_context(parsed_files, files):
         "classes_by_file": classes_by_file,
         "module_bindings_by_file": module_bindings_by_file,
         "orm_index": orm_index,
+        "orm_return_summaries": orm_return_summaries,
     }
 
 
@@ -1845,6 +2440,7 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
     classes_by_file = dep_ctx["classes_by_file"]
     module_bindings_by_file = dep_ctx["module_bindings_by_file"]
     orm_index = dep_ctx["orm_index"]
+    orm_return_summaries = dep_ctx.get("orm_return_summaries", {})
     flagged_modules = set(module_scope_files or ())
 
     for file_name, tree in parsed_files:
@@ -1862,6 +2458,7 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
                 classes_by_file=classes_by_file,
                 base_bindings=base_bindings,
                 orm_index=orm_index,
+                orm_return_summaries=orm_return_summaries,
                 in_flag_scope=True,
             )
             for stmt in tree.body:
@@ -1884,6 +2481,7 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
                     classes_by_file=classes_by_file,
                     base_bindings=base_bindings,
                     orm_index=orm_index,
+                    orm_return_summaries=orm_return_summaries,
                     in_flag_scope=in_flag_file,
                 )
                 collector.visit(node)
@@ -1910,6 +2508,7 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
                         classes_by_file=classes_by_file,
                         base_bindings=base_bindings,
                         orm_index=orm_index,
+                        orm_return_summaries=orm_return_summaries,
                         in_flag_scope=in_flag_file,
                     )
                     collector.visit(item)
@@ -2041,6 +2640,7 @@ def collect_unsupported_constructs(
 
         base_bindings = dep_ctx["module_bindings_by_file"][file_name]
         orm_index = dep_ctx["orm_index"]
+        orm_return_summaries = dep_ctx.get("orm_return_summaries", {})
         module_names = _module_level_names(tree)
         in_flag_file = _file_has_flag_check(tree)
         for node in tree.body:
@@ -2055,6 +2655,7 @@ def collect_unsupported_constructs(
                     classes_by_file=dep_ctx["classes_by_file"],
                     base_bindings=base_bindings,
                     orm_index=orm_index,
+                    orm_return_summaries=orm_return_summaries,
                     in_flag_scope=in_flag_file,
                 )
                 collector.visit(node)
@@ -2078,6 +2679,7 @@ def collect_unsupported_constructs(
                         classes_by_file=dep_ctx["classes_by_file"],
                         base_bindings=base_bindings,
                         orm_index=orm_index,
+                        orm_return_summaries=orm_return_summaries,
                         in_flag_scope=in_flag_file,
                     )
                     collector.visit(item)
@@ -2403,6 +3005,7 @@ class _NameUseCollector(ast.NodeVisitor):
         classes_by_file=None,
         base_bindings=None,
         orm_index=None,
+        orm_return_summaries=None,
         in_flag_scope=False,
     ):
         self.module_names = module_names
@@ -2421,6 +3024,7 @@ class _NameUseCollector(ast.NodeVisitor):
         )
         self.bindings = self.base_bindings
         self.orm_index = orm_index or DjangoModelIndex({}, {}, {}, False)
+        self.orm_return_summaries = orm_return_summaries or {}
         self.in_flag_scope = in_flag_scope
         self.local_instance_types = {}
         self.local_orm_instances = {}
@@ -2515,6 +3119,33 @@ class _NameUseCollector(ast.NodeVisitor):
                 self.names.add(key)
         self.generic_visit(node)
 
+    def _apply_return_slot(self, target_name, slot):
+        if slot is None:
+            return
+        self.local_drf_serializers.discard(target_name)
+        if slot.kind == "instance":
+            self.local_orm_instances[target_name] = slot.orm_symbol
+            if slot.class_ref is not None:
+                self.local_instance_types[target_name] = slot.class_ref
+        elif slot.kind == "queryset":
+            self.local_querysets[target_name] = slot.orm_symbol
+
+    def _lookup_return_summary(self, call_node):
+        if not self.orm_return_summaries or not isinstance(call_node, ast.Call):
+            return None
+        callee_id = _resolve_project_callable(
+            call_node.func,
+            current_file=self.file_name,
+            bindings=self.bindings,
+            functions_by_file=self.functions_by_file,
+            classes_by_file=self.classes_by_file,
+            current_class=self.current_class,
+            receiver_name=self.receiver_name,
+            local_instance_types=self.local_instance_types,
+            shadowed=self._shadowed_params,
+        )
+        return self.orm_return_summaries.get(callee_id) if callee_id else None
+
     def visit_Assign(self, node):
         orm_res = None
         if isinstance(node.value, ast.Call):
@@ -2530,13 +3161,19 @@ class _NameUseCollector(ast.NodeVisitor):
 
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             target_name = node.targets[0].id
+            prev_ret_summary = (
+                self._lookup_return_summary(node.value)
+                if orm_res is None and isinstance(node.value, ast.Call)
+                else None
+            )
             self.local_instance_types.pop(target_name, None)
             self.local_orm_instances.pop(target_name, None)
             self.local_querysets.pop(target_name, None)
             self.local_active_user_models.discard(target_name)
-            if isinstance(node.value, ast.Call) and _is_get_user_model_call(
+            is_gum = isinstance(node.value, ast.Call) and _is_get_user_model_call(
                 node.value, self.bindings, shadowed=self._shadowed_params
-            ):
+            )
+            if is_gum:
                 self.local_active_user_models.add(target_name)
             if isinstance(node.value, ast.Call) and _is_verified_drf_ctor_or_getter(
                 node.value,
@@ -2553,6 +3190,9 @@ class _NameUseCollector(ast.NodeVisitor):
                     or orm_res.returns_instance_class
                     or orm_res.returns_queryset_symbol
                 ))
+                or (
+                    prev_ret_summary is not None and prev_ret_summary.direct is not None
+                )
                 or (
                     isinstance(node.value, ast.Call)
                     and (
@@ -2572,6 +3212,8 @@ class _NameUseCollector(ast.NodeVisitor):
                     self.local_instance_types[target_name] = orm_res.returns_instance_class
                 if orm_res.returns_queryset_symbol:
                     self.local_querysets[target_name] = orm_res.returns_queryset_symbol
+            elif prev_ret_summary is not None and prev_ret_summary.direct is not None and not is_gum:
+                self._apply_return_slot(target_name, prev_ret_summary.direct)
             elif isinstance(node.value, ast.Call):
                 cls_ref = self._infer_call_class_ref(node.value.func)
                 if cls_ref:
@@ -2584,11 +3226,35 @@ class _NameUseCollector(ast.NodeVisitor):
             len(node.targets) == 1
             and isinstance(node.targets[0], (ast.Tuple, ast.List))
             and node.targets[0].elts
-            and isinstance(node.targets[0].elts[0], ast.Name)
-            and orm_res is not None
-            and orm_res.returns_tuple_symbol
         ):
-            self.local_orm_instances[node.targets[0].elts[0].id] = orm_res.returns_tuple_symbol
+            ret_summary = (
+                self._lookup_return_summary(node.value)
+                if orm_res is None and isinstance(node.value, ast.Call)
+                else None
+            )
+            elts = node.targets[0].elts
+            for elt in elts:
+                if isinstance(elt, ast.Name):
+                    self.local_instance_types.pop(elt.id, None)
+                    self.local_orm_instances.pop(elt.id, None)
+                    self.local_querysets.pop(elt.id, None)
+                    self.local_active_user_models.discard(elt.id)
+            if (
+                isinstance(elts[0], ast.Name)
+                and orm_res is not None
+                and orm_res.returns_tuple_symbol
+            ):
+                self.local_orm_instances[elts[0].id] = orm_res.returns_tuple_symbol
+            elif (
+                ret_summary is not None
+                and ret_summary.tuple_slots
+                and not any(isinstance(e, ast.Starred) for e in elts)
+            ):
+                for idx, elt in enumerate(elts):
+                    if isinstance(elt, ast.Name):
+                        slot = ret_summary.tuple_slots.get(idx)
+                        if slot is not None:
+                            self._apply_return_slot(elt.id, slot)
 
         if isinstance(node.value, ast.Dict):
             for key in node.value.keys:
@@ -2611,13 +3277,19 @@ class _NameUseCollector(ast.NodeVisitor):
                     self.uncertain_orm.append(orm_res.reason)
         if isinstance(node.target, ast.Name):
             target_name = node.target.id
+            ann_ret_summary = (
+                self._lookup_return_summary(node.value)
+                if orm_res is None and isinstance(node.value, ast.Call)
+                else None
+            )
             self.local_instance_types.pop(target_name, None)
             self.local_orm_instances.pop(target_name, None)
             self.local_querysets.pop(target_name, None)
             self.local_active_user_models.discard(target_name)
-            if isinstance(node.value, ast.Call) and _is_get_user_model_call(
+            is_gum = isinstance(node.value, ast.Call) and _is_get_user_model_call(
                 node.value, self.bindings, shadowed=self._shadowed_params
-            ):
+            )
+            if is_gum:
                 self.local_active_user_models.add(target_name)
             if _is_verified_drf_ctor_or_getter(
                 node.value,
@@ -2631,11 +3303,14 @@ class _NameUseCollector(ast.NodeVisitor):
             ):
                 self.local_drf_serializers.add(target_name)
             elif (
-                orm_res is not None and (
-                    orm_res.returns_instance_symbol
-                    or orm_res.returns_instance_class
-                    or orm_res.returns_queryset_symbol
+                (
+                    orm_res is not None and (
+                        orm_res.returns_instance_symbol
+                        or orm_res.returns_instance_class
+                        or orm_res.returns_queryset_symbol
+                    )
                 )
+                or (ann_ret_summary is not None and ann_ret_summary.direct is not None)
             ):
                 self.local_drf_serializers.discard(target_name)
             orm_sym, ann_cls_ref = _resolve_orm_model_expr(
@@ -2652,6 +3327,8 @@ class _NameUseCollector(ast.NodeVisitor):
                     self.local_instance_types[target_name] = orm_res.returns_instance_class
                 if orm_res.returns_queryset_symbol:
                     self.local_querysets[target_name] = orm_res.returns_queryset_symbol
+            elif ann_ret_summary is not None and ann_ret_summary.direct is not None and not is_gum:
+                self._apply_return_slot(target_name, ann_ret_summary.direct)
             elif isinstance(node.value, ast.Call):
                 cls_ref = self._infer_call_class_ref(node.value.func) or ann_cls_ref
                 if cls_ref:

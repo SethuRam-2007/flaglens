@@ -425,12 +425,111 @@ def check_orm_precision_drf_and_get_user_model():
     return True
 
 
+def check_single_hop_orm_return_propagation():
+    """Verify conservative 1-hop return summaries, tuple unpack, None exits, negative cases, and no recursion."""
+    from app.dependencies.analyzer import collect_unsupported_constructs
+
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.db import models\n"
+            "class Order(models.Model):\n"
+            "    pass\n"
+            "class Invoice(models.Model):\n"
+            "    pass\n"
+            "class Build(models.Model):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        (src / "helpers.py").write_text(
+            "from models import Order, Invoice, Build\n\n"
+            "def get_orders():\n"
+            "    return Order.objects.filter(active=True)\n\n"
+            "def get_order():\n"
+            "    return Order.objects.get(id=1)\n\n"
+            "def get_local_order():\n"
+            "    item = Order.objects.create(total=5)\n"
+            "    return item\n\n"
+            "def prepare_build(flag):\n"
+            "    if not flag:\n"
+            "        return (None, None)\n"
+            "    build = Build.objects.create(state='init')\n"
+            "    return ('task_sig', build)\n\n"
+            "def ambiguous_doc(flag):\n"
+            "    if flag:\n"
+            "        return Order.objects.get(id=1)\n"
+            "    return Invoice.objects.get(id=2)\n\n"
+            "def middle_hop():\n"
+            "    return get_order()\n",
+            encoding="utf-8",
+        )
+        (src / "flows.py").write_text(
+            "from helpers import get_orders as fetch_orders\n"
+            "from helpers import get_order, get_local_order, ambiguous_doc, middle_hop\n"
+            "from models import Build\n"
+            "import helpers as hp\n\n"
+            "def run_qs():\n"
+            "    orders = fetch_orders()\n"
+            "    orders.delete()\n\n"
+            "def run_instance():\n"
+            "    order = get_order()\n"
+            "    order.save()\n\n"
+            "def run_local_via_module():\n"
+            "    obj = hp.get_local_order()\n"
+            "    obj.save()\n\n"
+            "def run_tuple(ok):\n"
+            "    task, build = hp.prepare_build(ok)\n"
+            "    build.save()\n\n"
+            "def run_ambiguous(flag):\n"
+            "    doc = ambiguous_doc(flag)\n"
+            "    doc.save()\n\n"
+            "def run_shadowed(get_order):\n"
+            "    sh = get_order()\n"
+            "    sh.save()\n\n"
+            "def run_two_hop():\n"
+            "    nested = middle_hop()\n"
+            "    nested.save()\n\n"
+            "def direct_build_write():\n"
+            "    Build.objects.filter(id=1).delete()\n",
+            encoding="utf-8",
+        )
+
+        graph = build_graph(src)
+        order_fns = _shared_functions(graph, "orm:Order")
+        assert order_fns is not None
+        assert ("flows.py", "run_qs") in order_fns
+        assert ("flows.py", "run_instance") in order_fns
+        assert ("flows.py", "run_local_via_module") in order_fns
+        # Ambiguous, shadowed, and 2-hop callers must NOT propagate orm:Order
+        assert ("flows.py", "run_ambiguous") not in order_fns
+        assert ("flows.py", "run_shadowed") not in order_fns
+        assert ("flows.py", "run_two_hop") not in order_fns
+
+        build_fns = _shared_functions(graph, "orm:Build")
+        assert build_fns is not None
+        assert ("flows.py", "run_tuple") in build_fns
+        assert ("flows.py", "direct_build_write") in build_fns
+
+        unsupported = collect_unsupported_constructs(src)
+        # Resolved 1-hop targets must NOT emit uncertain ORM warnings
+        for clean_fn in ("run_qs", "run_instance", "run_local_via_module", "run_tuple"):
+            assert not any(clean_fn in msg and "uncertain model identity" in msg for msg in unsupported), unsupported
+        # Ambiguous, shadowed, and 2-hop must remain uncertain
+        assert any("run_ambiguous" in msg and "'doc'" in msg for msg in unsupported), unsupported
+        assert any("run_shadowed" in msg and "'sh'" in msg for msg in unsupported), unsupported
+        assert any("run_two_hop" in msg and "'nested'" in msg for msg in unsupported), unsupported
+
+    print("single-hop ORM return propagation & negative bounds: PASSED.")
+    return True
+
+
 def main():
     if (
         check_sample_app()
         and check_celery_async_task_dispatch()
         and check_cross_module_and_orm_graph_resolution()
         and check_orm_precision_drf_and_get_user_model()
+        and check_single_hop_orm_return_propagation()
     ):
         return 0
     return 1
