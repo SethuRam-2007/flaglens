@@ -28,6 +28,7 @@ from app.dependencies.analyzer import (
     _module_aliases,
     _resolve_drf_serializer_annotation,
     _resolve_module_expr,
+    _resolve_orm_expr_target,
     _resolve_orm_model_expr,
     _resolve_project_callable,
     build_graph,
@@ -1576,6 +1577,35 @@ class _FunctionBodyAnalyzer:
             if callee_id:
                 ret_summary = self.orm_return_summaries.get(callee_id)
 
+        orm_rel_assign_res = None
+        if (
+            orm_assign_res is None
+            and ret_summary is None
+            and isinstance(stmt, (ast.Assign, ast.AnnAssign))
+            and isinstance(value, ast.Attribute)
+        ):
+            current_class_ref = (
+                (self.file_name, self.class_name) if (self.class_name and self.file_name) else None
+            )
+            rel_candidate = _resolve_orm_expr_target(
+                value,
+                bindings=self.bindings,
+                classes_by_file=self.classes_by_file,
+                orm_index=self.orm_index,
+                local_orm_instances=self.local_orm_instances,
+                local_querysets=self.local_querysets,
+                local_active_user_models=self.local_active_user_models,
+                current_class_ref=current_class_ref,
+                receiver_name=self.receiver_name,
+                shadowed=self._shadowed_names,
+                file_name=self.file_name,
+                fn_label=self.function_name,
+            )
+            if rel_candidate is not None and rel_candidate.status == "resolved":
+                orm_rel_assign_res = rel_candidate
+                self._processed_orm_calls.update(orm_rel_assign_res.consumed_call_ids)
+                self._consumed_orm_attrs.update(orm_rel_assign_res.consumed_attr_ids)
+
         if value is not None:
             self._scan_value_expr(value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards)
 
@@ -1670,6 +1700,13 @@ class _FunctionBodyAnalyzer:
                                 inferred_cls = slot.class_ref
                         elif slot.kind == "queryset":
                             self.local_querysets[target.id] = slot.orm_symbol
+                    elif orm_rel_assign_res is not None and orm_rel_assign_res.orm_symbol:
+                        if orm_rel_assign_res.kind == "instance":
+                            self.local_orm_instances[target.id] = orm_rel_assign_res.orm_symbol
+                            if orm_rel_assign_res.class_ref is not None:
+                                inferred_cls = orm_rel_assign_res.class_ref
+                        elif orm_rel_assign_res.kind == "queryset":
+                            self.local_querysets[target.id] = orm_rel_assign_res.orm_symbol
                     elif inferred_cls is None and isinstance(value, ast.Call):
                         inferred_cls = self._infer_class_ref(value.func)
                         if inferred_cls is not None and inferred_cls in self.orm_index.model_symbols:

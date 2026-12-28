@@ -126,10 +126,36 @@ _DJANGO_MODEL_BASE_NAMES = frozenset(
     {"Model", "AbstractUser", "AbstractBaseUser", "PermissionsMixin"}
 )
 _DJANGO_CUSTOM_USER_BASES = frozenset({"AbstractUser", "AbstractBaseUser"})
+_DJANGO_RELATION_FIELD_TYPES = frozenset(
+    {"ForeignKey", "OneToOneField", "ManyToManyField"}
+)
 _DRF_SERIALIZER_BASES = frozenset(
     {"Serializer", "ModelSerializer", "HyperlinkedModelSerializer", "BaseSerializer"}
 )
 _ACTIVE_USER_MODEL_SYMBOL = "orm:<AUTH_USER_MODEL>"
+
+
+@dataclass(frozen=True)
+class OrmRelationTarget:
+    """Target model/manager identity for a statically resolved Django relation attribute."""
+
+    target_symbol: str
+    kind: str  # "instance" | "queryset"
+    target_class_ref: tuple[str, str] | None = None
+    uncertainty_note: str | None = None
+
+
+@dataclass(frozen=True)
+class OrmExprTarget:
+    """Resolution outcome for traversing a Django relation attribute expression."""
+
+    status: str  # "resolved" | "ambiguous"
+    orm_symbol: str | None
+    kind: str | None  # "instance" | "queryset"
+    class_ref: tuple[str, str] | None = None
+    consumed_attr_ids: frozenset[int] = frozenset()
+    consumed_call_ids: frozenset[int] = frozenset()
+    uncertainty_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -151,11 +177,12 @@ class ScopeBindings:
     drf_serializer_bases: frozenset[str] = field(default_factory=frozenset)
     external_drf_serializers: frozenset[str] = field(default_factory=frozenset)
     has_drf_import: bool = False
+    django_relation_fields: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class DjangoModelIndex:
-    """Indexed project Django models, DRF serializers, and active user-model resolution."""
+    """Indexed project Django models, relations, DRF serializers, and user-model state."""
 
     model_symbols: dict[tuple[str, str], str]
     external_models_by_file: dict[str, dict[str, str]]
@@ -165,6 +192,411 @@ class DjangoModelIndex:
     file_drf_context: dict[str, bool] = field(default_factory=dict)
     active_user_model_symbol: str = _ACTIVE_USER_MODEL_SYMBOL
     active_user_model_certain: bool = False
+    relations: dict[tuple[str, str], OrmRelationTarget] = field(default_factory=dict)
+    ambiguous_relations: frozenset[tuple[str, str]] = field(default_factory=frozenset)
+
+
+def _is_abstract_django_model(cls_node):
+    for stmt in cls_node.body:
+        if isinstance(stmt, ast.ClassDef) and stmt.name == "Meta":
+            for meta_stmt in stmt.body:
+                if (
+                    isinstance(meta_stmt, ast.Assign)
+                    and len(meta_stmt.targets) == 1
+                    and isinstance(meta_stmt.targets[0], ast.Name)
+                    and meta_stmt.targets[0].id == "abstract"
+                    and isinstance(meta_stmt.value, ast.Constant)
+                    and meta_stmt.value.value is True
+                ):
+                    return True
+    return False
+
+
+def _is_settings_auth_user_model(expr, bindings):
+    if not isinstance(expr, ast.Attribute) or expr.attr != "AUTH_USER_MODEL":
+        return False
+    if not isinstance(expr.value, ast.Name):
+        return False
+    return (
+        bindings.has_django_import
+        and expr.value.id == "settings"
+        and expr.value.id not in bindings.class_aliases
+        and expr.value.id not in bindings.ambiguous_names
+        and expr.value.id not in bindings.assigned_non_imports
+    )
+
+
+def _classify_relation_field_call(call_node, bindings):
+    func = call_node.func
+    if isinstance(func, ast.Name):
+        if func.id not in bindings.ambiguous_names and func.id in bindings.django_relation_fields:
+            return bindings.django_relation_fields[func.id]
+        return None
+    if isinstance(func, ast.Attribute) and func.attr in _DJANGO_RELATION_FIELD_TYPES:
+        recv_name = _dotted_name(func.value)
+        if recv_name and recv_name in bindings.django_models_modules:
+            return func.attr
+    return None
+
+
+def _extract_relation_target_arg(call_node):
+    for kw in call_node.keywords:
+        if kw.arg == "to":
+            return kw.value
+    if call_node.args:
+        return call_node.args[0]
+    return None
+
+
+def _extract_related_name(call_node, rel_type, src_cls_name):
+    for kw in call_node.keywords:
+        if kw.arg == "related_name":
+            val = kw.value
+            if isinstance(val, ast.Constant) and val.value is None:
+                break
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                rn = val.value
+                if not rn or rn == "+" or rn.endswith("+") or "%" in rn or not rn.isidentifier():
+                    return None
+                return rn
+            return None
+    if rel_type == "OneToOneField":
+        return src_cls_name.lower()
+    return f"{src_cls_name.lower()}_set"
+
+
+def _resolve_relation_target_arg(
+    target_node,
+    *,
+    src_file,
+    src_cls_ref,
+    bindings,
+    classes_by_file,
+    concrete_models,
+    model_symbols,
+    short_name_map,
+    app_label_map,
+    active_user_symbol,
+    active_user_cls_ref,
+):
+    if target_node is None:
+        return None
+    if isinstance(target_node, ast.Constant) and isinstance(target_node.value, str):
+        raw_ref = target_node.value.strip()
+        if raw_ref == "self":
+            if src_cls_ref in concrete_models:
+                return (model_symbols[src_cls_ref], src_cls_ref)
+            return None
+        if "." not in raw_ref:
+            if not raw_ref.isidentifier():
+                return None
+            local_ref = (src_file, raw_ref)
+            if local_ref in concrete_models:
+                return (model_symbols[local_ref], local_ref)
+            imported_ref = bindings.class_aliases.get(raw_ref)
+            if imported_ref in concrete_models:
+                return (model_symbols[imported_ref], imported_ref)
+            short_matches = short_name_map.get(raw_ref, ())
+            if len(short_matches) == 1:
+                only_ref = short_matches[0]
+                return (model_symbols[only_ref], only_ref)
+            if len(short_matches) > 1:
+                return None
+            if (
+                raw_ref not in bindings.ambiguous_names
+                and raw_ref in bindings.external_models
+            ):
+                return (bindings.external_models[raw_ref], None)
+            return None
+        if raw_ref.count(".") == 1:
+            app_label, model_name = raw_ref.split(".", 1)
+            if not (app_label.isidentifier() and model_name.isidentifier()):
+                return None
+            matches = app_label_map.get((app_label, model_name), ())
+            if len(matches) == 1:
+                only_ref = matches[0]
+                return (model_symbols[only_ref], only_ref)
+            if len(matches) > 1:
+                return None
+            if (app_label, model_name) == ("auth", "User"):
+                if active_user_cls_ref is not None:
+                    return (active_user_symbol, active_user_cls_ref)
+                return ("orm:User", None)
+            return None
+        return None
+
+    if _is_get_user_model_call(target_node, bindings) or _is_settings_auth_user_model(
+        target_node, bindings
+    ):
+        return (active_user_symbol, active_user_cls_ref)
+
+    cls_ref = _infer_expr_class_ref(target_node, bindings, classes_by_file)
+    if cls_ref is not None:
+        if cls_ref in concrete_models:
+            return (model_symbols[cls_ref], cls_ref)
+        return None
+
+    if (
+        isinstance(target_node, ast.Name)
+        and target_node.id not in bindings.ambiguous_names
+        and target_node.id in bindings.external_models
+    ):
+        return (bindings.external_models[target_node.id], None)
+
+    return None
+
+
+def _index_django_relations(
+    parsed_files,
+    module_bindings_by_file,
+    classes_by_file,
+    custom_user_models,
+    model_symbols,
+    active_user_symbol,
+    active_user_certain,
+):
+    class_nodes_by_ref = {}
+    duplicate_class_refs = set()
+    for file_name, tree in parsed_files:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                cls_ref = (file_name, node.name)
+                if cls_ref in class_nodes_by_ref:
+                    duplicate_class_refs.add(cls_ref)
+                else:
+                    class_nodes_by_ref[cls_ref] = node
+    for dup_ref in duplicate_class_refs:
+        class_nodes_by_ref.pop(dup_ref, None)
+
+    abstract_models = set()
+    for cls_ref, cls_node in class_nodes_by_ref.items():
+        if _is_abstract_django_model(cls_node):
+            abstract_models.add(cls_ref)
+
+    concrete_models = {
+        cls_ref for cls_ref in model_symbols if cls_ref not in abstract_models
+    }
+    short_name_map = {}
+    app_label_map = {}
+    for cls_ref in sorted(concrete_models):
+        mod_file, cls_name = cls_ref
+        short_name_map.setdefault(cls_name, []).append(cls_ref)
+        file_path = Path(mod_file)
+        app_candidates = set(file_path.parts[:-1])
+        if file_path.stem:
+            app_candidates.add(file_path.stem)
+        for app_label in app_candidates:
+            app_label_map.setdefault((app_label, cls_name), []).append(cls_ref)
+
+    active_user_cls_ref = (
+        next(iter(custom_user_models))
+        if active_user_certain and len(custom_user_models) == 1
+        else None
+    )
+
+    relations = {}
+    ambiguous_relations = set()
+
+    def _register_relation(owner_sym, attr_name, target_obj):
+        key = (owner_sym, attr_name)
+        if key in ambiguous_relations:
+            return
+        existing = relations.get(key)
+        if existing is None:
+            relations[key] = target_obj
+            return
+        if (
+            existing.target_symbol != target_obj.target_symbol
+            or existing.kind != target_obj.kind
+            or existing.target_class_ref != target_obj.target_class_ref
+        ):
+            relations.pop(key, None)
+            ambiguous_relations.add(key)
+
+    for src_cls_ref in sorted(concrete_models):
+        src_file, src_cls_name = src_cls_ref
+        bindings = module_bindings_by_file.get(src_file)
+        cls_node = class_nodes_by_ref.get(src_cls_ref)
+        if bindings is None or cls_node is None:
+            continue
+        src_sym = model_symbols[src_cls_ref]
+
+        for stmt in cls_node.body:
+            target_node_name = None
+            value_node = None
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                target_node_name = stmt.targets[0].id
+                value_node = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                target_node_name = stmt.target.id
+                value_node = stmt.value
+            if not target_node_name or not isinstance(value_node, ast.Call):
+                continue
+
+            rel_type = _classify_relation_field_call(value_node, bindings)
+            if rel_type is None:
+                continue
+
+            to_arg = _extract_relation_target_arg(value_node)
+            resolved_target = _resolve_relation_target_arg(
+                to_arg,
+                src_file=src_file,
+                src_cls_ref=src_cls_ref,
+                bindings=bindings,
+                classes_by_file=classes_by_file,
+                concrete_models=concrete_models,
+                model_symbols=model_symbols,
+                short_name_map=short_name_map,
+                app_label_map=app_label_map,
+                active_user_symbol=active_user_symbol,
+                active_user_cls_ref=active_user_cls_ref,
+            )
+            if resolved_target is None:
+                continue
+            target_sym, target_cls_ref = resolved_target
+
+            fwd_kind = "queryset" if rel_type == "ManyToManyField" else "instance"
+            _register_relation(
+                src_sym,
+                target_node_name,
+                OrmRelationTarget(
+                    target_symbol=target_sym,
+                    kind=fwd_kind,
+                    target_class_ref=target_cls_ref,
+                ),
+            )
+
+            reverse_attr = _extract_related_name(value_node, rel_type, src_cls_name)
+            if reverse_attr:
+                rev_kind = "instance" if rel_type == "OneToOneField" else "queryset"
+                _register_relation(
+                    target_sym,
+                    reverse_attr,
+                    OrmRelationTarget(
+                        target_symbol=src_sym,
+                        kind=rev_kind,
+                        target_class_ref=src_cls_ref,
+                    ),
+                )
+
+    return relations, frozenset(ambiguous_relations)
+
+
+def _resolve_orm_expr_target(
+    expr,
+    *,
+    bindings,
+    classes_by_file,
+    orm_index,
+    local_orm_instances=None,
+    local_querysets=None,
+    local_active_user_models=None,
+    current_class_ref=None,
+    receiver_name=None,
+    shadowed=None,
+    file_name="<unknown>",
+    fn_label="<module>",
+):
+    """Conservatively resolve a Django relation attribute chain (e.g., `project.versions` or `user.profile`)."""
+    if not isinstance(expr, ast.Attribute) or expr.attr == "objects":
+        return None
+    base = expr.value
+    base_sym = None
+    base_kind = None
+    base_cls_ref = None
+    consumed_attrs = set()
+    consumed_calls = set()
+
+    if isinstance(base, ast.Name):
+        if (
+            receiver_name
+            and base.id == receiver_name
+            and current_class_ref is not None
+            and current_class_ref in orm_index.model_symbols
+        ):
+            base_sym = orm_index.model_symbols[current_class_ref]
+            base_kind = "instance"
+            base_cls_ref = current_class_ref
+        elif local_orm_instances and base.id in local_orm_instances:
+            base_sym = local_orm_instances[base.id]
+            base_kind = "instance"
+    elif isinstance(base, ast.Attribute):
+        parent_res = _resolve_orm_expr_target(
+            base,
+            bindings=bindings,
+            classes_by_file=classes_by_file,
+            orm_index=orm_index,
+            local_orm_instances=local_orm_instances,
+            local_querysets=local_querysets,
+            local_active_user_models=local_active_user_models,
+            current_class_ref=current_class_ref,
+            receiver_name=receiver_name,
+            shadowed=shadowed,
+            file_name=file_name,
+            fn_label=fn_label,
+        )
+        if parent_res is None:
+            return None
+        if parent_res.status == "ambiguous":
+            return parent_res
+        if parent_res.kind != "instance" or not parent_res.orm_symbol:
+            return None
+        base_sym = parent_res.orm_symbol
+        base_kind = "instance"
+        base_cls_ref = parent_res.class_ref
+        consumed_attrs.update(parent_res.consumed_attr_ids)
+        consumed_calls.update(parent_res.consumed_call_ids)
+    elif isinstance(base, ast.Call):
+        call_res = classify_orm_call(
+            base,
+            bindings=bindings,
+            classes_by_file=classes_by_file,
+            orm_index=orm_index,
+            local_orm_instances=local_orm_instances,
+            local_querysets=local_querysets,
+            local_active_user_models=local_active_user_models,
+            current_class_ref=current_class_ref,
+            receiver_name=receiver_name,
+            shadowed=shadowed,
+            file_name=file_name,
+            fn_label=fn_label,
+            in_flag_scope=False,
+        )
+        if call_res is not None and call_res.kind == "resolved" and call_res.returns_instance_symbol:
+            base_sym = call_res.returns_instance_symbol
+            base_kind = "instance"
+            base_cls_ref = call_res.returns_instance_class
+            consumed_calls.add(id(base))
+            consumed_calls.update(call_res.consumed_call_ids)
+            consumed_attrs.update(call_res.consumed_attr_ids)
+
+    if not base_sym or base_kind != "instance":
+        return None
+
+    rel_key = (base_sym, expr.attr)
+    if rel_key in orm_index.ambiguous_relations:
+        return OrmExprTarget(
+            status="ambiguous",
+            orm_symbol=None,
+            kind=None,
+        )
+    rel_target = orm_index.relations.get(rel_key)
+    if rel_target is None:
+        return None
+    consumed_attrs.add(id(expr))
+    return OrmExprTarget(
+        status="resolved",
+        orm_symbol=rel_target.target_symbol,
+        kind=rel_target.kind,
+        class_ref=rel_target.target_class_ref,
+        consumed_attr_ids=frozenset(consumed_attrs),
+        consumed_call_ids=frozenset(consumed_calls),
+        uncertainty_note=rel_target.uncertainty_note,
+    )
 
 
 @dataclass(frozen=True)
@@ -292,6 +724,7 @@ def _collect_raw_scope_bindings(
     gum_cands = {}
     auth_mods = set()
     drf_ser_mods = set()
+    rel_field_cands = {}
     drf_ser_bases = set()
     ext_drf_ser_cands = set()
     has_drf = False
@@ -306,8 +739,8 @@ def _collect_raw_scope_bindings(
                 imported_local_names.add(local_name.split(".", 1)[0])
                 if alias.name == "django" or alias.name.startswith("django."):
                     has_django = True
-                    if alias.name == "django.db.models" and alias.asname:
-                        models_mods.add(alias.asname)
+                    if alias.name == "django.db.models":
+                        models_mods.add(alias.asname or "django.db.models")
                     if alias.name == "django.contrib.auth":
                         auth_mods.add(alias.asname or "django.contrib.auth")
                 elif alias.name == "rest_framework" or alias.name.startswith("rest_framework."):
@@ -396,6 +829,17 @@ def _collect_raw_scope_bindings(
                 imported_local_names.add(local_name)
                 if not (full_mod == "django.contrib.auth" and alias.name == "get_user_model"):
                     gum_cands.setdefault(local_name, set()).add(None)
+                if (
+                    stmt.level == 0
+                    and (
+                        full_mod == "django.db.models"
+                        or full_mod.startswith("django.db.models.")
+                    )
+                    and alias.name in _DJANGO_RELATION_FIELD_TYPES
+                ):
+                    rel_field_cands.setdefault(local_name, set()).add(alias.name)
+                else:
+                    rel_field_cands.setdefault(local_name, set()).add(None)
                 matched = False
                 if module_file is not None:
                     if alias.name in functions_by_file.get(module_file, set()):
@@ -417,6 +861,13 @@ def _collect_raw_scope_bindings(
                     cls_cands.setdefault(local_name, set()).add(None)
         elif is_function_scope:
             _record_non_import_targets(stmt, assigned_non_imports)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            rel_field_cands.setdefault(stmt.name, set()).add(None)
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            _mod_rebinds = set()
+            _record_non_import_targets(stmt, _mod_rebinds)
+            for _rn in _mod_rebinds:
+                rel_field_cands.setdefault(_rn, set()).add(None)
 
     return {
         "fn_cands": fn_cands,
@@ -432,6 +883,7 @@ def _collect_raw_scope_bindings(
         "drf_ser_bases": drf_ser_bases,
         "ext_drf_ser_cands": ext_drf_ser_cands,
         "has_drf": has_drf,
+        "rel_field_cands": rel_field_cands,
         "assigned_non_imports": assigned_non_imports - imported_local_names,
         "unresolved_from_init": unresolved_from_init,
     }
@@ -476,6 +928,17 @@ def _finalize_scope_bindings(raw):
         elif len(cands) > 1 and "django.contrib.auth.get_user_model" in real:
             ambiguous.add(name)
 
+    django_rel_fields = {}
+    for name, cands in raw.get("rel_field_cands", {}).items():
+        real = {c for c in cands if c is not None}
+        if (
+            len(cands) == 1
+            and len(real) == 1
+            and name not in ambiguous
+            and name not in raw["assigned_non_imports"]
+        ):
+            django_rel_fields[name] = next(iter(real))
+
     return ScopeBindings(
         function_aliases=fn_aliases,
         class_aliases=cls_aliases,
@@ -492,6 +955,7 @@ def _finalize_scope_bindings(raw):
         drf_serializer_bases=frozenset(raw["drf_ser_bases"]),
         external_drf_serializers=frozenset(raw["ext_drf_ser_cands"]),
         has_drf_import=bool(raw["has_drf"]),
+        django_relation_fields=django_rel_fields,
     )
 
 
@@ -859,6 +1323,15 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
         file_name: dict(module_bindings_by_file[file_name].external_models)
         for file_name, _tree in parsed_files
     }
+    relations, ambiguous_relations = _index_django_relations(
+        parsed_files=parsed_files,
+        module_bindings_by_file=module_bindings_by_file,
+        classes_by_file=classes_by_file,
+        custom_user_models=custom_user_models,
+        model_symbols=model_symbols,
+        active_user_symbol=active_user_symbol,
+        active_user_certain=active_user_certain,
+    )
     return DjangoModelIndex(
         model_symbols=model_symbols,
         external_models_by_file=ext_models_by_file,
@@ -868,6 +1341,8 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
         file_drf_context=file_drf_context,
         active_user_model_symbol=active_user_symbol,
         active_user_model_certain=active_user_certain,
+        relations=relations,
+        ambiguous_relations=ambiguous_relations,
     )
 
 
@@ -1236,6 +1711,84 @@ def classify_orm_call(
             uncertainty_note=qs_uncertainty,
         )
 
+    # Case 2b: Chained operations on a Django relation manager attribute (`project.versions.filter(...)`)
+    if (
+        isinstance(cur, ast.Attribute)
+        and cur.attr != "objects"
+        and last_op in _ORM_ALL_MANAGER_METHODS
+    ):
+        rel_res = _resolve_orm_expr_target(
+            cur,
+            bindings=bindings,
+            classes_by_file=classes_by_file,
+            orm_index=orm_index,
+            local_orm_instances=local_orm_instances,
+            local_querysets=local_querysets,
+            local_active_user_models=local_active_user_models,
+            current_class_ref=current_class_ref,
+            receiver_name=receiver_name,
+            shadowed=shadowed,
+            file_name=file_name,
+            fn_label=fn_label,
+        )
+        if rel_res is not None:
+            if rel_res.status == "ambiguous":
+                cur_desc = _dotted_name(cur) or "<expr>"
+                return OrmCallClassification(
+                    kind="uncertain",
+                    orm_symbol=None,
+                    mode="WRITE" if any(op in _ORM_WRITE_METHODS for op in chain_ops) else "READ",
+                    operation=last_op,
+                    description=f"{cur_desc}.{'.'.join(chain_ops)}()",
+                    reason=(
+                        f"{file_name}:{fn_label}:{call_node.lineno}: ORM .{last_op}() on "
+                        f"'{cur_desc}' references an ambiguous Django relation and cannot be mapped statically."
+                    ),
+                )
+            if rel_res.kind == "queryset" and rel_res.orm_symbol:
+                orm_symbol = rel_res.orm_symbol
+                consumed_calls = frozenset(id(c) for c in chain_calls[:-1]) | rel_res.consumed_call_ids
+                consumed_attrs = rel_res.consumed_attr_ids
+                is_write = any(op in _ORM_WRITE_METHODS for op in chain_ops)
+                mode = "WRITE" if is_write else "READ"
+                op_name = (
+                    last_op
+                    if last_op in _ORM_WRITE_METHODS
+                    else next((op for op in reversed(chain_ops) if op in _ORM_WRITE_METHODS), last_op)
+                )
+                ret_inst_sym = orm_symbol if last_op in _ORM_INSTANCE_METHODS else None
+                ret_inst_cls = rel_res.class_ref if last_op in _ORM_INSTANCE_METHODS else None
+                ret_tuple_sym = orm_symbol if last_op in _ORM_TUPLE_RETURN_WRITES else None
+                ret_qs_sym = (
+                    orm_symbol if (not is_write and last_op in _ORM_QUERYSET_CHAIN_METHODS) else None
+                )
+                qs_uncertainty = rel_res.uncertainty_note
+                if (
+                    qs_uncertainty is None
+                    and orm_symbol == orm_index.active_user_model_symbol
+                    and not orm_index.active_user_model_certain
+                ):
+                    qs_uncertainty = (
+                        f"{file_name}:{fn_label}:{call_node.lineno}: ORM QuerySet .{last_op}() via "
+                        f"get_user_model() depends on runtime AUTH_USER_MODEL; concrete user model "
+                        f"identity cannot be established statically."
+                    )
+                cur_desc = _dotted_name(cur) or "<expr>"
+                return OrmCallClassification(
+                    kind="resolved",
+                    orm_symbol=orm_symbol,
+                    mode=mode,
+                    operation=op_name,
+                    description=f"{cur_desc}.{'.'.join(chain_ops)}()",
+                    consumed_call_ids=consumed_calls,
+                    consumed_attr_ids=consumed_attrs,
+                    returns_instance_symbol=ret_inst_sym,
+                    returns_instance_class=ret_inst_cls,
+                    returns_tuple_symbol=ret_tuple_sym,
+                    returns_queryset_symbol=ret_qs_sym,
+                    uncertainty_note=qs_uncertainty,
+                )
+
     # Case 3: Direct instance `instance.save()` / `instance.delete()` (single call, not chained `.objects`)
     if len(chain_calls) == 1 and last_op in {"save", "delete"}:
         recv = call_node.func.value
@@ -1285,6 +1838,63 @@ def classify_orm_call(
             and recv.id in local_drf_serializers
         ):
             return None
+
+        # 3b-rel. Statically resolved Django relation instance (`user.profile.save()`, `version.project.delete()`)
+        if isinstance(recv, ast.Attribute):
+            rel_res = _resolve_orm_expr_target(
+                recv,
+                bindings=bindings,
+                classes_by_file=classes_by_file,
+                orm_index=orm_index,
+                local_orm_instances=local_orm_instances,
+                local_querysets=local_querysets,
+                local_active_user_models=local_active_user_models,
+                current_class_ref=current_class_ref,
+                receiver_name=receiver_name,
+                shadowed=shadowed,
+                file_name=file_name,
+                fn_label=fn_label,
+            )
+            if rel_res is not None:
+                if rel_res.status == "ambiguous":
+                    recv_desc = _dotted_name(recv) or "<expr>"
+                    reason = (
+                        f"{file_name}:{fn_label}:{call_node.lineno}: ORM .{last_op}() on "
+                        f"'{recv_desc}' references an ambiguous Django relation and cannot be mapped statically."
+                    )
+                    return OrmCallClassification(
+                        kind="uncertain",
+                        orm_symbol=None,
+                        mode="WRITE",
+                        operation=last_op,
+                        description=f"{recv_desc}.{last_op}()",
+                        reason=reason,
+                    )
+                if rel_res.kind == "queryset":
+                    return None
+                if rel_res.kind == "instance" and rel_res.orm_symbol:
+                    inst_uncertainty = rel_res.uncertainty_note
+                    if (
+                        inst_uncertainty is None
+                        and rel_res.orm_symbol == orm_index.active_user_model_symbol
+                        and not orm_index.active_user_model_certain
+                    ):
+                        inst_uncertainty = (
+                            f"{file_name}:{fn_label}:{call_node.lineno}: ORM .{last_op}() via "
+                            f"get_user_model() depends on runtime AUTH_USER_MODEL; concrete user model "
+                            f"identity cannot be established statically."
+                        )
+                    recv_desc = _dotted_name(recv) or "<expr>"
+                    return OrmCallClassification(
+                        kind="resolved",
+                        orm_symbol=rel_res.orm_symbol,
+                        mode="WRITE",
+                        operation=last_op,
+                        description=f"{recv_desc}.{last_op}()",
+                        consumed_call_ids=rel_res.consumed_call_ids,
+                        consumed_attr_ids=rel_res.consumed_attr_ids,
+                        uncertainty_note=inst_uncertainty,
+                    )
 
         # 3c. Conservative uncertain ORM model identity detection (`obj.save()` / `obj.delete()` with 0 positional args)
         if call_node.args:
@@ -1494,7 +2104,7 @@ def _eval_single_hop_orm_value(
         if expr.id in env:
             return set(env[expr.id])
         return {"UNKNOWN"}
-    if isinstance(expr, ast.Call):
+    if isinstance(expr, (ast.Call, ast.Attribute)):
         inst_map = {}
         qs_map = {}
         for var_name, candidates in env.items():
@@ -1505,6 +2115,31 @@ def _eval_single_hop_orm_value(
                         inst_map[var_name] = only.orm_symbol
                     elif only.kind == "queryset":
                         qs_map[var_name] = only.orm_symbol
+        if isinstance(expr, ast.Attribute):
+            rel_res = _resolve_orm_expr_target(
+                expr,
+                bindings=scoped,
+                classes_by_file=classes_by_file,
+                orm_index=orm_index,
+                local_orm_instances=inst_map,
+                local_querysets=qs_map,
+                local_active_user_models=local_gum,
+                current_class_ref=current_class_ref,
+                receiver_name=receiver_name,
+                shadowed=shadowed,
+                file_name=file_name,
+                fn_label=fn_label,
+            )
+            if rel_res is not None and rel_res.status == "resolved" and rel_res.orm_symbol and rel_res.kind:
+                return {
+                    OrmReturnSlot(
+                        orm_symbol=rel_res.orm_symbol,
+                        kind=rel_res.kind,
+                        class_ref=rel_res.class_ref,
+                        uncertainty_note=rel_res.uncertainty_note,
+                    )
+                }
+            return {"UNKNOWN"}
         orm_res = classify_orm_call(
             expr,
             bindings=scoped,
@@ -3099,6 +3734,34 @@ class _NameUseCollector(ast.NodeVisitor):
             self._consumed_orm_attrs.update(orm_res.consumed_attr_ids)
         return orm_res
 
+    def _resolve_relation_attr(self, attr_node):
+        if not isinstance(attr_node, ast.Attribute):
+            return None
+        current_class_ref = (
+            (self.file_name, self.current_class)
+            if (self.current_class and self.file_name)
+            else None
+        )
+        rel_res = _resolve_orm_expr_target(
+            attr_node,
+            bindings=self.bindings,
+            classes_by_file=self.classes_by_file,
+            orm_index=self.orm_index,
+            local_orm_instances=self.local_orm_instances,
+            local_querysets=self.local_querysets,
+            local_active_user_models=self.local_active_user_models,
+            current_class_ref=current_class_ref,
+            receiver_name=self.receiver_name,
+            shadowed=self._shadowed_params,
+            file_name=self.file_name,
+            fn_label=self.fn_label,
+        )
+        if rel_res is not None and rel_res.status == "resolved":
+            self._consumed_orm_calls.update(rel_res.consumed_call_ids)
+            self._consumed_orm_attrs.update(rel_res.consumed_attr_ids)
+            return rel_res
+        return None
+
     def visit_Call(self, node):
         self._call_func_ids.add(id(node.func))
         orm_res = self._classify_orm(node)
@@ -3166,6 +3829,11 @@ class _NameUseCollector(ast.NodeVisitor):
                 if orm_res is None and isinstance(node.value, ast.Call)
                 else None
             )
+            rel_assign_res = (
+                self._resolve_relation_attr(node.value)
+                if orm_res is None and prev_ret_summary is None and isinstance(node.value, ast.Attribute)
+                else None
+            )
             self.local_instance_types.pop(target_name, None)
             self.local_orm_instances.pop(target_name, None)
             self.local_querysets.pop(target_name, None)
@@ -3194,6 +3862,9 @@ class _NameUseCollector(ast.NodeVisitor):
                     prev_ret_summary is not None and prev_ret_summary.direct is not None
                 )
                 or (
+                    rel_assign_res is not None and rel_assign_res.orm_symbol
+                )
+                or (
                     isinstance(node.value, ast.Call)
                     and (
                         self._infer_call_class_ref(node.value.func) in self.orm_index.model_symbols
@@ -3214,6 +3885,13 @@ class _NameUseCollector(ast.NodeVisitor):
                     self.local_querysets[target_name] = orm_res.returns_queryset_symbol
             elif prev_ret_summary is not None and prev_ret_summary.direct is not None and not is_gum:
                 self._apply_return_slot(target_name, prev_ret_summary.direct)
+            elif rel_assign_res is not None and rel_assign_res.orm_symbol:
+                if rel_assign_res.kind == "instance":
+                    self.local_orm_instances[target_name] = rel_assign_res.orm_symbol
+                    if rel_assign_res.class_ref is not None:
+                        self.local_instance_types[target_name] = rel_assign_res.class_ref
+                elif rel_assign_res.kind == "queryset":
+                    self.local_querysets[target_name] = rel_assign_res.orm_symbol
             elif isinstance(node.value, ast.Call):
                 cls_ref = self._infer_call_class_ref(node.value.func)
                 if cls_ref:
@@ -3282,6 +3960,11 @@ class _NameUseCollector(ast.NodeVisitor):
                 if orm_res is None and isinstance(node.value, ast.Call)
                 else None
             )
+            ann_rel_res = (
+                self._resolve_relation_attr(node.value)
+                if orm_res is None and ann_ret_summary is None and isinstance(node.value, ast.Attribute)
+                else None
+            )
             self.local_instance_types.pop(target_name, None)
             self.local_orm_instances.pop(target_name, None)
             self.local_querysets.pop(target_name, None)
@@ -3311,6 +3994,7 @@ class _NameUseCollector(ast.NodeVisitor):
                     )
                 )
                 or (ann_ret_summary is not None and ann_ret_summary.direct is not None)
+                or (ann_rel_res is not None and ann_rel_res.orm_symbol)
             ):
                 self.local_drf_serializers.discard(target_name)
             orm_sym, ann_cls_ref = _resolve_orm_model_expr(
@@ -3329,6 +4013,13 @@ class _NameUseCollector(ast.NodeVisitor):
                     self.local_querysets[target_name] = orm_res.returns_queryset_symbol
             elif ann_ret_summary is not None and ann_ret_summary.direct is not None and not is_gum:
                 self._apply_return_slot(target_name, ann_ret_summary.direct)
+            elif ann_rel_res is not None and ann_rel_res.orm_symbol:
+                if ann_rel_res.kind == "instance":
+                    self.local_orm_instances[target_name] = ann_rel_res.orm_symbol
+                    if ann_rel_res.class_ref is not None:
+                        self.local_instance_types[target_name] = ann_rel_res.class_ref
+                elif ann_rel_res.kind == "queryset":
+                    self.local_querysets[target_name] = ann_rel_res.orm_symbol
             elif isinstance(node.value, ast.Call):
                 cls_ref = self._infer_call_class_ref(node.value.func) or ann_cls_ref
                 if cls_ref:

@@ -1106,6 +1106,145 @@ def check_single_hop_orm_return_propagation():
     return True
 
 
+def check_django_reverse_relation_risks():
+    """Verify conservative Django reverse relations in risk pairs, multi-flag explanations, and negative bounds."""
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.contrib.auth import get_user_model\n"
+            "from django.conf import settings\n"
+            "from django.db import models\n\n"
+            "class Project(models.Model):\n"
+            "    def get_latest_version(self):\n"
+            "        return self.versions.filter(active=True).first()\n\n"
+            "class Version(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='versions')\n\n"
+            "class Task(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE)\n\n"
+            "class Account(models.Model):\n"
+            "    project = models.OneToOneField(Project, on_delete=models.CASCADE, related_name='account')\n\n"
+            "class Tag(models.Model):\n"
+            "    pass\n\n"
+            "class Tagging(models.Model):\n"
+            "    tags = models.ManyToManyField(Tag, related_name='taggings')\n\n"
+            "class Profile(models.Model):\n"
+            "    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)\n\n"
+            "class Note(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='entries')\n\n"
+            "class Memo(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='entries')\n\n"
+            "class AuditLog(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='+')\n",
+            encoding="utf-8",
+        )
+        (src / "tasks.py").write_text(
+            "from celery import shared_task\n"
+            "from waffle import switch_is_active\n"
+            "from models import Project\n\n"
+            "@shared_task\n"
+            "def purge_project_tasks():\n"
+            "    if switch_is_active('REL_ASYNC_PURGE'):\n"
+            "        p = Project.objects.get(id=1)\n"
+            "        p.task_set.all().delete()\n",
+            encoding="utf-8",
+        )
+        (src / "views.py").write_text(
+            "from waffle import switch_is_active\n"
+            "from django.contrib.auth import get_user_model\n"
+            "from models import Project, Version, Task, Account, Profile, Note, Tag, Tagging\n"
+            "from tasks import purge_project_tasks\n\n"
+            "class CustomObj:\n"
+            "    pass\n\n"
+            "def flow_version(p_id):\n"
+            "    p = Project.objects.get(id=p_id)\n"
+            "    if switch_is_active('REL_VER_READ'):\n"
+            "        v = p.versions.filter(active=True).first()\n"
+            "    if switch_is_active('REL_VER_READ_2'):\n"
+            "        v2 = p.versions.all().count()\n"
+            "    if switch_is_active('REL_VER_WRITE'):\n"
+            "        latest = p.get_latest_version()\n"
+            "        latest.save()\n\n"
+            "def flow_m2m():\n"
+            "    tag = Tag.objects.first()\n"
+            "    if switch_is_active('REL_M2M_READ'):\n"
+            "        tag.taggings.filter(id=1).first()\n"
+            "    if switch_is_active('REL_M2M_DEL'):\n"
+            "        Tagging.objects.filter(id=1).delete()\n\n"
+            "def flow_account(p_id):\n"
+            "    p = Project.objects.get(id=p_id)\n"
+            "    if switch_is_active('REL_O2O_SAVE'):\n"
+            "        p.account.save()\n"
+            "    if switch_is_active('REL_O2O_DEL'):\n"
+            "        Account.objects.filter(project_id=p_id).delete()\n\n"
+            "def flow_user_profile():\n"
+            "    User = get_user_model()\n"
+            "    user = User.objects.get(id=1)\n"
+            "    if switch_is_active('REL_USER_PROF_SAVE'):\n"
+            "        user.profile.save()\n"
+            "    if switch_is_active('REL_USER_PROF_DEL'):\n"
+            "        Profile.objects.filter(id=1).delete()\n\n"
+            "def flow_task_trigger():\n"
+            "    if switch_is_active('REL_TASK_TRIGGER'):\n"
+            "        purge_project_tasks.delay()\n"
+            "    if switch_is_active('REL_TASK_DIRECT'):\n"
+            "        Task.objects.filter(id=1).update(done=True)\n\n"
+            "def flow_negative(p_id):\n"
+            "    p = Project.objects.get(id=p_id)\n"
+            "    if switch_is_active('NEG_AMBIG'):\n"
+            "        p.entries.delete()\n"
+            "    if switch_is_active('NEG_NOTE_R'):\n"
+            "        Note.objects.filter(id=1)\n"
+            "    if switch_is_active('NEG_UNREL'):\n"
+            "        obj = CustomObj()\n"
+            "        obj.versions.filter(active=True)\n"
+            "        obj.profile.save()\n",
+            encoding="utf-8",
+        )
+
+        rep = detect_risks(src)
+
+        p_ver = _find_pair(rep, "REL_VER_READ", "REL_VER_WRITE")
+        assert p_ver is not None and "orm:Version" in p_ver.shared_symbols, p_ver
+        assert p_ver.risk_level != "HIGH", p_ver
+        ver_patterns = {ev.details.get("access_pattern") for ev in p_ver.evidence if ev.signal_type == "SHARED_STATE"}
+        assert "ORM_WRITE_READ" in ver_patterns, p_ver.evidence
+        assert not ((p_ver.multi_flag_context or {}).get("uncertain_conditions")), p_ver.multi_flag_context
+
+        p_ver_rr = _find_pair(rep, "REL_VER_READ", "REL_VER_READ_2")
+        assert p_ver_rr is not None and p_ver_rr.risk_level == "LOW" and p_ver_rr.shared_symbols == [], p_ver_rr
+
+        p_m2m = _find_pair(rep, "REL_M2M_DEL", "REL_M2M_READ")
+        assert p_m2m is not None and "orm:Tagging" in p_m2m.shared_symbols, p_m2m
+        assert {ev.details.get("access_pattern") for ev in p_m2m.evidence if ev.signal_type == "SHARED_STATE"} == {"ORM_WRITE_READ"}
+
+        p_o2o = _find_pair(rep, "REL_O2O_DEL", "REL_O2O_SAVE")
+        assert p_o2o is not None and "orm:Account" in p_o2o.shared_symbols, p_o2o
+        assert p_o2o.risk_level != "HIGH", p_o2o
+        assert {ev.details.get("access_pattern") for ev in p_o2o.evidence if ev.signal_type == "SHARED_STATE"} == {"ORM_WRITE_WRITE"}
+        assert not ((p_o2o.multi_flag_context or {}).get("uncertain_conditions")), p_o2o.multi_flag_context
+
+        p_prof = _find_pair(rep, "REL_USER_PROF_DEL", "REL_USER_PROF_SAVE")
+        assert p_prof is not None and "orm:Profile" in p_prof.shared_symbols, p_prof
+        assert {ev.details.get("access_pattern") for ev in p_prof.evidence if ev.signal_type == "SHARED_STATE"} == {"ORM_WRITE_WRITE"}
+
+        p_async = _find_pair(rep, "REL_ASYNC_PURGE", "REL_TASK_TRIGGER")
+        assert p_async is not None and p_async.risk_level == "LOW", p_async
+        assert any((ev.details or {}).get("async_dispatch") is True for ev in p_async.evidence), p_async
+
+        p_amb = _find_pair(rep, "NEG_AMBIG", "NEG_NOTE_R")
+        assert p_amb is not None and p_amb.shared_symbols == [], p_amb
+        assert any(
+            "ambiguous Django relation" in msg and "entries" in msg
+            for msg in ((p_amb.multi_flag_context or {}).get("uncertain_conditions") or [])
+        ), p_amb.multi_flag_context
+
+        p_unrel = _find_pair(rep, "NEG_UNREL", "REL_VER_WRITE")
+        assert p_unrel is not None and "orm:Version" not in p_unrel.shared_symbols, p_unrel
+
+    print("Django reverse-relation risk & negative regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
@@ -1115,6 +1254,7 @@ def main():
     orm_ok = check_orm_and_cross_module_risks()
     precision_ok = check_orm_precision_and_hardening()
     ret_prop_ok = check_single_hop_orm_return_propagation()
+    rev_rel_ok = check_django_reverse_relation_risks()
     if (
         sample_ok
         and synthetic_ok
@@ -1124,6 +1264,7 @@ def main():
         and orm_ok
         and precision_ok
         and ret_prop_ok
+        and rev_rel_ok
     ):
         return 0
     return 1

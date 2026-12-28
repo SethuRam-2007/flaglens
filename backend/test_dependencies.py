@@ -523,6 +523,131 @@ def check_single_hop_orm_return_propagation():
     return True
 
 
+def check_django_reverse_relation_detection():
+    """Verify conservative Django FK/O2O/M2M forward & reverse relations and negative bounds."""
+    from app.dependencies.analyzer import collect_unsupported_constructs
+
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.contrib.auth.models import User\n"
+            "from django.db import models\n\n"
+            "DYN_NAME = 'dyn'\n\n"
+            "class AbstractStamped(models.Model):\n"
+            "    project = models.ForeignKey('Project', on_delete=models.CASCADE, related_name='stamped')\n"
+            "    class Meta:\n"
+            "        abstract = True\n\n"
+            "class Project(models.Model):\n"
+            "    def get_latest_version(self):\n"
+            "        return self.versions.filter(active=True).first()\n\n"
+            "    def touch_latest(self):\n"
+            "        latest = self.get_latest_version()\n"
+            "        latest.save()\n\n"
+            "class Tag(models.Model):\n"
+            "    pass\n\n"
+            "class Version(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='versions')\n"
+            "    tags = models.ManyToManyField(Tag, related_name='versions')\n\n"
+            "class Task(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE)\n\n"
+            "class Account(models.Model):\n"
+            "    project = models.OneToOneField(Project, on_delete=models.CASCADE, related_name='account')\n\n"
+            "class Profile(models.Model):\n"
+            "    user = models.OneToOneField(User, on_delete=models.CASCADE)\n\n"
+            "class Note(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='entries')\n\n"
+            "class Memo(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='entries')\n\n"
+            "class AuditLog(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='+')\n\n"
+            "class DynRel(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name=DYN_NAME)\n\n"
+            "class TplRel(models.Model):\n"
+            "    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='%(class)s_items')\n",
+            encoding="utf-8",
+        )
+        (src / "views.py").write_text(
+            "from django.contrib.auth.models import User\n"
+            "from models import Project, Version, Task, Account, Profile, Tag, Note\n\n"
+            "class ReportHelper:\n"
+            "    pass\n\n"
+            "def clean_relations():\n"
+            "    project = Project.objects.get(id=1)\n"
+            "    ver = project.versions.filter(active=True).first()\n"
+            "    ver.project.save()\n"
+            "    qs = project.versions\n"
+            "    qs.delete()\n"
+            "    project.task_set.filter(done=False).update(done=True)\n"
+            "    project.account.save()\n"
+            "    user = User.objects.get(id=1)\n"
+            "    user.profile.save()\n"
+            "    prof = user.profile\n"
+            "    prof.delete()\n"
+            "    tag = Tag.objects.first()\n"
+            "    tag.versions.all()\n\n"
+            "def other_orm_consumers():\n"
+            "    Task.objects.filter(done=True)\n"
+            "    Account.objects.filter(id=1)\n"
+            "    Profile.objects.filter(id=1)\n\n"
+            "def ambiguous_relation():\n"
+            "    project = Project.objects.get(id=1)\n"
+            "    project.entries.delete()\n\n"
+            "def unrelated_and_disabled():\n"
+            "    report = ReportHelper()\n"
+            "    report.versions.filter(active=True)\n"
+            "    report.profile.save()\n"
+            "    project = Project.objects.get(id=1)\n"
+            "    project.auditlog_set.delete()\n"
+            "    project.versions.save()\n"
+            "    User.profile.save()\n",
+            encoding="utf-8",
+        )
+
+        graph = build_graph(src)
+
+        ver_fns = _shared_functions(graph, "orm:Version")
+        assert ver_fns is not None
+        assert ("models.py", "Project.get_latest_version") in ver_fns
+        assert ("models.py", "Project.touch_latest") in ver_fns
+        assert ("views.py", "clean_relations") in ver_fns
+        assert ("views.py", "unrelated_and_disabled") not in ver_fns
+
+        proj_fns = _shared_functions(graph, "orm:Project")
+        assert proj_fns is not None and ("views.py", "clean_relations") in proj_fns
+
+        task_fns = _shared_functions(graph, "orm:Task")
+        assert task_fns is not None and ("views.py", "clean_relations") in task_fns
+        assert ("views.py", "unrelated_and_disabled") not in task_fns
+
+        acct_fns = _shared_functions(graph, "orm:Account")
+        assert acct_fns is not None and ("views.py", "clean_relations") in acct_fns
+
+        prof_fns = _shared_functions(graph, "orm:Profile")
+        assert prof_fns is not None and ("views.py", "clean_relations") in prof_fns
+        assert ("views.py", "unrelated_and_disabled") not in prof_fns
+
+        # Negative bounds: no false ORM symbols for ambiguous/disabled/abstract/dynamic relations
+        assert _shared_functions(graph, "orm:Note") is None
+        assert _shared_functions(graph, "orm:Memo") is None
+        assert _shared_functions(graph, "orm:AuditLog") is None
+        assert _shared_functions(graph, "orm:AbstractStamped") is None
+        assert _shared_functions(graph, "orm:DynRel") is None
+        assert _shared_functions(graph, "orm:TplRel") is None
+
+        unsupported = collect_unsupported_constructs(src)
+        assert not any(
+            ("clean_relations" in msg or "touch_latest" in msg) and "uncertain model identity" in msg
+            for msg in unsupported
+        ), unsupported
+        assert any(
+            "ambiguous_relation" in msg and "entries" in msg
+            for msg in unsupported
+        ), unsupported
+
+    print("Django FK/O2O/M2M reverse-relation detection & negative bounds: PASSED.")
+    return True
+
+
 def main():
     if (
         check_sample_app()
@@ -530,6 +655,7 @@ def main():
         and check_cross_module_and_orm_graph_resolution()
         and check_orm_precision_drf_and_get_user_model()
         and check_single_hop_orm_return_propagation()
+        and check_django_reverse_relation_detection()
     ):
         return 0
     return 1
