@@ -1382,12 +1382,351 @@ def check_django_reverse_relation_risks():
     return True
 
 
+def check_sequential_early_exit_and_caller_guarded_reasoning():
+    """Verify sequential early-return/raise precedence and caller-guarded helper reasoning."""
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "helpers.py").write_text(
+            "from django.db import models\n"
+            "from celery import shared_task\n\n"
+            "def is_enabled(name):\n"
+            "    return False\n\n"
+            "class Account(models.Model):\n"
+            "    pass\n\n"
+            "def helper_write_mode(ctx):\n"
+            "    ctx['mode'] = 'guarded_write'\n\n"
+            "def shared_order_helper(order):\n"
+            "    order['shared_tag'] = 'tagged'\n\n"
+            "def delete_account_helper(acc: Account):\n"
+            "    acc.delete()\n\n"
+            "def helper_check_exc(ctx):\n"
+            "    if not ctx.get('mode'):\n"
+            "        raise RuntimeError('mode missing in helper')\n\n"
+            "@shared_task\n"
+            "def async_helper_task(ctx):\n"
+            "    ctx['async_key'] = 'from_task'\n\n"
+            "def get_dynamic_cb():\n"
+            "    return shared_order_helper\n",
+            encoding="utf-8",
+        )
+        (src / "flows.py").write_text(
+            "from helpers import (\n"
+            "    Account,\n"
+            "    is_enabled,\n"
+            "    helper_write_mode,\n"
+            "    shared_order_helper,\n"
+            "    delete_account_helper,\n"
+            "    helper_check_exc,\n"
+            "    async_helper_task,\n"
+            "    get_dynamic_cb,\n"
+            ")\n\n"
+            "def flow_early_return_skip():\n"
+            "    if is_enabled('SKIP_SYNC'):\n"
+            "        return None\n"
+            "    if is_enabled('NEW_PIPELINE'):\n"
+            "        return 'isolated'\n\n"
+            "def flow_early_raise_suppress(ctx):\n"
+            "    if is_enabled('BLOCK_UNVERIFIED'):\n"
+            "        raise PermissionError('blocked')\n"
+            "    if is_enabled('ENFORCE_AUDIT'):\n"
+            "        ctx['audit'] = True\n\n"
+            "def flow_nested_and_polarity(ctx):\n"
+            "    if is_enabled('OUTER_GATE'):\n"
+            "        if is_enabled('INNER_SKIP'):\n"
+            "            return\n"
+            "        if is_enabled('INNER_LATER'):\n"
+            "            ctx['inner'] = True\n"
+            "    if is_enabled('AFTER_OUTER'):\n"
+            "        ctx['outer_after'] = True\n\n"
+            "def flow_neg_enable_gate(ctx):\n"
+            "    if not is_enabled('ENABLE_STAGE'):\n"
+            "        return\n"
+            "    if is_enabled('STAGE_WORKER'):\n"
+            "        ctx['stage'] = 1\n\n"
+            "def flow_non_terminating(ctx):\n"
+            "    if is_enabled('NON_TERM_A'):\n"
+            "        ctx['nt_a'] = 1\n"
+            "    if is_enabled('NON_TERM_B'):\n"
+            "        ctx['nt_b'] = 2\n\n"
+            "def indep_early():\n"
+            "    if is_enabled('INDEP_EARLY_A'):\n"
+            "        return\n\n"
+            "def indep_later():\n"
+            "    if is_enabled('INDEP_LATER_B'):\n"
+            "        return\n\n"
+            "def caller_guarded_cross_mod(ctx, order, acc: Account):\n"
+            "    if is_enabled('CALLER_GUARD_A'):\n"
+            "        helper_write_mode(ctx)\n"
+            "        shared_order_helper(order)\n"
+            "        delete_account_helper(acc)\n"
+            "    if is_enabled('CALLER_READ_B'):\n"
+            "        _m = ctx.get('mode')\n"
+            "        _t = order.get('shared_tag')\n"
+            "        delete_account_helper(acc)\n\n"
+            "def caller_unguarded_pair(ctx, order):\n"
+            "    shared_order_helper(order)\n"
+            "    if is_enabled('UNGUARDED_B'):\n"
+            "        ctx['b_only'] = 1\n"
+            "    if is_enabled('UNGUARDED_C'):\n"
+            "        ctx['c_only'] = 2\n\n"
+            "def caller_dynamic(ctx):\n"
+            "    if is_enabled('DYN_CALLER'):\n"
+            "        cb = get_dynamic_cb()\n"
+            "        cb(ctx)\n"
+            "    if is_enabled('DYN_OTHER'):\n"
+            "        return ctx.get('shared_tag')\n\n"
+            "def caller_async_excl(ctx):\n"
+            "    if is_enabled('ASYNC_TRIG'):\n"
+            "        async_helper_task.delay(ctx)\n"
+            "    if is_enabled('ASYNC_OTHER'):\n"
+            "        return ctx.get('async_key')\n\n"
+            "def multi_weak_writer(d):\n"
+            "    d['k1'] = 'v1'\n"
+            "    d['k2'] = 'v2'\n"
+            "    d['k3'] = 'v3'\n"
+            "    d['k4'] = 'v4'\n\n"
+            "def multi_weak_reader(d):\n"
+            "    return (d.get('k1'), d.get('k2'), d.get('k3'), d.get('k4'))\n\n"
+            "def weak_orch(d):\n"
+            "    if is_enabled('WEAK_SRC'):\n"
+            "        multi_weak_writer(d)\n"
+            "    if is_enabled('WEAK_DST'):\n"
+            "        pass\n"
+            "    multi_weak_reader(d)\n",
+            encoding="utf-8",
+        )
+
+        rep = detect_risks(src)
+
+        # 1. Early return suppressing later flag (`SKIP_SYNC` -> `NEW_PIPELINE`) stays LOW (uncertain_precedence, not false HIGH)
+        p_skip = _find_pair(rep, "NEW_PIPELINE", "SKIP_SYNC")
+        assert p_skip is not None and p_skip.risk_level == "LOW", p_skip
+        prec_skip = [ev for ev in p_skip.evidence if ev.signal_type == "CONDITIONAL_PRECEDENCE"]
+        assert len(prec_skip) == 1, p_skip.evidence
+        assert prec_skip[0].details.get("precedence_kind") == "early_return", prec_skip[0].details
+        assert prec_skip[0].details.get("earlier_flag") == "SKIP_SYNC"
+        assert prec_skip[0].details.get("later_flag") == "NEW_PIPELINE"
+
+        # 2. Early raise suppressing enforcement flag (`BLOCK_UNVERIFIED` -> `ENFORCE_AUDIT`) -> early_raise, MEDIUM (not HIGH)
+        p_raise = _find_pair(rep, "BLOCK_UNVERIFIED", "ENFORCE_AUDIT")
+        assert p_raise is not None and p_raise.risk_level == "MEDIUM", p_raise
+        prec_raise = [ev for ev in p_raise.evidence if ev.signal_type == "CONDITIONAL_PRECEDENCE"]
+        assert len(prec_raise) == 1 and prec_raise[0].details.get("precedence_kind") == "early_raise"
+
+        # 3. Nested early return stays scoped to outer block (suppresses `INNER_LATER`, NOT `AFTER_OUTER`)
+        p_nested_in = _find_pair(rep, "INNER_LATER", "INNER_SKIP")
+        assert p_nested_in is not None and p_nested_in.risk_level == "LOW", p_nested_in
+        prec_in = [ev for ev in p_nested_in.evidence if ev.signal_type == "CONDITIONAL_PRECEDENCE"]
+        assert len(prec_in) == 1 and prec_in[0].details.get("outer_guards") == {"OUTER_GATE": True}, prec_in[0].details
+
+        p_nested_out = _find_pair(rep, "AFTER_OUTER", "INNER_SKIP")
+        assert p_nested_out is not None
+        assert not any(ev.signal_type == "CONDITIONAL_PRECEDENCE" for ev in p_nested_out.evidence), p_nested_out.evidence
+
+        # Negative enabling guard (`if not ENABLE_STAGE: return`) preserves polarity (no false suppression!)
+        p_neg_gate = _find_pair(rep, "ENABLE_STAGE", "STAGE_WORKER")
+        assert p_neg_gate is not None
+        assert not any(ev.signal_type == "CONDITIONAL_PRECEDENCE" for ev in p_neg_gate.evidence), p_neg_gate.evidence
+
+        # 4. Non-terminating branch emits no early-exit CONDITIONAL_PRECEDENCE
+        p_nt = _find_pair(rep, "NON_TERM_A", "NON_TERM_B")
+        assert p_nt is not None
+        assert not any(ev.signal_type == "CONDITIONAL_PRECEDENCE" for ev in p_nt.evidence), p_nt.evidence
+
+        # 5. Two flags in independent functions have 0 score and no evidence
+        p_ind = _find_pair(rep, "INDEP_EARLY_A", "INDEP_LATER_B")
+        assert p_ind is not None and p_ind.risk_score == 0 and p_ind.evidence == [], p_ind
+
+        # 6 & 8. Cross-module caller-guarded helper write + ORM dual-caller deletion (no false HIGH on ORM)
+        p_guard = _find_pair(rep, "CALLER_GUARD_A", "CALLER_READ_B")
+        assert p_guard is not None
+        assert "mode" in p_guard.shared_symbols or "shared_tag" in p_guard.shared_symbols or "orm:Account" in p_guard.shared_symbols, p_guard
+        assert any(
+            ev.signal_type == "SHARED_STATE" and ev.details.get("caller_guarded") is True
+            for ev in p_guard.evidence
+        ), p_guard.evidence
+        assert "orm:Account" in p_guard.shared_symbols, p_guard
+
+        # 7. Shared helper guard under CALLER_GUARD_A must NOT leak into UNGUARDED_B + UNGUARDED_C
+        p_unguarded = _find_pair(rep, "UNGUARDED_B", "UNGUARDED_C")
+        assert p_unguarded is not None and p_unguarded.shared_symbols == [], p_unguarded
+
+        # 9. Dynamic / unresolved callback must not infer shared state
+        p_dyn = _find_pair(rep, "DYN_CALLER", "DYN_OTHER")
+        assert p_dyn is not None and p_dyn.shared_symbols == [], p_dyn
+
+        # 10. Celery async dispatch excluded from caller-guarded in-process state propagation
+        p_async = _find_pair(rep, "ASYNC_OTHER", "ASYNC_TRIG")
+        assert p_async is not None and p_async.shared_symbols == [], p_async
+        assert not any((ev.details or {}).get("caller_guarded") for ev in p_async.evidence), p_async
+
+        # 10b. Multiple weak WRITE_READ_UNCONDITIONAL keys without exception/write-write never classify HIGH
+        p_weak = _find_pair(rep, "WEAK_DST", "WEAK_SRC")
+        assert p_weak is not None and p_weak.risk_level != "HIGH", p_weak
+
+    print("sequential early-exit & caller-guarded helper regressions: PASSED.")
+    return True
+
+
+def check_dict_container_identity_and_provenance():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "models.py").write_text(
+            "from django.db import models\n"
+            "\n"
+            "class Account(models.Model):\n"
+            "    active = models.BooleanField(default=True)\n",
+            encoding="utf-8",
+        )
+        (root / "cfg.py").write_text(
+            "SETTINGS = {'mode': 'legacy'}\n",
+            encoding="utf-8",
+        )
+        (root / "alias_writer.py").write_text(
+            "from cfg import SETTINGS as shared_settings\n"
+            "\n"
+            "def apply_alias_setting():\n"
+            "    if is_enabled('ALIAS_WRITE'):\n"
+            "        shared_settings['mode'] = 'v2'\n"
+            "    if is_enabled('ALIAS_LOCAL_SHADOW'):\n"
+            "        local_settings = {'mode': 'local'}\n"
+            "        return local_settings['mode']\n"
+            "    return None\n",
+            encoding="utf-8",
+        )
+        (root / "alias_reader.py").write_text(
+            "import cfg\n"
+            "\n"
+            "def read_alias_setting():\n"
+            "    if is_enabled('ALIAS_READ'):\n"
+            "        if cfg.SETTINGS.get('mode') == 'v2':\n"
+            "            raise RuntimeError('Conflicting alias mode')\n",
+            encoding="utf-8",
+        )
+        (root / "helpers.py").write_text(
+            "from models import Account\n"
+            "\n"
+            "def shared_bot():\n"
+            "    return 'bot'\n"
+            "\n"
+            "def delete_account_pipeline(account: Account):\n"
+            "    account.delete()\n"
+            "\n"
+            "def mutate_shared_dict(ctx):\n"
+            "    ctx['token'] = None\n"
+            "\n"
+            "def read_shared_dict(ctx):\n"
+            "    if not ctx['token']:\n"
+            "        raise RuntimeError('Missing shared token')\n",
+            encoding="utf-8",
+        )
+        (root / "workflows.py").write_text(
+            "from models import Account\n"
+            "from helpers import (\n"
+            "    shared_bot,\n"
+            "    delete_account_pipeline,\n"
+            "    mutate_shared_dict,\n"
+            "    read_shared_dict,\n"
+            ")\n"
+            "\n"
+            "# 1. Same dict object across functions\n"
+            "def shared_orchestrator():\n"
+            "    ctx = {'token': 'init'}\n"
+            "    if is_enabled('SAME_DICT_WRITE'):\n"
+            "        mutate_shared_dict(ctx)\n"
+            "    if is_enabled('SAME_DICT_READ'):\n"
+            "        read_shared_dict(ctx)\n"
+            "\n"
+            "# 2. Different dicts sharing key names across structurally connected paths\n"
+            "def unrelated_classifier(question):\n"
+            "    _bot = shared_bot()\n"
+            "    if is_enabled('DICT_COLLISION_A'):\n"
+            "        payload = {'product': 'firefox', 'action': 'tag'}\n"
+            "        return {'spam_result': payload, 'action': 'keep'}\n"
+            "    return {}\n"
+            "\n"
+            "def unrelated_view(ticket):\n"
+            "    _bot = shared_bot()\n"
+            "    if is_enabled('DICT_COLLISION_B'):\n"
+            "        data = {'product': 'all'}\n"
+            "        return ticket.get('action') or data.get('product')\n"
+            "    return None\n"
+            "\n"
+            "# 3 & 4. Shared ORM model identity under guarded helpers vs unguarded invocation\n"
+            "def cleanup_job(acc_id):\n"
+            "    acc = Account.objects.get(id=acc_id)\n"
+            "    if is_enabled('ORM_GUARD_A'):\n"
+            "        delete_account_pipeline(acc)\n"
+            "\n"
+            "def webhook_job(acc_id):\n"
+            "    acc = Account.objects.get(id=acc_id)\n"
+            "    if is_enabled('ORM_GUARD_B'):\n"
+            "        delete_account_pipeline(acc)\n"
+            "\n"
+            "def unguarded_caller(acc_id):\n"
+            "    acc = Account.objects.get(id=acc_id)\n"
+            "    if is_enabled('ORM_UNGUARDED'):\n"
+            "        return acc\n"
+            "    delete_account_pipeline(acc)\n"
+            "    return acc\n",
+            encoding="utf-8",
+        )
+
+        report = detect_risks(root)
+        risks_path = root / "risks.json"
+        save_risks(report, risks_path)
+        expl_report = generate_explanations(risks_path, project_root=root).to_dict()
+        expl_by_pair = {e["pair_id"]: e for e in expl_report["explanations"]}
+
+        # 1. Same dict object across functions -> HIGH with confirmed shared state
+        p_same = _find_pair(report, "SAME_DICT_WRITE", "SAME_DICT_READ")
+        assert p_same is not None and p_same.risk_level in {"MEDIUM", "HIGH"}, p_same
+        assert "token" in p_same.shared_symbols, p_same
+
+        # 2. Different dicts sharing keys -> LOW, preserves SHARED_FUNCTION, adds low-confidence note
+        p_diff = _find_pair(report, "DICT_COLLISION_A", "DICT_COLLISION_B")
+        assert p_diff is not None and p_diff.risk_level == "LOW", p_diff
+        assert p_diff.shared_symbols == [], p_diff
+        assert any(ev.signal_type == "SHARED_FUNCTION" for ev in p_diff.evidence), p_diff
+        assert not any(ev.signal_type == "SHARED_STATE" for ev in p_diff.evidence), p_diff
+        notes = (p_diff.multi_flag_context or {}).get("uncertain_conditions") or []
+        assert any("container identity" in n and "product" in n for n in notes), p_diff.multi_flag_context
+        diff_expl = expl_by_pair[p_diff.pair_id]["explanation"]
+        assert "shared dictionary object" in diff_expl.lower(), diff_expl
+
+        # 3 & 4. Guarded ORM helpers preserve MEDIUM; unguarded caller stays LOW vs ORM_GUARD_A?
+        p_orm = _find_pair(report, "ORM_GUARD_A", "ORM_GUARD_B")
+        assert p_orm is not None and p_orm.risk_level == "MEDIUM", p_orm
+        assert "orm:Account" in p_orm.shared_symbols, p_orm
+
+        p_ung = _find_pair(report, "ORM_GUARD_A", "ORM_UNGUARDED")
+        assert p_ung is not None and p_ung.risk_level == "LOW", p_ung
+        assert not any(
+            (ev.details or {}).get("access_pattern") in {"ORM_WRITE_WRITE", "ORM_WRITE_READ"}
+            for ev in p_ung.evidence
+        ), p_ung.evidence
+
+        # 5. Cross-module module-var dict aliasing connects, shadowed local dict does not
+        p_alias = _find_pair(report, "ALIAS_WRITE", "ALIAS_READ")
+        assert p_alias is not None and p_alias.risk_level in {"MEDIUM", "HIGH"}, p_alias
+        assert "mode" in p_alias.shared_symbols, p_alias
+
+        p_shadow = _find_pair(report, "ALIAS_LOCAL_SHADOW", "ALIAS_READ")
+        assert p_shadow is not None and p_shadow.risk_level == "LOW", p_shadow
+        assert p_shadow.shared_symbols == [], p_shadow
+
+    print("dictionary container identity & provenance regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
     reachability_ok = check_reachability_optimization_regressions()
     celery_ok = check_celery_async_semantics_and_negative_cases()
     celery_hardening_ok = check_celery_async_reachability_hardening()
+    ctrl_caller_ok = check_sequential_early_exit_and_caller_guarded_reasoning()
+    dict_prov_ok = check_dict_container_identity_and_provenance()
     multi_ok = check_multi_flag_guard_and_explainability()
     orm_ok = check_orm_and_cross_module_risks()
     precision_ok = check_orm_precision_and_hardening()
@@ -1399,6 +1738,8 @@ def main():
         and reachability_ok
         and celery_ok
         and celery_hardening_ok
+        and ctrl_caller_ok
+        and dict_prov_ok
         and multi_ok
         and orm_ok
         and precision_ok

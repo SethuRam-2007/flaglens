@@ -86,6 +86,9 @@ class _SymbolEvent:
     uncertain_conditions: tuple[str, ...] = ()
     orm_operation: str | None = None
     is_orm: bool = False
+    is_dict_key: bool = False
+    container_kind: str = ""
+    container_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,8 @@ class _PrecedenceEvent:
     points: int
     reason: str
     confidence_limitation: str
+    precedence_kind: str = "if_elif"  # "if_elif" | "early_return" | "early_raise"
+    required_outer_flags: tuple[tuple[str, bool], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,6 +140,7 @@ class _CallEvent:
     line_number: int
     callee_id: str
     branch_context: BranchContext = ()
+    arg_containers: tuple[tuple[int | None, str | None, str, str], ...] = ()
 
 
 @dataclass
@@ -149,6 +155,9 @@ class _FunctionFacts:
     precedence_events: list[_PrecedenceEvent] = field(default_factory=list)
     async_call_events: list[_CallEvent] = field(default_factory=list)
     uncertain_orm_events: tuple[str, ...] = ()
+    param_names: tuple[str, ...] = ()
+    kwonly_names: tuple[str, ...] = ()
+    returned_dict_containers: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if self.call_events is None:
@@ -268,7 +277,11 @@ def detect_risks(
         else {}
     )
     shared_var_index = _index_graph_shared_variables(graph)
+    caller_guard_contexts = _compute_caller_guard_contexts(
+        graph, flag_order, flag_direct_fns, flag_reachable_fns, function_facts
+    )
     pos_guard_flag_map, neg_guard_flag_map = _index_symbol_flag_guards(function_facts)
+    dict_container_resolver = _DictContainerResolver(function_facts)
     # Scoped strictly to this read-only graph traversal inside detect_risks.
     descendants_cache: dict[str, frozenset[str]] = {}
 
@@ -297,6 +310,8 @@ def detect_risks(
             or async_dispatch_map.get((flag_b, flag_a)),
             pos_guard_flag_map=pos_guard_flag_map,
             neg_guard_flag_map=neg_guard_flag_map,
+            caller_guard_contexts=caller_guard_contexts,
+            dict_container_resolver=dict_container_resolver,
         )
         interactions.append(interaction)
 
@@ -1005,6 +1020,12 @@ def _analyze_functions(
         if discovery_bundle is not None
         else build_feature_registry(parsed_files)
     )
+    mod_var_aliases_by_file = {
+        file_name: _collect_mod_var_aliases(
+            tree, file_name, known_files, module_names_by_file
+        )
+        for file_name, tree in parsed_files
+    }
     facts: dict[str, _FunctionFacts] = {}
     for file_name, tree in parsed_files:
         aliases = flag_aliases_by_file.get(file_name, {})
@@ -1021,6 +1042,7 @@ def _analyze_functions(
             else collect_file_feature_bindings(file_name, tree, feature_registry)
         )
         module_names = module_names_by_file.get(file_name, set())
+        mod_var_aliases = mod_var_aliases_by_file.get(file_name, {})
         base_bindings = module_bindings_by_file[file_name]
         fn_aliases = base_bindings.function_aliases
         class_aliases = base_bindings.class_aliases
@@ -1086,6 +1108,8 @@ def _analyze_functions(
                 base_bindings=base_bindings,
                 orm_index=orm_index,
                 orm_return_summaries=orm_return_summaries,
+                module_names_by_file=module_names_by_file,
+                mod_var_aliases=mod_var_aliases,
             )
             analyzer.analyze(fn_node)
             facts[fn_id] = analyzer.result()
@@ -1116,10 +1140,59 @@ def _analyze_functions(
                 base_bindings=base_bindings,
                 orm_index=orm_index,
                 orm_return_summaries=orm_return_summaries,
+                module_names_by_file=module_names_by_file,
+                mod_var_aliases=mod_var_aliases,
             )
             mod_analyzer.analyze_statements(tree.body)
             facts[module_fn_id] = mod_analyzer.result()
     return facts
+
+
+def _resolve_import_from_file(
+    current_file: str,
+    module_name: str | None,
+    level: int,
+    known_files: set[str],
+) -> str | None:
+    if level > 0:
+        parts = current_file.split("/")[:-1]
+        if level - 1 > len(parts):
+            return None
+        base_parts = parts[: len(parts) - (level - 1)]
+        if module_name:
+            base_parts = base_parts + module_name.split(".")
+        if not base_parts:
+            return None
+        prefix = "/".join(base_parts)
+    else:
+        if not module_name:
+            return None
+        prefix = module_name.replace(".", "/")
+    for cand in (f"{prefix}.py", f"{prefix}/__init__.py"):
+        if cand in known_files:
+            return cand
+    return None
+
+
+def _collect_mod_var_aliases(
+    tree: ast.Module,
+    file_name: str,
+    known_files: set[str],
+    module_names_by_file: dict[str, set[str]],
+) -> dict[str, tuple[str, str]]:
+    aliases: dict[str, tuple[str, str]] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        owner_file = _resolve_import_from_file(file_name, node.module, node.level, known_files)
+        if owner_file is None:
+            continue
+        owner_names = module_names_by_file.get(owner_file, set())
+        for alias in node.names:
+            if alias.name in owner_names:
+                local_name = alias.asname or alias.name
+                aliases[local_name] = (owner_file, alias.name)
+    return aliases
 
 
 def _module_level_names(tree: ast.Module) -> set[str]:
@@ -1164,6 +1237,8 @@ class _FunctionBodyAnalyzer:
         base_bindings: ScopeBindings | None = None,
         orm_index: DjangoModelIndex | None = None,
         orm_return_summaries: dict[str, FunctionOrmReturnSummary] | None = None,
+        module_names_by_file: dict[str, set[str]] | None = None,
+        mod_var_aliases: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         self.function_id = function_id
         self.file_name = file_name
@@ -1193,6 +1268,8 @@ class _FunctionBodyAnalyzer:
         self.bindings = self.base_bindings
         self.orm_index = orm_index or DjangoModelIndex({}, {}, {}, False)
         self.orm_return_summaries = orm_return_summaries or {}
+        self.module_names_by_file = module_names_by_file or {}
+        self.mod_var_aliases: dict[str, tuple[str, str]] = dict(mod_var_aliases or {})
         self._shadowed_names: set[str] = set()
 
         self.local_symbol_aliases: dict[str, str] = {}
@@ -1201,10 +1278,19 @@ class _FunctionBodyAnalyzer:
         self.local_querysets: dict[str, str] = {}
         self.local_active_user_models: set[str] = set()
         self.local_drf_serializers: set[str] = set()
+        self.local_dict_containers: dict[str, tuple[str, str]] = {}
+        self.returned_dict_containers: list[tuple[str, str]] = []
+        self._dict_literal_overrides: dict[int, tuple[str, str]] = {}
+        self._param_names: tuple[str, ...] = ()
+        self._kwonly_names: tuple[str, ...] = ()
+        self._param_indices: dict[str, tuple[int, str]] = {}
+        self._reassigned_locals: set[str] = set()
         self._processed_orm_calls: set[int] = set()
         self._consumed_orm_attrs: set[int] = set()
         self.uncertain_orm_events: list[str] = []
-        self._pending_local_reads: dict[str, tuple[str, int, BranchContext, BranchContext]] = {}
+        self._pending_local_reads: dict[
+            str, tuple[str, int, BranchContext, BranchContext, bool, str, str]
+        ] = {}
         self._local_read_uses: dict[str, list[tuple[int, BranchContext, BranchContext, bool]]] = {}
         self._processed_elif_ids: set[int] = set()
         self._event_seq: int = 0
@@ -1219,9 +1305,23 @@ class _FunctionBodyAnalyzer:
         self.symbol_events: list[_SymbolEvent] = []
         self.exception_events: list[_ExceptionEvent] = []
         self.precedence_events: list[_PrecedenceEvent] = []
+        self._seen_precedence_keys: set[tuple[str, str, int, int]] = set()
 
     def analyze(self, fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        all_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args) + list(fn_node.args.kwonlyargs)
+        pos_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
+        visible_pos = [
+            arg.arg
+            for idx, arg in enumerate(pos_args)
+            if not (idx == 0 and self.receiver_name and arg.arg == self.receiver_name)
+        ]
+        kwonly_names = [arg.arg for arg in fn_node.args.kwonlyargs]
+        self._param_names = tuple(visible_pos)
+        self._kwonly_names = tuple(kwonly_names)
+        self._param_indices = {name: (idx, name) for idx, name in enumerate(visible_pos)}
+        for name in kwonly_names:
+            self._param_indices.setdefault(name, (-1, name))
+
+        all_args = pos_args + list(fn_node.args.kwonlyargs)
         if fn_node.args.vararg is not None:
             all_args.append(fn_node.args.vararg)
         if fn_node.args.kwarg is not None:
@@ -1241,6 +1341,18 @@ class _FunctionBodyAnalyzer:
         self.class_aliases = dict(scoped.class_aliases)
         self.module_aliases = dict(scoped.module_aliases)
         self._shadowed_names = param_shadow | set(scoped.assigned_non_imports)
+        for node in fn_node.body:
+            if isinstance(node, ast.ImportFrom):
+                owner_file = _resolve_import_from_file(
+                    self.file_name, node.module, node.level, self.known_files
+                )
+                if owner_file is not None:
+                    owner_names = self.module_names_by_file.get(owner_file, set())
+                    for alias in node.names:
+                        if alias.name in owner_names:
+                            local_name = alias.asname or alias.name
+                            if local_name not in param_shadow and local_name not in scoped.assigned_non_imports:
+                                self.mod_var_aliases[local_name] = (owner_file, alias.name)
         self.local_active_user_models = set()
         self.local_drf_serializers = _collect_fn_drf_serializer_vars(
             fn_node,
@@ -1288,6 +1400,9 @@ class _FunctionBodyAnalyzer:
             precedence_events=self.precedence_events,
             async_call_events=self.async_call_events,
             uncertain_orm_events=tuple(dict.fromkeys(self.uncertain_orm_events)),
+            param_names=self._param_names,
+            kwonly_names=self._kwonly_names,
+            returned_dict_containers=tuple(dict.fromkeys(self.returned_dict_containers)),
         )
 
     def _walk_block(
@@ -1302,6 +1417,7 @@ class _FunctionBodyAnalyzer:
         pos_path_guards: tuple[str, ...] = (),
         neg_path_guards: tuple[str, ...] = (),
         uncertain_notes: tuple[str, ...] = (),
+        prior_terminators: tuple[tuple[int, str, bool, dict[str, Any], str, tuple[tuple[str, bool], ...]], ...] = (),
     ) -> None:
         current_ctx = branch_ctx
         current_path = branch_path
@@ -1313,6 +1429,7 @@ class _FunctionBodyAnalyzer:
         current_pos_path = pos_path_guards
         current_neg_path = neg_path_guards
         current_uncertain = uncertain_notes
+        active_terminators = list(prior_terminators)
 
         def _sync_active_state() -> None:
             self._active_clauses = current_clauses
@@ -1340,6 +1457,42 @@ class _FunctionBodyAnalyzer:
                 if parsed_clauses:
                     if flag_conds and id(stmt) not in self._processed_elif_ids:
                         self._record_if_elif_precedence(stmt)
+                    non_flag_guard_syms = self._extract_guard_symbols(
+                        stmt.test, skip_flag_calls=True
+                    )
+                    if (
+                        len(flag_conds) == 1
+                        and not non_flag_guard_syms
+                        and active_terminators
+                        and id(stmt) not in self._processed_elif_ids
+                    ):
+                        later_flag, later_state = flag_conds[0]
+                        ops_later = self._summarize_branch_ops(stmt.body)
+                        for (
+                            earlier_line,
+                            earlier_flag,
+                            earlier_state,
+                            ops_earlier,
+                            exit_kind,
+                            outer_req,
+                        ) in active_terminators:
+                            if earlier_flag == later_flag:
+                                continue
+                            # Negative gating guard (`if not ENABLE_X: return`) does not suppress later flags when both flags are ON.
+                            if earlier_state is False:
+                                continue
+                            self._record_early_exit_precedence(
+                                earlier_line=earlier_line,
+                                later_line=stmt.lineno,
+                                earlier_flag=earlier_flag,
+                                later_flag=later_flag,
+                                earlier_state=earlier_state,
+                                later_state=later_state,
+                                ops_earlier=ops_earlier,
+                                ops_later=ops_later,
+                                exit_kind=exit_kind,
+                                required_outer_flags=outer_req,
+                            )
                     body_clauses = _and_dnf(current_clauses, parsed_clauses)
                     body_ctx = body_clauses[0] if len(body_clauses) == 1 else current_ctx
                     body_path = (
@@ -1348,9 +1501,6 @@ class _FunctionBodyAnalyzer:
                         else body_ctx
                     )
                     body_logic = _classify_clauses_logic(body_clauses, current_logic, next_uncertain)
-                    non_flag_guard_syms = self._extract_guard_symbols(
-                        stmt.test, skip_flag_calls=True
-                    )
                     pos_cond_syms = (
                         self._extract_positive_guard_symbols(stmt.test, skip_flag_calls=True)
                         if not _contains_raise(stmt.orelse)
@@ -1388,6 +1538,7 @@ class _FunctionBodyAnalyzer:
                             pos_path_guards=body_pos_path,
                             neg_path_guards=body_neg_path,
                             uncertain_notes=next_uncertain,
+                            prior_terminators=tuple(active_terminators),
                         )
                         _sync_active_state()
 
@@ -1414,9 +1565,27 @@ class _FunctionBodyAnalyzer:
                                     pos_path_guards=current_pos_path,
                                     neg_path_guards=current_neg_path,
                                     uncertain_notes=next_uncertain,
+                                    prior_terminators=tuple(active_terminators),
                                 )
                                 _sync_active_state()
                         elif _always_exits(stmt.body) and else_clauses and else_path is not None:
+                            if len(flag_conds) == 1 and not non_flag_guard_syms:
+                                term_flag, term_state = flag_conds[0]
+                                if term_state is True:
+                                    exit_kind = "raise" if _always_raises(stmt.body) else "return"
+                                    outer_req = tuple(
+                                        (f, s) for f, s in current_path if f != term_flag
+                                    )
+                                    active_terminators.append(
+                                        (
+                                            stmt.lineno,
+                                            term_flag,
+                                            term_state,
+                                            self._summarize_branch_ops(stmt.body),
+                                            exit_kind,
+                                            outer_req,
+                                        )
+                                    )
                             current_clauses = else_clauses
                             current_ctx = else_ctx
                             current_path = else_path
@@ -1433,6 +1602,7 @@ class _FunctionBodyAnalyzer:
                             pos_path_guards=current_pos_path,
                             neg_path_guards=current_neg_path,
                             uncertain_notes=next_uncertain,
+                            prior_terminators=tuple(active_terminators),
                         )
                         _sync_active_state()
                     continue
@@ -1474,6 +1644,7 @@ class _FunctionBodyAnalyzer:
                     pos_path_guards=body_pos_path,
                     neg_path_guards=body_neg_path,
                     uncertain_notes=next_uncertain,
+                    prior_terminators=tuple(active_terminators),
                 )
                 _sync_active_state()
                 if stmt.orelse:
@@ -1490,6 +1661,7 @@ class _FunctionBodyAnalyzer:
                         pos_path_guards=else_pos_path,
                         neg_path_guards=else_neg_path,
                         uncertain_notes=next_uncertain,
+                        prior_terminators=tuple(active_terminators),
                     )
                     _sync_active_state()
                 elif neg_early_syms:
@@ -1589,6 +1761,7 @@ class _FunctionBodyAnalyzer:
                     pos_path_guards=current_pos_path,
                     neg_path_guards=current_neg_path,
                     uncertain_notes=current_uncertain,
+                    prior_terminators=tuple(active_terminators),
                 )
                 _sync_active_state()
                 continue
@@ -1605,6 +1778,7 @@ class _FunctionBodyAnalyzer:
                     pos_path_guards=current_pos_path,
                     neg_path_guards=current_neg_path,
                     uncertain_notes=current_uncertain,
+                    prior_terminators=tuple(active_terminators),
                 )
                 for handler in stmt.handlers:
                     self._walk_block(
@@ -1670,6 +1844,8 @@ class _FunctionBodyAnalyzer:
             targets = [stmt.target]
             value = stmt.value
 
+        rhs_dict_container = self._resolve_rhs_dict_container(stmt, targets, value)
+
         # Handle pure local read deferral: `local_var = doc.get("key")`
         pure_symbol = (
             self._infer_pure_symbol_read(value)
@@ -1686,11 +1862,22 @@ class _FunctionBodyAnalyzer:
             local_name = targets[0].id
             self._flush_pending_local_read(local_name)
             self.local_symbol_aliases[local_name] = pure_symbol
+            self._reassigned_locals.add(local_name)
+            if rhs_dict_container is not None and rhs_dict_container[0] not in {"unknown", ""}:
+                self.local_dict_containers[local_name] = rhs_dict_container
+            else:
+                self.local_dict_containers.pop(local_name, None)
+            pure_is_dict, pure_ckind, pure_cid = self._pure_read_container_info(
+                value, stmt.lineno
+            )
             self._pending_local_reads[local_name] = (
                 pure_symbol,
                 stmt.lineno,
                 branch_ctx,
                 branch_path,
+                pure_is_dict,
+                pure_ckind,
+                pure_cid,
             )
             self._local_read_uses[local_name] = []
             return
@@ -1751,7 +1938,17 @@ class _FunctionBodyAnalyzer:
                 self._consumed_orm_attrs.update(orm_rel_assign_res.consumed_attr_ids)
 
         if value is not None:
-            self._scan_value_expr(value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards)
+            override_added = False
+            if isinstance(value, ast.Dict) and rhs_dict_container is not None:
+                self._dict_literal_overrides[id(value)] = rhs_dict_container
+                override_added = True
+            try:
+                self._scan_value_expr(
+                    value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards
+                )
+            finally:
+                if override_added:
+                    self._dict_literal_overrides.pop(id(value), None)
 
         val_kind = _classify_value_kind(value)
 
@@ -1765,6 +1962,8 @@ class _FunctionBodyAnalyzer:
                     self.local_querysets.pop(elt.id, None)
                     self.local_instance_types.pop(elt.id, None)
                     self.local_active_user_models.discard(elt.id)
+                    self.local_dict_containers.pop(elt.id, None)
+                    self._reassigned_locals.add(elt.id)
             if (
                 orm_assign_res is not None
                 and orm_assign_res.returns_tuple_symbol
@@ -1806,6 +2005,11 @@ class _FunctionBodyAnalyzer:
                     self.local_orm_instances.pop(target.id, None)
                     self.local_querysets.pop(target.id, None)
                     self.local_active_user_models.discard(target.id)
+                    self._reassigned_locals.add(target.id)
+                    if rhs_dict_container is not None and rhs_dict_container[0] not in {"unknown", ""}:
+                        self.local_dict_containers[target.id] = rhs_dict_container
+                    else:
+                        self.local_dict_containers.pop(target.id, None)
                     if isinstance(value, ast.Call) and _is_get_user_model_call(
                         value, self.bindings, shadowed=self._shadowed_names
                     ):
@@ -1931,6 +2135,9 @@ class _FunctionBodyAnalyzer:
             elif isinstance(target, ast.Subscript):
                 key = _string_constant(target.slice)
                 if key:
+                    ckind, cid = self._resolve_dict_container(
+                        target.value, stmt_lineno=stmt.lineno
+                    )
                     self._emit_symbol_event(
                         symbol=key,
                         mode="WRITE",
@@ -1938,12 +2145,21 @@ class _FunctionBodyAnalyzer:
                         branch_ctx=branch_ctx,
                         value_kind=val_kind,
                         branch_path=branch_path,
+                        is_dict_key=True,
+                        container_kind=ckind,
+                        container_id=cid,
                     )
                 self._scan_expr(
                     target.value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards
                 )
 
         if isinstance(value, ast.Dict):
+            if rhs_dict_container is not None and rhs_dict_container[0] not in {"unknown", ""}:
+                lit_ckind, lit_cid = rhs_dict_container
+            else:
+                lit_ckind, lit_cid = self._resolve_dict_container(
+                    value, stmt_lineno=stmt.lineno
+                )
             for key_node, val_node in zip(value.keys, value.values):
                 key = _string_constant(key_node)
                 if key:
@@ -1954,6 +2170,9 @@ class _FunctionBodyAnalyzer:
                         branch_ctx=branch_ctx,
                         value_kind=_classify_value_kind(val_node),
                         branch_path=branch_path,
+                        is_dict_key=True,
+                        container_kind=lit_ckind,
+                        container_id=lit_cid,
                     )
 
     def _record_return(
@@ -1965,10 +2184,16 @@ class _FunctionBodyAnalyzer:
     ) -> None:
         if stmt.value is None:
             return
-        self._scan_value_expr(
-            stmt.value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards
-        )
         if isinstance(stmt.value, ast.Dict):
+            ret_container = ("return_val", f"ret|{self.function_id}")
+            self._dict_literal_overrides[id(stmt.value)] = ret_container
+            try:
+                self._scan_value_expr(
+                    stmt.value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards
+                )
+            finally:
+                self._dict_literal_overrides.pop(id(stmt.value), None)
+            self.returned_dict_containers.append(ret_container)
             for key_node, val_node in zip(stmt.value.keys, stmt.value.values):
                 key = _string_constant(key_node)
                 if key:
@@ -1979,7 +2204,18 @@ class _FunctionBodyAnalyzer:
                         branch_ctx=branch_ctx,
                         value_kind=_classify_value_kind(val_node),
                         branch_path=branch_path,
+                        is_dict_key=True,
+                        container_kind=ret_container[0],
+                        container_id=ret_container[1],
                     )
+            return
+
+        self._scan_value_expr(
+            stmt.value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards
+        )
+        ret_c = self._resolve_dict_container(stmt.value, stmt_lineno=stmt.lineno)
+        if ret_c[0] not in {"unknown", ""}:
+            self.returned_dict_containers.append(ret_c)
 
     def _record_delete(
         self,
@@ -1992,6 +2228,9 @@ class _FunctionBodyAnalyzer:
             if isinstance(target, ast.Subscript):
                 key = _string_constant(target.slice)
                 if key:
+                    ckind, cid = self._resolve_dict_container(
+                        target.value, stmt_lineno=stmt.lineno
+                    )
                     self._emit_symbol_event(
                         symbol=key,
                         mode="WRITE",
@@ -1999,6 +2238,9 @@ class _FunctionBodyAnalyzer:
                         branch_ctx=branch_ctx,
                         value_kind="none",
                         branch_path=branch_path,
+                        is_dict_key=True,
+                        container_kind=ckind,
+                        container_id=cid,
                     )
                 self._scan_expr(
                     target.value, branch_ctx, branch_path=branch_path, pos_guards=pos_guards
@@ -2094,6 +2336,7 @@ class _FunctionBodyAnalyzer:
                 target_id = self._resolve_call_target(sub.func)
                 if target_id:
                     self.call_order.append((sub.lineno, target_id))
+                    arg_containers = self._collect_call_arg_containers(sub)
                     active_cs = (
                         self._active_clauses
                         if len(self._active_clauses) > 1
@@ -2105,11 +2348,13 @@ class _FunctionBodyAnalyzer:
                                 line_number=sub.lineno,
                                 callee_id=target_id,
                                 branch_context=clause_ctx,
+                                arg_containers=arg_containers,
                             )
                         )
                 else:
                     async_target_id = self._resolve_async_target(sub.func)
                     if async_target_id:
+                        arg_containers = self._collect_call_arg_containers(sub)
                         active_cs = (
                             self._active_clauses
                             if len(self._active_clauses) > 1
@@ -2121,6 +2366,7 @@ class _FunctionBodyAnalyzer:
                                     line_number=sub.lineno,
                                     callee_id=async_target_id,
                                     branch_context=clause_ctx,
+                                    arg_containers=arg_containers,
                                 )
                             )
                 self._handle_orm_call(sub, branch_ctx, branch_path)
@@ -2131,8 +2377,19 @@ class _FunctionBodyAnalyzer:
                 ):
                     key = _string_constant(sub.args[0])
                     if key:
+                        ckind, cid = self._resolve_dict_container(
+                            sub.func.value, stmt_lineno=sub.lineno
+                        )
                         self._emit_read_event(
-                            key, sub.lineno, branch_ctx, branch_path, pos_guards, def_syms
+                            key,
+                            sub.lineno,
+                            branch_ctx,
+                            branch_path,
+                            pos_guards,
+                            def_syms,
+                            is_dict_key=True,
+                            container_kind=ckind,
+                            container_id=cid,
                         )
             elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
                 if id(sub) in call_func_ids or id(sub) in self._consumed_orm_attrs:
@@ -2145,8 +2402,19 @@ class _FunctionBodyAnalyzer:
             elif isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Load):
                 key = _string_constant(sub.slice)
                 if key:
+                    ckind, cid = self._resolve_dict_container(
+                        sub.value, stmt_lineno=sub.lineno
+                    )
                     self._emit_read_event(
-                        key, sub.lineno, branch_ctx, branch_path, pos_guards, def_syms
+                        key,
+                        sub.lineno,
+                        branch_ctx,
+                        branch_path,
+                        pos_guards,
+                        def_syms,
+                        is_dict_key=True,
+                        container_kind=ckind,
+                        container_id=cid,
                     )
             elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
                 if sub.id in self._pending_local_reads:
@@ -2168,6 +2436,9 @@ class _FunctionBodyAnalyzer:
         branch_path: BranchContext,
         pos_guards: frozenset[str],
         defensive_syms: set[str],
+        is_dict_key: bool = False,
+        container_kind: str = "",
+        container_id: str = "",
     ) -> None:
         is_defensive = symbol in defensive_syms
         guarded_by = (symbol,) if symbol in pos_guards else ()
@@ -2180,6 +2451,9 @@ class _FunctionBodyAnalyzer:
             branch_path=branch_path,
             is_defensive_check=is_defensive,
             guarded_by=guarded_by,
+            is_dict_key=is_dict_key,
+            container_kind=container_kind,
+            container_id=container_id,
         )
 
     def _flush_pending_local_read(self, local_name: str) -> None:
@@ -2187,7 +2461,7 @@ class _FunctionBodyAnalyzer:
         uses = self._local_read_uses.pop(local_name, [])
         if pending is None or not uses:
             return
-        symbol, def_lineno, def_ctx, def_path = pending
+        symbol, def_lineno, def_ctx, def_path, is_dict_key, ckind, cid = pending
 
         merged_uses: list[tuple[int, BranchContext, BranchContext, bool]] = []
         for use_lineno, use_ctx, use_path, is_guarded in uses:
@@ -2210,6 +2484,9 @@ class _FunctionBodyAnalyzer:
                 branch_path=def_path,
                 is_defensive_check=all_guarded,
                 guarded_by=(symbol,) if all_guarded else (),
+                is_dict_key=is_dict_key,
+                container_kind=ckind,
+                container_id=cid,
             )
             return
 
@@ -2231,6 +2508,9 @@ class _FunctionBodyAnalyzer:
                 branch_path=rep_path,
                 is_defensive_check=all_guarded,
                 guarded_by=(symbol,) if all_guarded else (),
+                is_dict_key=is_dict_key,
+                container_kind=ckind,
+                container_id=cid,
             )
 
     def _flush_all_pending_local_reads(self) -> None:
@@ -2238,17 +2518,20 @@ class _FunctionBodyAnalyzer:
             self._flush_pending_local_read(local_name)
 
     def _collapse_invariant_writes(self) -> None:
-        """Collapse WRITE events with identical (symbol, value_kind) across complementary (F=True, F=False) branches."""
-        writes_by_key: dict[tuple[str, str], list[_SymbolEvent]] = {}
+        """Collapse WRITE events with identical (symbol, value_kind, container) across complementary (F=True, F=False) branches."""
+        writes_by_key: dict[tuple[str, str, bool, str], list[_SymbolEvent]] = {}
         non_writes: list[_SymbolEvent] = []
         for ev in self.symbol_events:
             if ev.mode == "WRITE":
-                writes_by_key.setdefault((ev.symbol, ev.value_kind), []).append(ev)
+                ckey = ev.container_id if ev.is_dict_key else ""
+                writes_by_key.setdefault(
+                    (ev.symbol, ev.value_kind, ev.is_dict_key, ckey), []
+                ).append(ev)
             else:
                 non_writes.append(ev)
 
         collapsed_writes: list[_SymbolEvent] = []
-        for (symbol, value_kind), group in writes_by_key.items():
+        for (symbol, value_kind, _is_dict, _ckey), group in writes_by_key.items():
             simplified = _simplify_branch_contexts([ev.branch_context for ev in group])
             for ctx in simplified:
                 matching = [
@@ -2287,6 +2570,9 @@ class _FunctionBodyAnalyzer:
                         uncertain_conditions=anchor.uncertain_conditions,
                         orm_operation=anchor.orm_operation,
                         is_orm=anchor.is_orm,
+                        is_dict_key=anchor.is_dict_key,
+                        container_kind=anchor.container_kind,
+                        container_id=anchor.container_id,
                     )
                 )
 
@@ -2360,6 +2646,9 @@ class _FunctionBodyAnalyzer:
         guarded_by: tuple[str, ...] = (),
         orm_operation: str | None = None,
         is_orm: bool = False,
+        is_dict_key: bool = False,
+        container_kind: str = "",
+        container_id: str = "",
     ) -> None:
         self._event_seq += 1
         physical_event_id = f"{self.function_id}#{self._event_seq}"
@@ -2397,8 +2686,163 @@ class _FunctionBodyAnalyzer:
                     uncertain_conditions=self._active_uncertain,
                     orm_operation=orm_operation,
                     is_orm=is_orm,
+                    is_dict_key=is_dict_key,
+                    container_kind=container_kind,
+                    container_id=container_id,
                 )
             )
+
+    def _collect_call_arg_containers(
+        self, call_node: ast.Call
+    ) -> tuple[tuple[int | None, str | None, str, str], ...]:
+        arg_c: list[tuple[int | None, str | None, str, str]] = []
+        for idx, arg_node in enumerate(call_node.args):
+            if isinstance(arg_node, ast.Starred):
+                continue
+            ckind, cid = self._resolve_dict_container(
+                arg_node, stmt_lineno=call_node.lineno
+            )
+            if ckind and ckind != "unknown":
+                arg_c.append((idx, None, ckind, cid))
+        for kw in call_node.keywords:
+            if kw.arg is None:
+                continue
+            ckind, cid = self._resolve_dict_container(
+                kw.value, stmt_lineno=call_node.lineno
+            )
+            if ckind and ckind != "unknown":
+                arg_c.append((None, kw.arg, ckind, cid))
+        return tuple(arg_c)
+
+    def _pure_read_container_info(
+        self, expr: ast.expr | None, stmt_lineno: int
+    ) -> tuple[bool, str, str]:
+        if isinstance(expr, ast.Subscript):
+            ckind, cid = self._resolve_dict_container(expr.value, stmt_lineno=stmt_lineno)
+            return True, ckind, cid
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "get"
+            and expr.args
+        ):
+            ckind, cid = self._resolve_dict_container(
+                expr.func.value, stmt_lineno=stmt_lineno
+            )
+            return True, ckind, cid
+        return False, "", ""
+
+    def _resolve_rhs_dict_container(
+        self,
+        stmt: ast.Assign | ast.AnnAssign | ast.AugAssign,
+        targets: list[ast.expr],
+        value: ast.expr | None,
+    ) -> tuple[str, str] | None:
+        if value is None or isinstance(stmt, ast.AugAssign):
+            return None
+        is_new_dict = isinstance(value, ast.Dict) or (
+            isinstance(value, ast.Call)
+            and (
+                (
+                    isinstance(value.func, ast.Name)
+                    and value.func.id == "dict"
+                    and "dict" not in self._shadowed_names
+                )
+                or (isinstance(value.func, ast.Attribute) and value.func.attr == "copy")
+            )
+        )
+        if is_new_dict:
+            if len(targets) == 1:
+                t = targets[0]
+                if isinstance(t, ast.Name):
+                    if t.id in self.module_names and t.id not in self._shadowed_names:
+                        return ("mod_var", f"mod|{self.file_name}|{t.id}")
+                    return ("local_dict", f"local|{self.function_id}|{t.id}@{stmt.lineno}")
+                resolved_t = self._resolve_dict_container(t, stmt_lineno=stmt.lineno)
+                if resolved_t[0] not in {"unknown", ""}:
+                    return resolved_t
+            return ("local_dict", f"local|{self.function_id}|dict@{stmt.lineno}")
+        resolved_v = self._resolve_dict_container(value, stmt_lineno=stmt.lineno)
+        if resolved_v[0] not in {"unknown", ""}:
+            return resolved_v
+        return None
+
+    def _resolve_dict_container(
+        self, expr: ast.AST, stmt_lineno: int = 0
+    ) -> tuple[str, str]:
+        override = self._dict_literal_overrides.get(id(expr))
+        if override is not None:
+            return override
+        if isinstance(expr, ast.Dict):
+            return (
+                "local_dict",
+                f"local|{self.function_id}|anon@{getattr(expr, 'lineno', stmt_lineno)}:{getattr(expr, 'col_offset', 0)}",
+            )
+        if isinstance(expr, ast.Name):
+            if expr.id in self.local_dict_containers:
+                return self.local_dict_containers[expr.id]
+            if expr.id in self._param_indices and expr.id not in self._reassigned_locals:
+                pos, pname = self._param_indices[expr.id]
+                return ("param", f"param|{self.function_id}|{pos}|{pname}")
+            if expr.id in self.module_names and expr.id not in self._shadowed_names:
+                return ("mod_var", f"mod|{self.file_name}|{expr.id}")
+            if expr.id in self.mod_var_aliases and expr.id not in self._shadowed_names:
+                owner_file, orig_name = self.mod_var_aliases[expr.id]
+                return ("mod_var", f"mod|{owner_file}|{orig_name}")
+            return ("unknown", f"unknown|{self.function_id}|name|{expr.id}")
+        if isinstance(expr, ast.Attribute):
+            mod_file = _resolve_module_expr(
+                expr.value, self.module_aliases, shadowed=self._shadowed_names
+            )
+            if mod_file and expr.attr in self.module_names_by_file.get(mod_file, set()):
+                return ("mod_var", f"mod|{mod_file}|{expr.attr}")
+            if isinstance(expr.value, ast.Name):
+                if self.class_name and self.receiver_name and expr.value.id == self.receiver_name:
+                    return (
+                        "self_attr",
+                        f"self_attr|{self.file_name}|{self.class_name}|{expr.attr}",
+                    )
+                if expr.value.id in self.local_instance_types:
+                    cls_file, cls_name = self.local_instance_types[expr.value.id]
+                    return (
+                        "self_attr",
+                        f"self_attr|{cls_file}|{cls_name}|{expr.attr}",
+                    )
+            cls_ref = self._infer_class_ref(expr.value)
+            if cls_ref is not None:
+                return (
+                    "self_attr",
+                    f"self_attr|{cls_ref[0]}|{cls_ref[1]}|{expr.attr}",
+                )
+            return (
+                "unknown",
+                f"unknown|{self.function_id}|attr@{getattr(expr, 'lineno', stmt_lineno)}",
+            )
+        if isinstance(expr, ast.Subscript):
+            base = self._resolve_dict_container(expr.value, stmt_lineno=stmt_lineno)
+            key = _string_constant(expr.slice)
+            if base[0] not in {"unknown", ""} and key:
+                return (base[0], f"{base[1]}[{key}]")
+            return (
+                "unknown",
+                f"unknown|{self.function_id}|sub@{getattr(expr, 'lineno', stmt_lineno)}",
+            )
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "get" and expr.args:
+                base = self._resolve_dict_container(expr.func.value, stmt_lineno=stmt_lineno)
+                key = _string_constant(expr.args[0])
+                if base[0] not in {"unknown", ""} and key:
+                    return (base[0], f"{base[1]}[{key}]")
+            callee_id = self._resolve_call_target(expr.func)
+            if callee_id:
+                return (
+                    "return_call",
+                    f"retcall|{self.function_id}|{getattr(expr, 'lineno', stmt_lineno)}|{callee_id}",
+                )
+        return (
+            "unknown",
+            f"unknown|{self.function_id}|expr@{getattr(expr, 'lineno', stmt_lineno)}",
+        )
 
     def _record_raise(
         self,
@@ -2900,8 +3344,63 @@ class _FunctionBodyAnalyzer:
                         points=points,
                         reason=reason,
                         confidence_limitation=conf_limitation,
+                        precedence_kind="if_elif",
                     )
                 )
+
+    def _record_early_exit_precedence(
+        self,
+        *,
+        earlier_line: int,
+        later_line: int,
+        earlier_flag: str,
+        later_flag: str,
+        earlier_state: bool,
+        later_state: bool,
+        ops_earlier: dict[str, Any],
+        ops_later: dict[str, Any],
+        exit_kind: str,
+        required_outer_flags: tuple[tuple[str, bool], ...] = (),
+    ) -> None:
+        key = (earlier_flag, later_flag, earlier_line, later_line)
+        if key in self._seen_precedence_keys:
+            return
+        self._seen_precedence_keys.add(key)
+
+        shared_targets = tuple(sorted(ops_earlier["writes"] & ops_later["writes"]))
+        suppression_kind, confidence, points, reason, conf_limitation = (
+            _classify_early_exit_precedence(
+                earlier_flag=earlier_flag,
+                later_flag=later_flag,
+                earlier_state=earlier_state,
+                later_state=later_state,
+                ops_earlier=ops_earlier,
+                ops_later=ops_later,
+                shared_targets=shared_targets,
+                exit_kind=exit_kind,
+                required_outer_flags=required_outer_flags,
+            )
+        )
+        self.precedence_events.append(
+            _PrecedenceEvent(
+                earlier_flag=earlier_flag,
+                later_flag=later_flag,
+                earlier_state=earlier_state,
+                later_state=later_state,
+                earlier_line=earlier_line,
+                later_line=later_line,
+                earlier_summary=ops_earlier["summary"],
+                later_summary=ops_later["summary"],
+                shared_targets=shared_targets,
+                suppression_kind=suppression_kind,
+                confidence=confidence,
+                points=points,
+                reason=reason,
+                confidence_limitation=conf_limitation,
+                precedence_kind=f"early_{exit_kind}",
+                required_outer_flags=required_outer_flags,
+            )
+        )
 
     def _summarize_branch_ops(self, statements: list[ast.stmt]) -> dict[str, Any]:
         writes: set[str] = set()
@@ -3095,6 +3594,80 @@ def _classify_precedence_pair(
         f"if/elif chain orders {earlier_flag} ahead of {later_flag}.",
         "No divergent state or enforcement cue detected; static certainty is LOW.",
     )
+
+
+def _classify_early_exit_precedence(
+    *,
+    earlier_flag: str,
+    later_flag: str,
+    earlier_state: bool,
+    later_state: bool,
+    ops_earlier: dict[str, Any],
+    ops_later: dict[str, Any],
+    shared_targets: tuple[str, ...],
+    exit_kind: str,
+    required_outer_flags: tuple[tuple[str, bool], ...] = (),
+) -> tuple[str, str, int, str, str]:
+    later_non_exc_callees = [c for c in ops_later["callees"] if not c.endswith("Error")]
+    later_text = " ".join([later_flag, *later_non_exc_callees, *ops_later["writes"]])
+    later_is_fallback = _contains_cue(later_flag, _FALLBACK_CUES)
+    later_is_safety = _contains_cue(later_text, _ENFORCEMENT_CUES)
+    exit_verb = "early raise" if exit_kind == "raise" else "early return"
+    outer_note = (
+        f" (nested inside {', '.join(f'{f}={s}' for f, s in required_outer_flags)})"
+        if required_outer_flags
+        else ""
+    )
+
+    if later_is_fallback and not later_is_safety:
+        return (
+            "intentional_priority",
+            "LOW",
+            0,
+            (
+                f"When {earlier_flag}={earlier_state}{outer_note}, {exit_verb} ({ops_earlier['summary']}) "
+                f"takes priority before fallback check {later_flag}={later_state}."
+            ),
+            "Static priority classification relies on fallback naming and sequential early-exit structure; verify intended precedence.",
+        )
+
+    if later_is_safety and not required_outer_flags:
+        return (
+            "potentially_harmful_suppression",
+            "MEDIUM",
+            20,
+            (
+                f"When {earlier_flag}={earlier_state} and {later_flag}={later_state}, "
+                f"the earlier {exit_verb} suppresses {later_flag} ({ops_later['summary']})."
+            ),
+            "Static analysis cannot confirm business intent or runtime failure; severity is MEDIUM and requires domain confirmation.",
+        )
+
+    pts = 4 if (shared_targets and not required_outer_flags) else 0
+    return (
+        "uncertain_precedence",
+        "LOW",
+        pts,
+        (
+            f"Sequential {exit_verb} when {earlier_flag}={earlier_state}{outer_note} short-circuits "
+            f"before {later_flag}={later_state} ({ops_later['summary']})."
+        ),
+        (
+            f"Cannot confirm statically whether suppressing {later_flag} via {exit_verb} is intentional "
+            f"or whether both features can conflict at runtime."
+        ),
+    )
+
+
+def _always_raises(statements: list[ast.stmt]) -> bool:
+    if not statements:
+        return False
+    last = statements[-1]
+    if isinstance(last, ast.Raise):
+        return True
+    if isinstance(last, ast.If) and last.body and last.orelse:
+        return _always_raises(last.body) and _always_raises(last.orelse)
+    return False
 
 
 def _merge_branch_context(
@@ -3325,6 +3898,8 @@ def _evaluate_pair(
     async_dispatch_info: _AsyncDispatchInfo | None = None,
     pos_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
     neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
+    caller_guard_contexts: dict[tuple[str, str], list[tuple[BranchContext, str | None, bool]]] | None = None,
+    dict_container_resolver: Any = None,
 ) -> RiskInteraction:
     pair_flags = [flag_a, flag_b]
     pair_id = "+".join(sorted(pair_flags))
@@ -3489,6 +4064,9 @@ def _evaluate_pair(
         pos_guard_flag_map=pos_guard_flag_map,
         neg_guard_flag_map=neg_guard_flag_map,
         third_flag_observations=third_flag_observations,
+        caller_guard_contexts=caller_guard_contexts,
+        dict_container_resolver=dict_container_resolver,
+        uncertain_observations=uncertain_observations,
     )
     evidence.extend(state_evidences)
 
@@ -3571,6 +4149,43 @@ def _evaluate_pair(
             prec_pts = min(prec.points, 30 - s_cond)
             s_cond += prec_pts
             severity = "MEDIUM" if prec.suppression_kind == "potentially_harmful_suppression" else "LOW"
+            if prec.precedence_kind == "early_raise":
+                why_text = (
+                    f"Earlier branch '{prec.earlier_flag}' terminates via early raise, "
+                    f"preventing '{prec.later_flag}' ({prec.later_summary}) from executing when both are enabled."
+                )
+            elif prec.precedence_kind == "early_return":
+                why_text = (
+                    f"Earlier branch '{prec.earlier_flag}' returns early, "
+                    f"preventing '{prec.later_flag}' ({prec.later_summary}) from executing when both are enabled."
+                )
+            else:
+                why_text = (
+                    f"Earlier branch '{prec.earlier_flag}' short-circuits the elif chain, "
+                    f"preventing '{prec.later_flag}' ({prec.later_summary}) from executing when both are enabled."
+                )
+            prec_details: dict[str, Any] = {
+                "precedence_kind": prec.precedence_kind,
+                "suppression_kind": prec.suppression_kind,
+                "confidence": prec.confidence,
+                "confidence_limitation": prec.confidence_limitation,
+                "earlier_flag": prec.earlier_flag,
+                "later_flag": prec.later_flag,
+                "earlier_line": prec.earlier_line,
+                "later_line": prec.later_line,
+                "suppressed_when": {
+                    prec.earlier_flag: prec.earlier_state,
+                    prec.later_flag: prec.later_state,
+                },
+                "earlier_operation": prec.earlier_summary,
+                "suppressed_operation": prec.later_summary,
+                "shared_targets": list(prec.shared_targets),
+                "why_it_matters": why_text,
+            }
+            if prec.required_outer_flags:
+                prec_details["outer_guards"] = {
+                    f: st for f, st in prec.required_outer_flags
+                }
             evidence.append(
                 RiskEvidence(
                     evidence_id=next_evidence_id(),
@@ -3584,26 +4199,7 @@ def _evaluate_pair(
                     involved_flags=[prec.earlier_flag, prec.later_flag],
                     graph_path=[f"flag:{prec.earlier_flag}", fn_id, f"flag:{prec.later_flag}"],
                     summary=prec.reason,
-                    details={
-                        "suppression_kind": prec.suppression_kind,
-                        "confidence": prec.confidence,
-                        "confidence_limitation": prec.confidence_limitation,
-                        "earlier_flag": prec.earlier_flag,
-                        "later_flag": prec.later_flag,
-                        "earlier_line": prec.earlier_line,
-                        "later_line": prec.later_line,
-                        "suppressed_when": {
-                            prec.earlier_flag: prec.earlier_state,
-                            prec.later_flag: prec.later_state,
-                        },
-                        "earlier_operation": prec.earlier_summary,
-                        "suppressed_operation": prec.later_summary,
-                        "shared_targets": list(prec.shared_targets),
-                        "why_it_matters": (
-                            f"Earlier branch '{prec.earlier_flag}' short-circuits the elif chain, "
-                            f"preventing '{prec.later_flag}' ({prec.later_summary}) from executing when both are enabled."
-                        ),
-                    },
+                    details=prec_details,
                 )
             )
 
@@ -3651,6 +4247,7 @@ def _evaluate_pair(
         neg_guard_flag_map=neg_guard_flag_map,
         third_flag_observations=third_flag_observations,
         uncertain_observations=uncertain_observations,
+        caller_guard_contexts=caller_guard_contexts,
     )
     evidence.extend(exc_evidences)
 
@@ -3731,6 +4328,10 @@ def _evaluate_pair(
             for msg in dedup_uncertain
         )
         has_bool_uncertainty = any("Mixed OR" in msg or "boolean" in msg for msg in dedup_uncertain)
+        has_dict_uncertainty = any(
+            "dictionary" in msg.lower() and "identity" in msg.lower()
+            for msg in dedup_uncertain
+        )
         if has_orm_uncertainty and has_bool_uncertainty:
             uncertain_summary = (
                 "Static analysis observed both mixed boolean/non-flag OR condition uncertainty "
@@ -3738,6 +4339,10 @@ def _evaluate_pair(
             )
         elif has_orm_uncertainty:
             uncertain_summary = "Static analysis observed ORM call(s) with uncertain model identity."
+        elif has_dict_uncertainty and not has_bool_uncertainty:
+            uncertain_summary = (
+                "Matching dictionary key name(s) lack verified shared dictionary-object identity across paths."
+            )
         elif dedup_uncertain:
             uncertain_summary = "Static analysis observed mixed boolean/non-flag OR condition uncertainty."
         else:
@@ -3756,7 +4361,16 @@ def _evaluate_pair(
 
     risk_score = min(100, s_func + s_state + s_cond + s_exc)
     orm_only_state = bool(shared_symbols) and all(sym.startswith("orm:") for sym in shared_symbols)
-    if orm_only_state and s_exc == 0 and risk_score >= HIGH_RISK_THRESHOLD:
+    weak_unconditional_only = bool(state_evidences) and all(
+        (ev.details or {}).get("access_pattern")
+        in {"WRITE_READ_UNCONDITIONAL", "ORM_WRITE_READ_UNCONDITIONAL"}
+        for ev in state_evidences
+    )
+    if (
+        (orm_only_state or weak_unconditional_only)
+        and s_exc == 0
+        and risk_score >= HIGH_RISK_THRESHOLD
+    ):
         risk_score = HIGH_RISK_THRESHOLD - 5
     risk_level = _classify_risk_level(risk_score)
     should_generate = risk_level in {"MEDIUM", "HIGH"}
@@ -3886,6 +4500,243 @@ def _earliest_call_line(
     return None
 
 
+def _compute_caller_guard_contexts(
+    graph: nx.DiGraph,
+    flag_order: list[str],
+    direct: dict[str, set[str]],
+    reachable: dict[str, set[str]],
+    function_facts: dict[str, _FunctionFacts],
+) -> dict[tuple[str, str], list[tuple[BranchContext, str | None, bool]]]:
+    """Propagate per-flag caller guard contexts across statically resolved sync call edges."""
+    all_direct_fns = {fn_id for fns in direct.values() for fn_id in fns}
+    contexts: dict[tuple[str, str], list[tuple[BranchContext, str | None, bool]]] = {}
+
+    for flag in flag_order:
+        reach_set = reachable.get(flag, set())
+        direct_set = direct.get(flag, set())
+        if not direct_set:
+            continue
+
+        # Queue items: (fn_id, inherited_ctx, origin_call_site, has_caller_guard)
+        seen_states: set[tuple[str, BranchContext, str | None, bool]] = set()
+        queue: deque[tuple[str, BranchContext, str | None, bool]] = deque()
+        for root_fn in sorted(direct_set):
+            state = (root_fn, (), None, False)
+            seen_states.add(state)
+            queue.append(state)
+
+        recorded: dict[str, list[tuple[BranchContext, str | None, bool]]] = {}
+        while queue:
+            cur_fn, cur_ctx, origin_site, has_guard = queue.popleft()
+            if cur_fn not in direct_set:
+                entries = recorded.setdefault(cur_fn, [])
+                item = (cur_ctx, origin_site, has_guard)
+                if item not in entries:
+                    entries.append(item)
+
+            facts = function_facts.get(cur_fn)
+            if not facts or not facts.call_events:
+                continue
+            is_cur_direct = cur_fn in all_direct_fns
+            for ce in facts.call_events:
+                callee = ce.callee_id
+                if callee not in reach_set or _is_infrastructure_function(graph, callee):
+                    continue
+                ce_ctx = dict(ce.branch_context)
+                if ce_ctx.get(flag) is False:
+                    continue
+                if is_cur_direct and ce_ctx and flag not in ce_ctx:
+                    continue
+                merged_ctx = _merge_branch_context(cur_ctx, list(ce.branch_context))
+                if merged_ctx is None:
+                    continue
+                next_guard = has_guard or (dict(merged_ctx).get(flag) is True)
+                next_origin = (
+                    origin_site
+                    if origin_site is not None
+                    else (f"{cur_fn}#{ce.line_number}" if next_guard else None)
+                )
+                nxt_state = (callee, merged_ctx, next_origin, next_guard)
+                if nxt_state not in seen_states:
+                    seen_states.add(nxt_state)
+                    queue.append(nxt_state)
+
+        for fn_id, entries in recorded.items():
+            contexts[(flag, fn_id)] = entries
+
+    return contexts
+
+
+def _split_container_suffix(cid: str) -> tuple[str, str]:
+    idx = cid.find("[")
+    if idx == -1:
+        return cid, ""
+    return cid[:idx], cid[idx:]
+
+
+class _DictContainerResolver:
+    """Resolve dictionary container provenance across caller->callee and return->caller boundaries."""
+
+    def __init__(self, function_facts: dict[str, _FunctionFacts]) -> None:
+        self.function_facts = function_facts
+        self._incoming_params: dict[tuple[str, int, str], list[tuple[str, str]]] = {}
+        self._origin_cache: dict[tuple[str, str], frozenset[tuple[str, str]]] = {}
+        for facts in function_facts.values():
+            for ce in (*facts.call_events, *facts.async_call_events):
+                if not ce.arg_containers:
+                    continue
+                callee_facts = function_facts.get(ce.callee_id)
+                if callee_facts is None:
+                    continue
+                for pos_idx, kw_name, ckind, cid in ce.arg_containers:
+                    if pos_idx is not None and 0 <= pos_idx < len(callee_facts.param_names):
+                        pname = callee_facts.param_names[pos_idx]
+                        self._incoming_params.setdefault(
+                            (ce.callee_id, pos_idx, pname), []
+                        ).append((ckind, cid))
+                    elif kw_name is not None:
+                        if kw_name in callee_facts.param_names:
+                            idx = callee_facts.param_names.index(kw_name)
+                            self._incoming_params.setdefault(
+                                (ce.callee_id, idx, kw_name), []
+                            ).append((ckind, cid))
+                        elif kw_name in callee_facts.kwonly_names:
+                            self._incoming_params.setdefault(
+                                (ce.callee_id, -1, kw_name), []
+                            ).append((ckind, cid))
+
+    def _resolve_with_suffix(
+        self,
+        kind: str,
+        cid: str,
+        suffix: str,
+        visiting: frozenset[tuple[str, str]],
+    ) -> frozenset[tuple[str, str]]:
+        base_origins = self.resolve_origins(kind, cid, visiting)
+        if not suffix:
+            return base_origins
+        return frozenset((ok, f"{ocid}{suffix}") for ok, ocid in base_origins)
+
+    def resolve_origins(
+        self,
+        kind: str,
+        cid: str,
+        visiting: frozenset[tuple[str, str]] = frozenset(),
+    ) -> frozenset[tuple[str, str]]:
+        if not kind:
+            return frozenset()
+        cache_key = (kind, cid)
+        if not visiting and cache_key in self._origin_cache:
+            return self._origin_cache[cache_key]
+        if cache_key in visiting:
+            return frozenset({cache_key})
+
+        next_visiting = visiting | {cache_key}
+        base_cid, suffix = _split_container_suffix(cid)
+
+        if kind in {"mod_var", "self_attr", "local_dict", "return_val", "unknown"}:
+            out: frozenset[tuple[str, str]] = frozenset({(kind, f"{base_cid}{suffix}")})
+        elif kind == "return_call":
+            resolved: set[tuple[str, str]] = {("return_call", f"{base_cid}{suffix}")}
+            parts = base_cid.split("|", 3)
+            if len(parts) == 4:
+                _tag, caller_id, ln_str, callee_id = parts
+                callee_facts = self.function_facts.get(callee_id)
+                if callee_facts is not None:
+                    for rk, rcid in callee_facts.returned_dict_containers:
+                        rbase, rsuf = _split_container_suffix(rcid)
+                        full_suf = f"{rsuf}{suffix}"
+                        if rk in {"mod_var", "self_attr"}:
+                            resolved.update(
+                                self._resolve_with_suffix(rk, rbase, full_suf, next_visiting)
+                            )
+                        elif rk == "param":
+                            ret_parts = rbase.split("|", 3)
+                            caller_facts = self.function_facts.get(caller_id)
+                            if (
+                                len(ret_parts) == 4
+                                and caller_facts is not None
+                                and ret_parts[2].lstrip("-").isdigit()
+                                and ln_str.isdigit()
+                            ):
+                                target_pos = int(ret_parts[2])
+                                target_name = ret_parts[3]
+                                call_ln = int(ln_str)
+                                for ce in (*caller_facts.call_events, *caller_facts.async_call_events):
+                                    if ce.callee_id == callee_id and ce.line_number == call_ln:
+                                        for pos_idx, kw_name, akind, acid in ce.arg_containers:
+                                            if pos_idx == target_pos or kw_name == target_name:
+                                                resolved.update(
+                                                    self._resolve_with_suffix(
+                                                        akind, acid, full_suf, next_visiting
+                                                    )
+                                                )
+            out = frozenset(resolved)
+        elif kind == "param":
+            parts = base_cid.split("|", 3)
+            if len(parts) == 4 and parts[2].lstrip("-").isdigit():
+                fn_id = parts[1]
+                pos = int(parts[2])
+                pname = parts[3]
+                binders = self._incoming_params.get((fn_id, pos, pname), [])
+                if binders:
+                    resolved = set()
+                    for bkind, bcid in binders:
+                        resolved.update(
+                            self._resolve_with_suffix(bkind, bcid, suffix, next_visiting)
+                        )
+                    out = frozenset(resolved) if resolved else frozenset({cache_key})
+                else:
+                    out = frozenset({cache_key})
+            else:
+                out = frozenset({cache_key})
+        else:
+            out = frozenset({cache_key})
+
+        if not visiting:
+            self._origin_cache[cache_key] = out
+        return out
+
+    def _matches_returned_container(
+        self,
+        caller_origins: frozenset[tuple[str, str]],
+        producer_origins: frozenset[tuple[str, str]],
+    ) -> bool:
+        for ok, ocid in caller_origins:
+            if ok != "return_call":
+                continue
+            base_cid, suffix = _split_container_suffix(ocid)
+            parts = base_cid.split("|", 3)
+            if len(parts) != 4:
+                continue
+            callee_id = parts[3]
+            callee_facts = self.function_facts.get(callee_id)
+            if callee_facts is None:
+                continue
+            for rk, rcid in callee_facts.returned_dict_containers:
+                ret_origins = self._resolve_with_suffix(rk, rcid, suffix, frozenset())
+                if ret_origins & producer_origins:
+                    return True
+        return False
+
+    def events_compatible(
+        self,
+        ea: _SymbolEvent,
+        eb: _SymbolEvent,
+    ) -> bool:
+        if not (ea.is_dict_key and eb.is_dict_key):
+            return True
+        if not ea.container_kind or not eb.container_kind:
+            return False
+        oa = self.resolve_origins(ea.container_kind, ea.container_id)
+        ob = self.resolve_origins(eb.container_kind, eb.container_id)
+        if oa & ob:
+            return True
+        if self._matches_returned_container(oa, ob) or self._matches_returned_container(ob, oa):
+            return True
+        return False
+
+
 def _evaluate_shared_variables(
     flag_a: str,
     flag_b: str,
@@ -3900,6 +4751,9 @@ def _evaluate_shared_variables(
     pos_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
     neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
     third_flag_observations: list[dict[str, Any]] | None = None,
+    caller_guard_contexts: dict[tuple[str, str], list[tuple[BranchContext, str | None, bool]]] | None = None,
+    dict_container_resolver: _DictContainerResolver | None = None,
+    uncertain_observations: list[str] | None = None,
 ) -> tuple[int, list[str], list[RiskEvidence]]:
     all_direct_fns = {fn_id for fns in flag_direct_fns.values() for fn_id in fns}
     graph_symbols = {
@@ -3926,13 +4780,27 @@ def _evaluate_shared_variables(
     total_pts = 0
     conflicting_symbols: list[str] = []
     evidences: list[RiskEvidence] = []
+    unverified_dict_symbols: set[str] = set()
+    resolver = dict_container_resolver or _DictContainerResolver(function_facts)
 
     for sym in candidate_symbols:
         events_a = _collect_symbol_events(
-            sym, reach_a, function_facts, flag_a, flag_b, all_direct_fns
+            sym,
+            reach_a,
+            function_facts,
+            flag_a,
+            flag_b,
+            all_direct_fns,
+            caller_guard_contexts=caller_guard_contexts,
         )
         events_b = _collect_symbol_events(
-            sym, reach_b, function_facts, flag_b, flag_a, all_direct_fns
+            sym,
+            reach_b,
+            function_facts,
+            flag_b,
+            flag_a,
+            all_direct_fns,
+            caller_guard_contexts=caller_guard_contexts,
         )
         if not events_a or not events_b:
             continue
@@ -3946,6 +4814,8 @@ def _evaluate_shared_variables(
             neg_guard_flag_map=neg_guard_flag_map,
             function_facts=function_facts,
             third_flag_observations=third_flag_observations,
+            dict_container_resolver=resolver,
+            unverified_dict_symbols=unverified_dict_symbols,
         )
         if classification is None:
             continue
@@ -3964,6 +4834,9 @@ def _evaluate_shared_variables(
             anchor_file = node_attrs.get("file", "")
             anchor_fn_name = node_attrs.get("label", anchor_fn_id)
         ev_details: dict[str, Any] = {"access_pattern": pattern, "symbol": sym}
+        if "@" in anchor_event.event_id:
+            ev_details["caller_guarded"] = True
+            ev_details["caller_guard_site"] = anchor_event.event_id.split("@", 1)[1]
         if sym.startswith("orm:") or getattr(anchor_event, "is_orm", False):
             ev_details.update(
                 {
@@ -3993,6 +4866,14 @@ def _evaluate_shared_variables(
             )
         )
 
+    if unverified_dict_symbols and uncertain_observations is not None:
+        keys_text = ", ".join(sorted(unverified_dict_symbols))
+        uncertain_observations.append(
+            f"Dictionary key name(s) ({keys_text}) match across flag branches, "
+            "but static container identity could not link them to the same dictionary object "
+            "(excluded from confirmed shared state)."
+        )
+
     return min(35, total_pts), conflicting_symbols, evidences
 
 
@@ -4003,6 +4884,7 @@ def _collect_symbol_events(
     target_flag: str,
     other_flag: str,
     all_direct_fns: set[str],
+    caller_guard_contexts: dict[tuple[str, str], list[tuple[BranchContext, str | None, bool]]] | None = None,
 ) -> list[tuple[str, _SymbolEvent]]:
     collected: list[tuple[str, _SymbolEvent]] = []
     for fn_id in sorted(fn_ids):
@@ -4010,15 +4892,72 @@ def _collect_symbol_events(
         if not facts:
             continue
         is_direct_fn = fn_id in all_direct_fns
+        caller_entries = (
+            caller_guard_contexts.get((target_flag, fn_id))
+            if caller_guard_contexts is not None
+            else None
+        )
         for ev in facts.symbol_events:
             if ev.symbol != symbol:
                 continue
-            ctx = dict(ev.branch_context)
-            # In a function that directly checks flags, events inside an unrelated flag's branch
-            # (i.e. neither unconditional nor mentioning target_flag) do not belong to target_flag.
-            if is_direct_fn and ctx and target_flag not in ctx:
+            if not caller_entries:
+                ctx = dict(ev.branch_context)
+                # In a function that directly checks flags, events inside an unrelated flag's branch
+                # (i.e. neither unconditional nor mentioning target_flag) do not belong to target_flag.
+                if is_direct_fn and ctx and target_flag not in ctx:
+                    continue
+                collected.append((fn_id, ev))
                 continue
-            collected.append((fn_id, ev))
+
+            for guard_ctx, origin_site, has_guard in caller_entries:
+                if not has_guard:
+                    ctx = dict(ev.branch_context)
+                    if is_direct_fn and ctx and target_flag not in ctx:
+                        continue
+                    collected.append((fn_id, ev))
+                    continue
+
+                eff_ctx = _merge_branch_context(guard_ctx, list(ev.branch_context))
+                if eff_ctx is None:
+                    continue
+                base_clauses = (
+                    ev.condition_clauses
+                    if ev.condition_clauses
+                    else ((ev.branch_context,) if ev.branch_context else ((),))
+                )
+                eff_clauses = _and_dnf((guard_ctx,), base_clauses)
+                if not eff_clauses:
+                    continue
+                eff_logic = _classify_clauses_logic(
+                    eff_clauses, ev.condition_logic, ev.uncertain_conditions
+                )
+                site_suffix = f"@{origin_site}" if origin_site else ""
+                collected.append(
+                    (
+                        fn_id,
+                        _SymbolEvent(
+                            symbol=ev.symbol,
+                            mode=ev.mode,
+                            line_number=ev.line_number,
+                            flag_name=ev.flag_name or target_flag,
+                            flag_state=True if ev.flag_state is None else ev.flag_state,
+                            value_kind=ev.value_kind,
+                            branch_context=eff_ctx,
+                            event_id=f"{ev.event_id}{site_suffix}",
+                            controlling_flag=ev.controlling_flag or target_flag,
+                            condition_clauses=eff_clauses,
+                            condition_logic=eff_logic,
+                            positive_guard_symbols=ev.positive_guard_symbols,
+                            negative_guard_symbols=ev.negative_guard_symbols,
+                            uncertain_conditions=ev.uncertain_conditions,
+                            orm_operation=ev.orm_operation,
+                            is_orm=ev.is_orm,
+                            is_dict_key=ev.is_dict_key,
+                            container_kind=ev.container_kind,
+                            container_id=ev.container_id,
+                        ),
+                    )
+                )
     return collected
 
 
@@ -4118,6 +5057,8 @@ def _classify_symbol_conflict(
     neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
     function_facts: dict[str, _FunctionFacts] | None = None,
     third_flag_observations: list[dict[str, Any]] | None = None,
+    dict_container_resolver: _DictContainerResolver | None = None,
+    unverified_dict_symbols: set[str] | None = None,
 ) -> tuple[str, int, str, str, _SymbolEvent, str] | None:
     """Detect whether a shared symbol varies across flag branches and conflicts."""
     pos_guard_flag_map = pos_guard_flag_map or {}
@@ -4126,6 +5067,12 @@ def _classify_symbol_conflict(
         ev.is_orm or ev.symbol.startswith("orm:")
         for _fn, ev in [*events_a, *events_b]
     )
+    rejected_due_to_container = False
+
+    def _is_container_compatible(ea: _SymbolEvent, eb: _SymbolEvent) -> bool:
+        if dict_container_resolver is None:
+            return True
+        return dict_container_resolver.events_compatible(ea, eb)
 
     # Check both directions for CONDITIONAL_OMIT -> READ (non-ORM in-process state only)
     if not is_orm_symbol:
@@ -4172,19 +5119,33 @@ def _classify_symbol_conflict(
                 for fn, e in cons_reads
                 if not e.is_defensive_check and e.symbol not in e.guarded_by
             ]
-            if false_writes and not true_writes and unsafe_cons_reads:
-                fn_id, anchor = false_writes[0]
-                return (
-                    "CONDITIONAL_OMIT -> READ_REQUIRED",
-                    30,
-                    "HIGH",
-                    fn_id,
-                    anchor,
-                    (
-                        f"When {f_prod} is enabled, setting '{anchor.symbol}' is skipped "
-                        f"(only populated when {f_prod} is off), while {f_cons}'s path reads it without a defensive presence guard."
-                    ),
-                )
+            if false_writes and unsafe_cons_reads:
+                compat_omit_pairs = [
+                    (ffn, fw, rfn, er)
+                    for ffn, fw in false_writes
+                    for rfn, er in unsafe_cons_reads
+                    if fw.event_id != er.event_id and _is_container_compatible(fw, er)
+                ]
+                compat_omit_pairs = [
+                    (ffn, fw, rfn, er)
+                    for ffn, fw, rfn, er in compat_omit_pairs
+                    if not any(_is_container_compatible(fw, tw) for _tfn, tw in true_writes)
+                ]
+                if compat_omit_pairs:
+                    fn_id, anchor, _rfn, _er = compat_omit_pairs[0]
+                    return (
+                        "CONDITIONAL_OMIT -> READ_REQUIRED",
+                        30,
+                        "HIGH",
+                        fn_id,
+                        anchor,
+                        (
+                            f"When {f_prod} is enabled, setting '{anchor.symbol}' is skipped "
+                            f"(only populated when {f_prod} is off), while {f_cons}'s path reads it without a defensive presence guard."
+                        ),
+                    )
+                if not true_writes:
+                    rejected_due_to_container = True
 
     # Check flag-dependent WRITE_WRITE (ignore identical physical AST write shared under nested conditions)
     raw_writes_a = [
@@ -4215,12 +5176,19 @@ def _classify_symbol_conflict(
         function_facts=function_facts,
         target_label="write operation",
     )
-    distinct_write_pairs = [
+    raw_write_pairs = [
         (fn_a, ea, fn_b, eb)
         for fn_a, ea in true_writes_a
         for fn_b, eb in true_writes_b
         if (fn_a != fn_b) or not ea.event_id or not eb.event_id or (ea.event_id != eb.event_id)
     ]
+    distinct_write_pairs = [
+        (fn_a, ea, fn_b, eb)
+        for fn_a, ea, fn_b, eb in raw_write_pairs
+        if _is_container_compatible(ea, eb)
+    ]
+    if raw_write_pairs and not distinct_write_pairs:
+        rejected_due_to_container = True
     if distinct_write_pairs:
         fn_id, anchor, _fn_b, eb = distinct_write_pairs[0]
         if is_orm_symbol:
@@ -4271,7 +5239,7 @@ def _classify_symbol_conflict(
             target_label="read operation",
         )
         # Exclude intra-block self-pairs where both write and read belong exclusively to one inner flag branch
-        distinct_cond_wr = [
+        raw_distinct_cond_wr = [
             (fn_w, ew, fn_r, er)
             for fn_w, ew in cond_writes
             for fn_r, er in cond_reads
@@ -4283,6 +5251,13 @@ def _classify_symbol_conflict(
                 and ew.controlling_flag is not None
             )
         ]
+        distinct_cond_wr = [
+            (fn_w, ew, fn_r, er)
+            for fn_w, ew, fn_r, er in raw_distinct_cond_wr
+            if _is_container_compatible(ew, er)
+        ]
+        if raw_distinct_cond_wr and not distinct_cond_wr:
+            rejected_due_to_container = True
         # If writer explicitly sets value to None (disable/clear) and every consumer read is guarded, skip warning.
         only_nulling_writes = bool(distinct_cond_wr) and all(
             ew.value_kind == "none" for _fnw, ew, _fnr, _er in distinct_cond_wr
@@ -4326,17 +5301,25 @@ def _classify_symbol_conflict(
             for fn, e in r_evs
             if e.mode == "READ" and not e.branch_context
         ]
-        cross_fn_uncond_reads = [
-            (fn_r, e_r)
-            for fn_r, e_r in uncond_reads
-            if any(fn_r != fn_w for fn_w, _ in cond_writes)
+        raw_cross_fn_uncond_reads = [
+            (fn_w, ew, fn_r, er)
+            for fn_w, ew in cond_writes
+            for fn_r, er in uncond_reads
+            if fn_r != fn_w
         ]
-        if cond_writes and cross_fn_uncond_reads:
-            fn_id, anchor = cond_writes[0]
+        compat_uncond_pairs = [
+            (fn_w, ew, fn_r, er)
+            for fn_w, ew, fn_r, er in raw_cross_fn_uncond_reads
+            if _is_container_compatible(ew, er)
+        ]
+        if raw_cross_fn_uncond_reads and not compat_uncond_pairs:
+            rejected_due_to_container = True
+        if compat_uncond_pairs:
+            fn_id, anchor, _fn_r, er = compat_uncond_pairs[0]
             if is_orm_symbol:
                 model_name = anchor.symbol.removeprefix("orm:")
                 w_op = anchor.orm_operation or "write"
-                r_op = cross_fn_uncond_reads[0][1].orm_operation or "read"
+                r_op = er.orm_operation or "read"
                 return (
                     "ORM_WRITE_READ_UNCONDITIONAL",
                     8,
@@ -4357,6 +5340,10 @@ def _classify_symbol_conflict(
                 f"{f_writer} mutates '{anchor.symbol}', which is read unconditionally in {f_reader}'s function.",
             )
 
+    if rejected_due_to_container and unverified_dict_symbols is not None:
+        sample_ev = events_a[0][1] if events_a else events_b[0][1]
+        unverified_dict_symbols.add(sample_ev.symbol)
+
     # Flag-invariant writes (executed before any flag check) do not create a flag-interaction conflict.
     return None
 
@@ -4376,6 +5363,7 @@ def _evaluate_exception_paths(
     neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
     third_flag_observations: list[dict[str, Any]] | None = None,
     uncertain_observations: list[str] | None = None,
+    caller_guard_contexts: dict[tuple[str, str], list[tuple[BranchContext, str | None, bool]]] | None = None,
 ) -> tuple[int, list[str], list[RiskEvidence]]:
     total_pts = 0
     labels: list[str] = []
@@ -4394,6 +5382,19 @@ def _evaluate_exception_paths(
             if not facts:
                 continue
             is_direct_fn = fn_id in all_direct_fns
+            caller_entries = (
+                caller_guard_contexts.get((flag_owner, fn_id))
+                if caller_guard_contexts is not None
+                else None
+            )
+            guarded_caller_clauses: tuple[BranchContext, ...] = (
+                tuple(dict.fromkeys(g_ctx for g_ctx, _os, has_g in caller_entries if has_g and g_ctx))
+                if caller_entries
+                else ()
+            )
+            has_unguarded_entry = bool(
+                not caller_entries or any(not has_g for _g, _os, has_g in caller_entries)
+            )
             for exc in facts.exception_events:
                 if exc.uncertain_conditions and uncertain_observations is not None:
                     uncertain_observations.extend(exc.uncertain_conditions)
@@ -4402,9 +5403,17 @@ def _evaluate_exception_paths(
                     if exc.condition_clauses
                     else ((exc.branch_context,) if exc.branch_context else ((),))
                 )
-                eff_clauses = _resolve_event_flag_clauses(
+                raw_eff_clauses = _resolve_event_flag_clauses(
                     exc, pos_guard_flag_map, neg_guard_flag_map
                 )
+                if guarded_caller_clauses:
+                    inherited = _and_dnf(guarded_caller_clauses, raw_eff_clauses)
+                    if has_unguarded_entry:
+                        eff_clauses = tuple(dict.fromkeys([*raw_eff_clauses, *inherited]))
+                    else:
+                        eff_clauses = inherited or raw_eff_clauses
+                else:
+                    eff_clauses = raw_eff_clauses
                 # Filter out clauses incompatible with BOTH enabled or irrelevant in direct fns
                 relevant_clauses: list[BranchContext] = []
                 for clause in eff_clauses:

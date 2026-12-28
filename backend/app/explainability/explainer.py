@@ -153,6 +153,10 @@ def _build_explanation_item(
         for note in uncertain_notes
     )
     has_bool_uncertainty = any("Mixed OR" in note or "boolean" in note for note in uncertain_notes)
+    has_dict_uncertainty = any(
+        "dictionary" in note.lower() and "identity" in note.lower()
+        for note in uncertain_notes
+    )
     if requires_third:
         sentences.append(
             f"{flag_a} and {flag_b} were classified as {risk_level} risk "
@@ -212,6 +216,11 @@ def _build_explanation_item(
                 f"{flag_a} and {flag_b} were classified as {risk_level} risk "
                 f"(heuristic score {risk_score}/100) with static ORM call(s) whose model identity cannot be resolved without runtime types."
             )
+        elif has_dict_uncertainty and not has_bool_uncertainty:
+            sentences.append(
+                f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                f"(heuristic score {risk_score}/100) with structural coupling only; matching dictionary key name(s) could not be linked to a shared dictionary object."
+            )
         else:
             sentences.append(
                 f"{flag_a} and {flag_b} were classified as {risk_level} risk "
@@ -238,9 +247,19 @@ def _build_explanation_item(
             f"connecting {flag_a} and {flag_b}, with no shared in-process state detected."
         )
     elif prec_evs:
+        prec_kinds = {
+            (item.get("details") or {}).get("precedence_kind", "if_elif")
+            for item in prec_evs
+        }
+        if all(pk.startswith("early_") for pk in prec_kinds):
+            prec_desc = "sequential early-return/raise conditional precedence"
+        elif any(pk.startswith("early_") for pk in prec_kinds):
+            prec_desc = "conditional branch/early-exit precedence"
+        else:
+            prec_desc = "mutually exclusive if/elif conditional precedence"
         sentences.append(
             f"{flag_a} and {flag_b} were classified as {risk_level} risk "
-            f"(heuristic score {risk_score}/100) due to mutually exclusive if/elif conditional precedence."
+            f"(heuristic score {risk_score}/100) due to {prec_desc}."
         )
     else:
         sentences.append(
@@ -272,7 +291,10 @@ def _build_explanation_item(
                 guard_parts.append(f"negative({', '.join(neg_g)})")
             sentences.append(f"Inferred guard polarities: {'; '.join(guard_parts)}.")
     for note in multi_ctx.get("uncertain_conditions") or []:
-        sentences.append(f"Uncertain condition: {note}")
+        if "dictionary" in note.lower() and "identity" in note.lower():
+            sentences.append(f"Low-confidence observation: {note}")
+        else:
+            sentences.append(f"Uncertain condition: {note}")
     for mg in multi_guard_evs:
         msg = mg.get("summary") or ""
         if msg and msg not in sentences:
