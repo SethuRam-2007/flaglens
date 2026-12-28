@@ -1825,6 +1825,244 @@ def check_orm_false_attribution_and_orchestrator_precision():
     return True
 
 
+def check_mutually_exclusive_branch_precision():
+    """Verify mutually exclusive branches avoid spurious risk points while preserving true conflicts."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "models.py").write_text(
+            "from django.db import models\n"
+            "\n"
+            "class Question(models.Model):\n"
+            "    is_spam = models.BooleanField(default=False)\n"
+            "\n"
+            "    def mark_as_spam(self):\n"
+            "        self.is_spam = True\n"
+            "        self.save()\n",
+            encoding="utf-8",
+        )
+        (root / "helpers.py").write_text(
+            "SHARED_STATE = {'rate': 1}\n"
+            "SEP_STATE = {'mode': 'old'}\n"
+            "\n"
+            "def leaf_a():\n"
+            "    return 'a'\n"
+            "\n"
+            "def leaf_b():\n"
+            "    return 'b'\n"
+            "\n"
+            "def sumo_bot():\n"
+            "    return 'bot'\n"
+            "\n"
+            "def flag_q(question, by_user=None):\n"
+            "    return question.id\n"
+            "\n"
+            "def classify_q(question):\n"
+            "    _ = sumo_bot()\n"
+            "    question.mark_as_spam()\n",
+            encoding="utf-8",
+        )
+        (root / "flows.py").write_text(
+            "from models import Question\n"
+            "from helpers import SHARED_STATE, SEP_STATE, leaf_a, leaf_b, sumo_bot, flag_q, classify_q\n"
+            "\n"
+            "# 1. Simple if/elif exclusivity\n"
+            "def simple_elif():\n"
+            "    if is_enabled('SIMP_A'):\n"
+            "        return leaf_a()\n"
+            "    elif is_enabled('SIMP_B'):\n"
+            "        return leaf_b()\n"
+            "    return None\n"
+            "\n"
+            "# 2. Nested if/elif exclusivity\n"
+            "def nested_elif():\n"
+            "    if is_enabled('GATE_OUTER'):\n"
+            "        if is_enabled('NEST_A'):\n"
+            "            return leaf_a()\n"
+            "        elif is_enabled('NEST_B'):\n"
+            "            return leaf_b()\n"
+            "    return None\n"
+            "\n"
+            "# 3. If/else with negated flag\n"
+            "def negated_else():\n"
+            "    if not is_enabled('NEG_A'):\n"
+            "        if is_enabled('NEG_B'):\n"
+            "            return leaf_b()\n"
+            "    else:\n"
+            "        return leaf_a()\n"
+            "    return None\n"
+            "\n"
+            "# 4. Same function with independent flag interactions elsewhere\n"
+            "def mixed_same_and_elsewhere():\n"
+            "    if is_enabled('MIX_A'):\n"
+            "        leaf_a()\n"
+            "    elif is_enabled('MIX_B'):\n"
+            "        leaf_b()\n"
+            "\n"
+            "def mixed_independent():\n"
+            "    if is_enabled('MIX_A'):\n"
+            "        leaf_a()\n"
+            "    if is_enabled('MIX_B'):\n"
+            "        leaf_b()\n"
+            "\n"
+            "# 5. Shared state outside exclusive branches\n"
+            "def shared_outside():\n"
+            "    if is_enabled('OUT_A'):\n"
+            "        leaf_a()\n"
+            "    elif is_enabled('OUT_B'):\n"
+            "        leaf_b()\n"
+            "    if is_enabled('OUT_A'):\n"
+            "        SHARED_STATE['rate'] = None\n"
+            "    if is_enabled('OUT_B'):\n"
+            "        if not SHARED_STATE['rate']:\n"
+            "            raise ValueError('rate missing')\n"
+            "\n"
+            "# 6. Separate function invocations (must NOT assume global exclusivity)\n"
+            "def sep_task_one():\n"
+            "    if is_enabled('SEP_A'):\n"
+            "        SEP_STATE['mode'] = None\n"
+            "    elif is_enabled('SEP_B'):\n"
+            "        return SEP_STATE.get('mode')\n"
+            "\n"
+            "def sep_task_two():\n"
+            "    if is_enabled('SEP_B'):\n"
+            "        if not SEP_STATE['mode']:\n"
+            "            raise RuntimeError('sep mode missing')\n"
+            "\n"
+            "# 7. Early-return precedence (benign vs harmful enforcement suppression)\n"
+            "def benign_early_ret():\n"
+            "    if is_enabled('EARLY_SKIP'):\n"
+            "        return leaf_a()\n"
+            "    if is_enabled('EARLY_NEXT'):\n"
+            "        return leaf_b()\n"
+            "    return None\n"
+            "\n"
+            "def harmful_early_ret():\n"
+            "    if is_enabled('BYPASS_FAST'):\n"
+            "        return leaf_a()\n"
+            "    if is_enabled('ENFORCE_REVIEW'):\n"
+            "        return leaf_b()\n"
+            "    return None\n"
+            "\n"
+            "# 8. Multi-flag conditions\n"
+            "def multi_flag_branches():\n"
+            "    if is_enabled('MULTI_A') and is_enabled('MULTI_B'):\n"
+            "        leaf_a()\n"
+            "    elif is_enabled('MULTI_C'):\n"
+            "        leaf_b()\n"
+            "\n"
+            "def multi_flag_exclusive():\n"
+            "    if is_enabled('TRI_A') and is_enabled('TRI_B'):\n"
+            "        leaf_a()\n"
+            "    if not is_enabled('TRI_A'):\n"
+            "        if is_enabled('TRI_C'):\n"
+            "            leaf_b()\n"
+            "\n"
+            "# 10. Kitsune-like question_classifier pattern\n"
+            "def kitsune_like_classifier(qid):\n"
+            "    q = Question.objects.get(id=qid)\n"
+            "    if is_enabled('KC_PRIMARY'):\n"
+            "        classify_q(q)\n"
+            "    elif is_enabled('KC_FALLBACK'):\n"
+            "        flag_q(q, by_user=sumo_bot())\n"
+            "\n"
+            "def kitsune_like_queue(q: Question):\n"
+            "    if not is_enabled('KC_PRIMARY'):\n"
+            "        return\n"
+            "    classify_q(q)\n",
+            encoding="utf-8",
+        )
+
+        report = detect_risks(root)
+        risks_path = root / "risks.json"
+        save_risks(report, risks_path)
+        expl_by_pair = {
+            e["pair_id"]: e
+            for e in generate_explanations(risks_path, project_root=root).to_dict()["explanations"]
+        }
+
+        # 1. Simple if/elif
+        p1 = _find_pair(report, "SIMP_A", "SIMP_B")
+        assert p1 is not None and p1.risk_level == "LOW", p1
+        assert p1.score_breakdown["conditional_path"] == 0, p1.score_breakdown
+        assert any(ev.signal_type == "SHARED_FUNCTION" for ev in p1.evidence), p1.evidence
+        assert any(
+            ev.signal_type == "CONDITIONAL_PRECEDENCE"
+            and (ev.details or {}).get("precedence_kind") == "if_elif"
+            for ev in p1.evidence
+        ), p1.evidence
+        assert "mutually exclusive" in expl_by_pair[p1.pair_id]["explanation"].lower()
+        assert "cannot execute together" in expl_by_pair[p1.pair_id]["explanation"].lower()
+
+        # 2. Nested if/elif
+        p2 = _find_pair(report, "NEST_A", "NEST_B")
+        assert p2 is not None and p2.risk_level == "LOW", p2
+        assert p2.score_breakdown["conditional_path"] == 0, p2.score_breakdown
+        assert any(
+            ev.signal_type == "CONDITIONAL_PRECEDENCE"
+            and (ev.details or {}).get("outer_guards") == {"GATE_OUTER": True}
+            for ev in p2.evidence
+        ), p2.evidence
+
+        # 3. If/else with negated flag
+        p3 = _find_pair(report, "NEG_A", "NEG_B")
+        assert p3 is not None and p3.risk_level == "LOW", p3
+        assert p3.score_breakdown["conditional_path"] == 0, p3.score_breakdown
+        assert p3.shared_symbols == [], p3
+        assert any(
+            ev.signal_type == "CONDITIONAL_PRECEDENCE"
+            and (ev.details or {}).get("precedence_kind") == "if_else"
+            for ev in p3.evidence
+        ), p3.evidence
+
+        # 4. Same function + independent interaction elsewhere
+        p4 = _find_pair(report, "MIX_A", "MIX_B")
+        assert p4 is not None and p4.score_breakdown["conditional_path"] == 10, p4
+
+        # 5. Shared state outside exclusive branches preserved
+        p5 = _find_pair(report, "OUT_A", "OUT_B")
+        assert p5 is not None and p5.risk_level == "HIGH", p5
+        assert "rate" in p5.shared_symbols, p5
+
+        # 6. Separate function invocations preserve cross-task conflict
+        p6 = _find_pair(report, "SEP_A", "SEP_B")
+        assert p6 is not None and p6.risk_level in {"MEDIUM", "HIGH"}, p6
+        assert "mode" in p6.shared_symbols, p6
+
+        # 7. Benign early return stays LOW without intra-fn conditional points; harmful stays MEDIUM
+        p7a = _find_pair(report, "EARLY_SKIP", "EARLY_NEXT")
+        assert p7a is not None and p7a.risk_level == "LOW", p7a
+        assert p7a.score_breakdown["conditional_path"] == 0, p7a
+        assert any(ev.signal_type == "CONDITIONAL_PRECEDENCE" for ev in p7a.evidence), p7a.evidence
+
+        p7b = _find_pair(report, "BYPASS_FAST", "ENFORCE_REVIEW")
+        assert p7b is not None and p7b.risk_level == "MEDIUM", p7b
+
+        # 8. Multi-flag: (MULTI_A and MULTI_B) vs MULTI_C can run together when MULTI_B=False,
+        # while (TRI_A) vs (not TRI_A and TRI_C) is mutually exclusive
+        p8_and = _find_pair(report, "MULTI_A", "MULTI_B")
+        assert p8_and is not None and p8_and.score_breakdown["conditional_path"] == 10, p8_and
+        p8_or = _find_pair(report, "MULTI_A", "MULTI_C")
+        assert p8_or is not None and p8_or.score_breakdown["conditional_path"] == 10, p8_or
+        p8_excl = _find_pair(report, "TRI_A", "TRI_C")
+        assert p8_excl is not None and p8_excl.score_breakdown["conditional_path"] == 0, p8_excl
+
+        # 10. Kitsune-like pattern
+        p10 = _find_pair(report, "KC_PRIMARY", "KC_FALLBACK")
+        assert p10 is not None and p10.risk_level == "LOW", p10
+        assert p10.risk_score == 15, p10
+        assert p10.shared_symbols == [], p10
+        assert p10.score_breakdown == {
+            "shared_function": 15,
+            "shared_state": 0,
+            "conditional_path": 0,
+            "exception_path": 0,
+        }, p10.score_breakdown
+        assert "mutually exclusive" in expl_by_pair[p10.pair_id]["explanation"].lower()
+
+    print("mutually exclusive branch precision regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
@@ -1834,6 +2072,7 @@ def main():
     ctrl_caller_ok = check_sequential_early_exit_and_caller_guarded_reasoning()
     dict_prov_ok = check_dict_container_identity_and_provenance()
     orm_false_attr_ok = check_orm_false_attribution_and_orchestrator_precision()
+    mut_excl_ok = check_mutually_exclusive_branch_precision()
     multi_ok = check_multi_flag_guard_and_explainability()
     orm_ok = check_orm_and_cross_module_risks()
     precision_ok = check_orm_precision_and_hardening()
@@ -1848,6 +2087,7 @@ def main():
         and ctrl_caller_ok
         and dict_prov_ok
         and orm_false_attr_ok
+        and mut_excl_ok
         and multi_ok
         and orm_ok
         and precision_ok

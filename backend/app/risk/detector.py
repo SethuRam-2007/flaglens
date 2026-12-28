@@ -158,6 +158,7 @@ class _FunctionFacts:
     param_names: tuple[str, ...] = ()
     kwonly_names: tuple[str, ...] = ()
     returned_dict_containers: tuple[tuple[str, str], ...] = ()
+    flag_branch_clauses: tuple[BranchContext, ...] = ()
 
     def __post_init__(self) -> None:
         if self.call_events is None:
@@ -1293,6 +1294,7 @@ class _FunctionBodyAnalyzer:
         ] = {}
         self._local_read_uses: dict[str, list[tuple[int, BranchContext, BranchContext, bool]]] = {}
         self._processed_elif_ids: set[int] = set()
+        self.flag_branch_clauses: list[BranchContext] = []
         self._event_seq: int = 0
         self._active_clauses: tuple[BranchContext, ...] = ((),)
         self._active_logic: str = ""
@@ -1403,6 +1405,7 @@ class _FunctionBodyAnalyzer:
             param_names=self._param_names,
             kwonly_names=self._kwonly_names,
             returned_dict_containers=tuple(dict.fromkeys(self.returned_dict_containers)),
+            flag_branch_clauses=tuple(dict.fromkeys(self.flag_branch_clauses)),
         )
 
     def _walk_block(
@@ -1418,6 +1421,7 @@ class _FunctionBodyAnalyzer:
         neg_path_guards: tuple[str, ...] = (),
         uncertain_notes: tuple[str, ...] = (),
         prior_terminators: tuple[tuple[int, str, bool, dict[str, Any], str, tuple[tuple[str, bool], ...]], ...] = (),
+        enclosing_else_guards: tuple[tuple[int, str, bool, dict[str, Any], tuple[tuple[str, bool], ...]], ...] = (),
     ) -> None:
         current_ctx = branch_ctx
         current_path = branch_path
@@ -1456,10 +1460,39 @@ class _FunctionBodyAnalyzer:
                     )
                 if parsed_clauses:
                     if flag_conds and id(stmt) not in self._processed_elif_ids:
-                        self._record_if_elif_precedence(stmt)
+                        self._record_if_elif_precedence(stmt, outer_ctx=current_path)
                     non_flag_guard_syms = self._extract_guard_symbols(
                         stmt.test, skip_flag_calls=True
                     )
+                    if (
+                        len(flag_conds) == 1
+                        and not non_flag_guard_syms
+                        and enclosing_else_guards
+                        and id(stmt) not in self._processed_elif_ids
+                    ):
+                        later_flag, later_state = flag_conds[0]
+                        if later_state is True:
+                            ops_later = self._summarize_branch_ops(stmt.body)
+                            for (
+                                earlier_line,
+                                earlier_flag,
+                                earlier_state,
+                                ops_earlier,
+                                outer_req,
+                            ) in enclosing_else_guards:
+                                if earlier_flag == later_flag:
+                                    continue
+                                self._record_if_else_precedence(
+                                    earlier_line=earlier_line,
+                                    later_line=stmt.lineno,
+                                    earlier_flag=earlier_flag,
+                                    later_flag=later_flag,
+                                    earlier_state=earlier_state,
+                                    later_state=later_state,
+                                    ops_earlier=ops_earlier,
+                                    ops_later=ops_later,
+                                    required_outer_flags=outer_req,
+                                )
                     if (
                         len(flag_conds) == 1
                         and not non_flag_guard_syms
@@ -1494,6 +1527,9 @@ class _FunctionBodyAnalyzer:
                                 required_outer_flags=outer_req,
                             )
                     body_clauses = _and_dnf(current_clauses, parsed_clauses)
+                    for clause in body_clauses:
+                        if clause:
+                            self.flag_branch_clauses.append(clause)
                     body_ctx = body_clauses[0] if len(body_clauses) == 1 else current_ctx
                     body_path = (
                         _merge_branch_path(current_path, flag_conds)
@@ -1526,6 +1562,22 @@ class _FunctionBodyAnalyzer:
                     body_pos_guards = current_pos_guards | set(pos_cond_syms)
                     body_pos_path = tuple(dict.fromkeys([*current_pos_path, *raw_pos_cond]))
                     body_neg_path = tuple(dict.fromkeys([*current_neg_path, *raw_neg_cond]))
+                    body_enclosing = list(enclosing_else_guards)
+                    if (
+                        stmt.orelse
+                        and len(flag_conds) == 1
+                        and not non_flag_guard_syms
+                        and flag_conds[0][1] is False
+                    ):
+                        body_enclosing.append(
+                            (
+                                stmt.lineno,
+                                flag_conds[0][0],
+                                True,
+                                self._summarize_branch_ops(stmt.orelse),
+                                tuple((f, s) for f, s in current_path if f != flag_conds[0][0]),
+                            )
+                        )
                     if body_clauses and body_path is not None:
                         self._walk_block(
                             stmt.body,
@@ -1539,6 +1591,7 @@ class _FunctionBodyAnalyzer:
                             neg_path_guards=body_neg_path,
                             uncertain_notes=next_uncertain,
                             prior_terminators=tuple(active_terminators),
+                            enclosing_else_guards=tuple(body_enclosing),
                         )
                         _sync_active_state()
 
@@ -1553,6 +1606,24 @@ class _FunctionBodyAnalyzer:
                         )
                         else_logic = _classify_clauses_logic(else_clauses, current_logic, next_uncertain)
                         if stmt.orelse:
+                            for clause in else_clauses:
+                                if clause:
+                                    self.flag_branch_clauses.append(clause)
+                            else_enclosing = list(enclosing_else_guards)
+                            if (
+                                len(flag_conds) == 1
+                                and not non_flag_guard_syms
+                                and flag_conds[0][1] is True
+                            ):
+                                else_enclosing.append(
+                                    (
+                                        stmt.lineno,
+                                        flag_conds[0][0],
+                                        True,
+                                        self._summarize_branch_ops(stmt.body),
+                                        tuple((f, s) for f, s in current_path if f != flag_conds[0][0]),
+                                    )
+                                )
                             if else_clauses and else_path is not None:
                                 self._walk_block(
                                     stmt.orelse,
@@ -1566,6 +1637,7 @@ class _FunctionBodyAnalyzer:
                                     neg_path_guards=current_neg_path,
                                     uncertain_notes=next_uncertain,
                                     prior_terminators=tuple(active_terminators),
+                                    enclosing_else_guards=tuple(else_enclosing),
                                 )
                                 _sync_active_state()
                         elif _always_exits(stmt.body) and else_clauses and else_path is not None:
@@ -3286,7 +3358,9 @@ class _FunctionBodyAnalyzer:
             return _string_constant(expr.args[0])
         return None
 
-    def _record_if_elif_precedence(self, root_if: ast.If) -> None:
+    def _record_if_elif_precedence(
+        self, root_if: ast.If, outer_ctx: BranchContext = ()
+    ) -> None:
         """Identify mutually exclusive flag-controlled if/elif chains and classify suppression risk."""
         chain: list[tuple[int, str, bool, list[ast.stmt]]] = []
         node: ast.If | None = root_if
@@ -3328,6 +3402,9 @@ class _FunctionBodyAnalyzer:
                     shared_targets=shared_targets,
                 )
                 suppression_kind, confidence, points, reason, conf_limitation = classification
+                outer_req = tuple(
+                    (f, s) for f, s in outer_ctx if f not in {flag_i, flag_j}
+                )
                 self.precedence_events.append(
                     _PrecedenceEvent(
                         earlier_flag=flag_i,
@@ -3345,8 +3422,66 @@ class _FunctionBodyAnalyzer:
                         reason=reason,
                         confidence_limitation=conf_limitation,
                         precedence_kind="if_elif",
+                        required_outer_flags=outer_req,
                     )
                 )
+
+    def _record_if_else_precedence(
+        self,
+        *,
+        earlier_line: int,
+        later_line: int,
+        earlier_flag: str,
+        later_flag: str,
+        earlier_state: bool,
+        later_state: bool,
+        ops_earlier: dict[str, Any],
+        ops_later: dict[str, Any],
+        required_outer_flags: tuple[tuple[str, bool], ...] = (),
+    ) -> None:
+        key = (earlier_flag, later_flag, earlier_line, later_line)
+        if key in self._seen_precedence_keys:
+            return
+        self._seen_precedence_keys.add(key)
+
+        shared_targets = tuple(sorted(ops_earlier["writes"] & ops_later["writes"]))
+        suppression_kind, confidence, points, reason, conf_limitation = (
+            _classify_precedence_pair(
+                earlier_flag=earlier_flag,
+                later_flag=later_flag,
+                earlier_state=earlier_state,
+                later_state=later_state,
+                ops_earlier=ops_earlier,
+                ops_later=ops_later,
+                shared_targets=shared_targets,
+            )
+        )
+        if required_outer_flags and suppression_kind == "potentially_harmful_suppression":
+            suppression_kind = "uncertain_precedence"
+            confidence = "LOW"
+            points = 0
+        if reason.startswith("Mutual exclusion in if/elif"):
+            reason = reason.replace("if/elif", "if/else", 1)
+        self.precedence_events.append(
+            _PrecedenceEvent(
+                earlier_flag=earlier_flag,
+                later_flag=later_flag,
+                earlier_state=earlier_state,
+                later_state=later_state,
+                earlier_line=earlier_line,
+                later_line=later_line,
+                earlier_summary=ops_earlier["summary"],
+                later_summary=ops_later["summary"],
+                shared_targets=shared_targets,
+                suppression_kind=suppression_kind,
+                confidence=confidence,
+                points=points,
+                reason=reason,
+                confidence_limitation=conf_limitation,
+                precedence_kind="if_else",
+                required_outer_flags=required_outer_flags,
+            )
+        )
 
     def _record_early_exit_precedence(
         self,
@@ -4119,25 +4254,36 @@ def _evaluate_pair(
                 if exc.uncertain_conditions:
                     uncertain_observations.extend(exc.uncertain_conditions)
 
-        s_cond += 10
-        anchor_same_fn_id = resolved_same_fn[0]
-        fn_facts = function_facts[anchor_same_fn_id]
-        evidence.append(
-            RiskEvidence(
-                evidence_id=next_evidence_id(),
-                signal_type="CONDITIONAL_PATH",
-                severity="MEDIUM",
-                points=10,
-                file_path=fn_facts.file_name,
-                function_name=fn_facts.function_name,
-                line_number=None,
-                symbol=fn_facts.function_name,
-                involved_flags=pair_flags,
-                graph_path=[f"flag:{flag_a}", anchor_same_fn_id, f"flag:{flag_b}"],
-                summary=f"Both flags branch inside the same function '{fn_facts.function_name}'.",
-                details={"branch_scope": "intra_function"},
-            )
+        all_same_fn_exclusive = all(
+            _are_flags_mutually_exclusive_in_fn(function_facts[fn_id], flag_a, flag_b)
+            for fn_id in resolved_same_fn
         )
+        has_harmful_prec = any(
+            prec.suppression_kind == "potentially_harmful_suppression"
+            and {prec.earlier_flag, prec.later_flag} == {flag_a, flag_b}
+            for fn_id in resolved_same_fn
+            for prec in function_facts[fn_id].precedence_events
+        )
+        if not (all_same_fn_exclusive and not has_harmful_prec):
+            s_cond += 10
+            anchor_same_fn_id = resolved_same_fn[0]
+            fn_facts = function_facts[anchor_same_fn_id]
+            evidence.append(
+                RiskEvidence(
+                    evidence_id=next_evidence_id(),
+                    signal_type="CONDITIONAL_PATH",
+                    severity="MEDIUM",
+                    points=10,
+                    file_path=fn_facts.file_name,
+                    function_name=fn_facts.function_name,
+                    line_number=None,
+                    symbol=fn_facts.function_name,
+                    involved_flags=pair_flags,
+                    graph_path=[f"flag:{flag_a}", anchor_same_fn_id, f"flag:{flag_b}"],
+                    summary=f"Both flags branch inside the same function '{fn_facts.function_name}'.",
+                    details={"branch_scope": "intra_function"},
+                )
+            )
 
     pair_set = {flag_a, flag_b}
     for fn_id in resolved_same_fn:
@@ -4159,6 +4305,11 @@ def _evaluate_pair(
                 why_text = (
                     f"Earlier branch '{prec.earlier_flag}' returns early, "
                     f"preventing '{prec.later_flag}' ({prec.later_summary}) from executing when both are enabled."
+                )
+            elif prec.precedence_kind == "if_else":
+                why_text = (
+                    f"Enabling '{prec.earlier_flag}' selects the mutually exclusive branch, "
+                    f"preventing '{prec.later_flag}' ({prec.later_summary}) from executing in the same invocation."
                 )
             else:
                 why_text = (
@@ -4477,6 +4628,14 @@ def _find_common_orchestrators(
             subtree = {node_id} | node_desc
             if direct_a.isdisjoint(subtree) or direct_b.isdisjoint(subtree):
                 continue
+            if (
+                node_id in direct_a
+                and node_id in direct_b
+                and direct_a.isdisjoint(node_desc)
+                and direct_b.isdisjoint(node_desc)
+                and _are_flags_mutually_exclusive_in_fn(facts, flag_a, flag_b)
+            ):
+                continue
         direct_callees = {callee for _ln, callee in facts.call_order}
         is_direct = bool((direct_callees & reach_a) and (direct_callees & reach_b))
         is_test_file = "test" in attrs.get("file", "")
@@ -4488,6 +4647,38 @@ def _find_common_orchestrators(
 
     candidates.sort(key=lambda item: (item[0], item[1]))
     return [(node_id, order) for _rank, node_id, order in candidates]
+
+
+def _are_flags_mutually_exclusive_in_fn(
+    facts: _FunctionFacts,
+    flag_a: str,
+    flag_b: str,
+) -> bool:
+    """True when active branches for flag_a=True and flag_b=True cannot both run in one invocation."""
+    clauses = list(facts.flag_branch_clauses)
+    for ev in facts.symbol_events:
+        if ev.branch_context:
+            clauses.append(ev.branch_context)
+    for ce in facts.call_events:
+        if ce.branch_context:
+            clauses.append(ce.branch_context)
+    for exc in facts.exception_events:
+        for cl in exc.condition_clauses or ((exc.branch_context,) if exc.branch_context else ()):
+            if cl:
+                clauses.append(cl)
+    if not clauses:
+        return False
+
+    mappings = [dict(c) for c in clauses]
+    a_can_run_with_b = any(
+        m.get(flag_a) is True and m.get(flag_b) is not False
+        for m in mappings
+    )
+    b_can_run_with_a = any(
+        m.get(flag_b) is True and m.get(flag_a) is not False
+        for m in mappings
+    )
+    return not a_can_run_with_b or not b_can_run_with_a
 
 
 def _earliest_call_line(

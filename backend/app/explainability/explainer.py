@@ -157,6 +157,12 @@ def _build_explanation_item(
         "dictionary" in note.lower() and "identity" in note.lower()
         for note in uncertain_notes
     )
+    has_exclusive_prec_only = bool(prec_evs) and not shared_symbols and not any(
+        ev.get("signal_type") == "CONDITIONAL_PATH" for ev in evidence_list
+    ) and not any(
+        (ev.get("details") or {}).get("suppression_kind") == "potentially_harmful_suppression"
+        for ev in prec_evs
+    )
     if requires_third:
         sentences.append(
             f"{flag_a} and {flag_b} were classified as {risk_level} risk "
@@ -212,10 +218,17 @@ def _build_explanation_item(
                 f"(heuristic score {risk_score}/100) with both unsupported or uncertain boolean conditions and static ORM call(s) whose model identity cannot be resolved without runtime types."
             )
         elif has_orm_uncertainty and not has_bool_uncertainty:
-            sentences.append(
-                f"{flag_a} and {flag_b} were classified as {risk_level} risk "
-                f"(heuristic score {risk_score}/100) with static ORM call(s) whose model identity cannot be resolved without runtime types."
-            )
+            if has_exclusive_prec_only:
+                sentences.append(
+                    f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                    f"(heuristic score {risk_score}/100) with mutually exclusive conditional precedence inside the same function and no confirmed shared-state conflict; "
+                    "static analysis also observed ORM call(s) whose model identity cannot be resolved without runtime types."
+                )
+            else:
+                sentences.append(
+                    f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                    f"(heuristic score {risk_score}/100) with static ORM call(s) whose model identity cannot be resolved without runtime types."
+                )
         elif has_dict_uncertainty and not has_bool_uncertainty:
             sentences.append(
                 f"{flag_a} and {flag_b} were classified as {risk_level} risk "
@@ -255,12 +268,20 @@ def _build_explanation_item(
             prec_desc = "sequential early-return/raise conditional precedence"
         elif any(pk.startswith("early_") for pk in prec_kinds):
             prec_desc = "conditional branch/early-exit precedence"
+        elif "if_else" in prec_kinds:
+            prec_desc = "mutually exclusive if/else conditional precedence"
         else:
             prec_desc = "mutually exclusive if/elif conditional precedence"
-        sentences.append(
-            f"{flag_a} and {flag_b} were classified as {risk_level} risk "
-            f"(heuristic score {risk_score}/100) due to {prec_desc}."
-        )
+        if has_exclusive_prec_only:
+            sentences.append(
+                f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                f"(heuristic score {risk_score}/100) with {prec_desc}; the mutually exclusive branches cannot execute together in the same invocation and no shared-state conflict was detected."
+            )
+        else:
+            sentences.append(
+                f"{flag_a} and {flag_b} were classified as {risk_level} risk "
+                f"(heuristic score {risk_score}/100) due to {prec_desc}."
+            )
     else:
         sentences.append(
             f"{flag_a} and {flag_b} were classified as {risk_level} risk "
