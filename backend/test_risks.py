@@ -440,6 +440,143 @@ def caller_neg():
     return True
 
 
+def check_celery_async_reachability_hardening() -> bool:
+    """Verify Celery async dispatch requires true dispatches_async reachability to direct flag checks."""
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "helpers.py").write_text(
+            "def is_enabled(name):\n"
+            "    return False\n\n"
+            "def shared_util(x):\n"
+            "    return str(x).strip()\n\n"
+            "def util_a(x):\n"
+            "    return shared_util(x)\n\n"
+            "def util_b(x):\n"
+            "    return x\n\n"
+            "def target_helper(order):\n"
+            "    if is_enabled('CROSS_MOD_TARGET'):\n"
+            "        return shared_util(order)\n"
+            "    return None\n",
+            encoding="utf-8",
+        )
+        (src / "tasks.py").write_text(
+            "from celery import shared_task\n"
+            "from invoke import task as invoke_task\n"
+            "from helpers import is_enabled, shared_util, target_helper\n\n"
+            "@shared_task\n"
+            "def unrelated_thumb_task(img):\n"
+            "    return shared_util(img)\n\n"
+            "@shared_task\n"
+            "def rebuild_task(doc):\n"
+            "    return shared_util(doc)\n\n"
+            "@shared_task\n"
+            "def cross_mod_task(order):\n"
+            "    return target_helper(order)\n\n"
+            "@shared_task\n"
+            "def multi_alpha_task():\n"
+            "    if is_enabled('MULTI_ALPHA'):\n"
+            "        return 1\n\n"
+            "@shared_task\n"
+            "def multi_beta_task():\n"
+            "    if is_enabled('MULTI_BETA'):\n"
+            "        return 2\n\n"
+            "@invoke_task\n"
+            "def non_celery_job():\n"
+            "    if is_enabled('UNRESOLVED_JOB'):\n"
+            "        return 3\n",
+            encoding="utf-8",
+        )
+        (src / "views.py").write_text(
+            views_src := (
+                "from helpers import is_enabled, shared_util, util_a, util_b\n"
+                "from tasks import (\n"
+                "    unrelated_thumb_task,\n"
+                "    rebuild_task,\n"
+                "    cross_mod_task,\n"
+                "    multi_alpha_task,\n"
+                "    multi_beta_task,\n"
+                "    non_celery_job,\n"
+                ")\n\n"
+                "def get_dynamic_task():\n"
+                "    return unrelated_thumb_task\n\n"
+                "def vote_view(doc):\n"
+                "    if is_enabled('UTIL_CONSUMER_B'):\n"
+                "        return shared_util(doc)\n\n"
+                "def wiki_rebuild_trigger(doc):\n"
+                "    if is_enabled('ASYNC_UTIL_A'):\n"
+                "        rebuild_task.delay(doc)\n\n"
+                "def inproduct_view(req):\n"
+                "    if is_enabled('SYNC_ONLY_C'):\n"
+                "        return util_b(req)\n\n"
+                "def gallery_upload_view(req, img):\n"
+                "    unrelated_thumb_task.delay(img)\n"
+                "    util_a(req)\n"
+                "    util_b(req)\n\n"
+                "def cross_mod_caller(order):\n"
+                "    if is_enabled('CROSS_MOD_SRC'):\n"
+                "        unrelated_thumb_task.delay(order)\n"
+                "        cross_mod_task.delay(order)\n\n"
+                "def multi_dispatcher(img):\n"
+                "    unrelated_thumb_task.delay(img)\n"
+                "    multi_alpha_task.delay()\n"
+                "    multi_beta_task.apply_async()\n\n"
+                "def unresolved_dispatchers():\n"
+                "    if is_enabled('UNRESOLVED_CALLER'):\n"
+                "        non_celery_job.delay()\n"
+                "        get_dynamic_task().delay(1)\n"
+            ),
+            encoding="utf-8",
+        )
+        views_lines = views_src.splitlines()
+        cross_mod_line = next(i + 1 for i, ln in enumerate(views_lines) if "cross_mod_task.delay" in ln)
+        multi_alpha_line = next(i + 1 for i, ln in enumerate(views_lines) if "multi_alpha_task.delay" in ln)
+
+        report = detect_risks(src)
+
+        # 1. Shared utility without async flag reachability (`wiki-rebuild-on-demand` + `hide-voting` pattern)
+        p_shared_util = _find_pair(report, "ASYNC_UTIL_A", "UTIL_CONSUMER_B")
+        assert p_shared_util is not None
+        assert p_shared_util.risk_score == 0 and p_shared_util.evidence == [], p_shared_util
+
+        # 2. Unrelated Celery dispatch in shared caller (`upload` + `hide-voting` + `inproduct-https` pattern)
+        p_unrel_caller = _find_pair(report, "ASYNC_UTIL_A", "SYNC_ONLY_C")
+        assert p_unrel_caller is not None
+        assert p_unrel_caller.risk_score == 0 and p_unrel_caller.evidence == [], p_unrel_caller
+        p_util_sync = _find_pair(report, "SYNC_ONLY_C", "UTIL_CONSUMER_B")
+        assert p_util_sync is not None
+        assert not any((ev.details or {}).get("async_dispatch") for ev in p_util_sync.evidence), p_util_sync
+
+        # 3. Cross-module task dispatch reaching target flag check (`views.py` -> `tasks.py` -> `helpers.py`)
+        #    Must ignore unrelated_thumb_task.delay() on line 43 and attribute exact dispatch line 44!
+        p_cross = _find_pair(report, "CROSS_MOD_SRC", "CROSS_MOD_TARGET")
+        assert p_cross is not None and p_cross.risk_level == "LOW" and p_cross.risk_score == 10, p_cross
+        ev_cross = p_cross.evidence[0]
+        assert ev_cross.file_path == "views.py" and ev_cross.function_name == "cross_mod_caller"
+        assert ev_cross.line_number == cross_mod_line, ev_cross
+        assert ev_cross.details.get("execution_order_guaranteed") is False
+        assert "tasks.py:cross_mod_task" in ev_cross.summary
+        assert not any("unrelated_thumb_task" in t for t in (ev_cross.details.get("targets") or [])), ev_cross
+
+        # 4. Multiple task dispatches: unrelated_thumb_task excluded, line_number points to multi_alpha_task.delay()
+        p_multi = _find_pair(report, "MULTI_ALPHA", "MULTI_BETA")
+        assert p_multi is not None and p_multi.risk_level == "LOW" and p_multi.risk_score == 10, p_multi
+        ev_multi = p_multi.evidence[0]
+        assert ev_multi.function_name == "multi_dispatcher"
+        assert ev_multi.line_number == multi_alpha_line, ev_multi
+        targets = ev_multi.details.get("targets") or []
+        assert any("multi_alpha_task" in t for t in targets)
+        assert any("multi_beta_task" in t for t in targets)
+        assert not any("unrelated_thumb_task" in t for t in targets), targets
+
+        # 5. Ambiguous/unresolved/non-Celery task targets must never emit async evidence
+        p_unres = _find_pair(report, "UNRESOLVED_CALLER", "UNRESOLVED_JOB")
+        assert p_unres is not None
+        assert p_unres.risk_score == 0 and p_unres.evidence == [], p_unres
+
+    print("celery async reachability hardening regressions: PASSED.")
+    return True
+
+
 def check_multi_flag_guard_and_explainability() -> bool:
     """Verify multi-flag AND/OR/negated/exclusive guard tracking and release_orchestrator fixes."""
     # 1. Two-flag nested condition -> LOW (no self-conflict)
@@ -1250,6 +1387,7 @@ def main():
     synthetic_ok = check_synthetic_write_write_conflict()
     reachability_ok = check_reachability_optimization_regressions()
     celery_ok = check_celery_async_semantics_and_negative_cases()
+    celery_hardening_ok = check_celery_async_reachability_hardening()
     multi_ok = check_multi_flag_guard_and_explainability()
     orm_ok = check_orm_and_cross_module_risks()
     precision_ok = check_orm_precision_and_hardening()
@@ -1260,6 +1398,7 @@ def main():
         and synthetic_ok
         and reachability_ok
         and celery_ok
+        and celery_hardening_ok
         and multi_ok
         and orm_ok
         and precision_ok

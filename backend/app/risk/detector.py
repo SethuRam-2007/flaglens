@@ -650,47 +650,33 @@ def _compute_async_dispatch_map(
     reachable: dict[str, set[str]],
     function_facts: dict[str, _FunctionFacts],
 ) -> dict[tuple[str, str], _AsyncDispatchInfo]:
-    """Identify pairs linked asynchronously via Celery `.delay()` / `.apply_async()` edges."""
+    """Identify pairs genuinely linked across Celery `.delay()` / `.apply_async()` edges.
+
+    An async link between two flags requires statically resolved `.delay()` /
+    `.apply_async()` dispatch reachability to the target flag's actual checking
+    function(s) (`direct[flag]`), never mere overlap on shared downstream
+    utility functions or unrelated Celery tasks in the same caller.
+    """
     all_direct_fns = {fn_id for fns in direct.values() for fn_id in fns}
-    async_downstream: dict[str, set[str]] = {flag: set() for flag in flag_order}
-    async_parents: dict[str, dict[str, str]] = {flag: {} for flag in flag_order}
-
+    direct_fn_flags: dict[str, set[str]] = {}
     for flag in flag_order:
-        seeds: deque[str] = deque()
-        visited_async: set[str] = set()
-        for src_fn in sorted(reachable.get(flag, set())):
-            facts = function_facts.get(src_fn)
-            allowed_async = _allowed_async_targets_for_flag(
-                facts, flag, src_fn in all_direct_fns
-            )
-            for _src, nxt, attrs in graph.out_edges(src_fn, data=True):
-                if attrs.get("relation") != "dispatches_async":
-                    continue
-                if allowed_async is not None and nxt not in allowed_async:
-                    continue
-                if _is_infrastructure_function(graph, nxt) or nxt in visited_async:
-                    continue
-                visited_async.add(nxt)
-                async_parents[flag][nxt] = src_fn
-                seeds.append(nxt)
-
-        while seeds:
-            cur = seeds.popleft()
-            async_downstream[flag].add(cur)
-            for _src, nxt, attrs in graph.out_edges(cur, data=True):
-                if attrs.get("relation") not in {"calls", "dispatches_async"}:
-                    continue
-                if _is_infrastructure_function(graph, nxt) or nxt in visited_async:
-                    continue
-                visited_async.add(nxt)
-                async_parents[flag][nxt] = cur
-                seeds.append(nxt)
+        for fn_id in direct.get(flag, set()):
+            direct_fn_flags.setdefault(fn_id, set()).add(flag)
 
     def _fn_display(fn_id: str) -> str:
         attrs = graph.nodes.get(fn_id, {})
         file_name = attrs.get("file", "")
         label = attrs.get("label", fn_id)
         return f"{file_name}:{label}" if file_name else label
+
+    def _dispatch_excluded_by_negated_flag(dispatcher_id: str, task_id: str, fl: str) -> bool:
+        facts = function_facts.get(dispatcher_id)
+        if not facts or not facts.async_call_events:
+            return False
+        matching = [ce for ce in facts.async_call_events if ce.callee_id == task_id]
+        if not matching:
+            return False
+        return all(dict(ce.branch_context).get(fl) is False for ce in matching)
 
     def _dispatch_line(dispatcher_id: str, target_id: str) -> int | None:
         facts = function_facts.get(dispatcher_id)
@@ -701,29 +687,117 @@ def _compute_async_dispatch_map(
                 return ce.line_number
         return None
 
-    # Precompute mixed sync+async descendants for shared unflagged dispatchers.
-    fn_mixed_descendants: dict[str, set[str]] = {}
-    for node_id, attrs in graph.nodes(data=True):
-        if attrs.get("kind") != "function" or _is_infrastructure_function(graph, node_id):
+    # Precompute direct[flag] targets reachable from each dispatched Celery task over calls | dispatches_async.
+    async_edges: list[tuple[str, str]] = sorted(
+        (u, v)
+        for u, v, attrs in graph.edges(data=True)
+        if attrs.get("relation") == "dispatches_async"
+        and not _is_infrastructure_function(graph, u)
+        and not _is_infrastructure_function(graph, v)
+    )
+    task_flag_targets: dict[str, dict[str, list[str]]] = {}
+    for _disp, task_fn in async_edges:
+        if task_fn in task_flag_targets:
             continue
-        has_async_out = any(
-            eattrs.get("relation") == "dispatches_async"
-            for _, _, eattrs in graph.out_edges(node_id, data=True)
-        )
-        if not has_async_out:
-            continue
-        seen: set[str] = set()
-        q: deque[str] = deque([node_id])
-        while q:
-            cur = q.popleft()
-            for _s, nxt, eattrs in graph.out_edges(cur, data=True):
-                if eattrs.get("relation") not in {"calls", "dispatches_async"}:
+        targets_by_flag: dict[str, list[str]] = {}
+        seen_t: set[str] = {task_fn}
+        q_t: deque[str] = deque([task_fn])
+        while q_t:
+            cur = q_t.popleft()
+            for fl in direct_fn_flags.get(cur, ()):
+                targets_by_flag.setdefault(fl, []).append(cur)
+            for _s, nxt, attrs in graph.out_edges(cur, data=True):
+                if attrs.get("relation") not in {"calls", "dispatches_async"}:
                     continue
-                if nxt not in seen and not _is_infrastructure_function(graph, nxt):
-                    seen.add(nxt)
-                    q.append(nxt)
-        if seen:
-            fn_mixed_descendants[node_id] = seen
+                if nxt not in seen_t and not _is_infrastructure_function(graph, nxt):
+                    seen_t.add(nxt)
+                    q_t.append(nxt)
+        task_flag_targets[task_fn] = {
+            fl: sorted(set(fns)) for fl, fns in targets_by_flag.items()
+        }
+
+    # Precompute flag-to-flag directed async reachability:
+    # reachable[src_flag] -> (dispatches_async) -> task_fn -> (calls|dispatches_async)* -> direct[dst_flag].
+    # Records (dispatched_task, check_target, dispatcher_fn) per (src_flag, dst_flag).
+    async_flag_links: dict[str, dict[str, tuple[str, str, str]]] = {
+        flag: {} for flag in flag_order
+    }
+    async_matched_tasks: dict[tuple[str, str], list[str]] = {}
+    for flag in flag_order:
+        candidates_by_dst: dict[str, list[tuple[str, str, str]]] = {}
+        for src_fn in sorted(reachable.get(flag, set())):
+            facts = function_facts.get(src_fn)
+            allowed_async = _allowed_async_targets_for_flag(
+                facts, flag, src_fn in all_direct_fns
+            )
+            for _src, task_fn, attrs in graph.out_edges(src_fn, data=True):
+                if attrs.get("relation") != "dispatches_async":
+                    continue
+                if allowed_async is not None and task_fn not in allowed_async:
+                    continue
+                if _is_infrastructure_function(graph, task_fn):
+                    continue
+                for dst_flag, check_fns in task_flag_targets.get(task_fn, {}).items():
+                    if dst_flag == flag:
+                        continue
+                    for check_fn in check_fns:
+                        candidates_by_dst.setdefault(dst_flag, []).append(
+                            (check_fn, src_fn, task_fn)
+                        )
+        for dst_flag, items in candidates_by_dst.items():
+            # Prefer dispatches where task_fn itself directly checks dst_flag, then deterministic order.
+            items.sort(key=lambda item: (0 if item[0] == item[2] else 1, item[1], item[2], item[0]))
+            best_check, best_disp, best_task = items[0]
+            async_flag_links[flag][dst_flag] = (best_disp, best_task, best_check)
+            async_matched_tasks[(flag, dst_flag)] = sorted(
+                {item[0] for item in items} | {item[2] for item in items}
+            )
+
+    # Precompute common upstream dispatchers only from ancestors of dispatches_async edges that reach direct[flag].
+    useful_async_edges = [
+        (disp_fn, task_fn)
+        for disp_fn, task_fn in async_edges
+        if task_flag_targets.get(task_fn)
+    ]
+    cand_async_edges_by_flag: dict[str, dict[str, set[tuple[str, str]]]] = {}
+    if useful_async_edges:
+        # Reverse-BFS from each useful dispatcher over calls | dispatches_async to collect candidate orchestrators.
+        for disp_fn, task_fn in useful_async_edges:
+            flags_from_task = set(task_flag_targets[task_fn].keys())
+            anc_seen: set[str] = {disp_fn}
+            anc_q: deque[str] = deque([disp_fn])
+            while anc_q:
+                cur = anc_q.popleft()
+                flag_map = cand_async_edges_by_flag.setdefault(cur, {})
+                for fl in flags_from_task:
+                    flag_map.setdefault(fl, set()).add((disp_fn, task_fn))
+                for prev, _cur, attrs in graph.in_edges(cur, data=True):
+                    if attrs.get("relation") not in {"calls", "dispatches_async"}:
+                        continue
+                    if prev not in anc_seen and not _is_infrastructure_function(graph, prev):
+                        anc_seen.add(prev)
+                        anc_q.append(prev)
+
+    # For each candidate dispatcher, record which direct[flag] functions it reaches over any calls | dispatches_async path.
+    cand_direct_flags: dict[str, dict[str, list[str]]] = {}
+    cand_descendants: dict[str, set[str]] = {}
+    for cand_id in cand_async_edges_by_flag:
+        seen_c: set[str] = {cand_id}
+        q_c: deque[str] = deque([cand_id])
+        dflags: dict[str, list[str]] = {}
+        while q_c:
+            cur = q_c.popleft()
+            for fl in direct_fn_flags.get(cur, ()):
+                dflags.setdefault(fl, []).append(cur)
+            for _s, nxt, attrs in graph.out_edges(cur, data=True):
+                if attrs.get("relation") not in {"calls", "dispatches_async"}:
+                    continue
+                if nxt not in seen_c and not _is_infrastructure_function(graph, nxt):
+                    seen_c.add(nxt)
+                    q_c.append(nxt)
+        seen_c.discard(cand_id)
+        cand_direct_flags[cand_id] = dflags
+        cand_descendants[cand_id] = seen_c
 
     pair_links: dict[tuple[str, str], _AsyncDispatchInfo] = {}
     for flag_a, flag_b in combinations(flag_order, 2):
@@ -732,38 +806,47 @@ def _compute_async_dispatch_map(
         if reach_a & reach_b:
             continue
 
-        a_to_b = sorted(async_downstream[flag_a] & (reach_b | async_downstream[flag_b]))
-        b_to_a = sorted(async_downstream[flag_b] & (reach_a | async_downstream[flag_a]))
+        link_ab = async_flag_links[flag_a].get(flag_b)
+        link_ba = async_flag_links[flag_b].get(flag_a)
 
-        if a_to_b or b_to_a:
-            if a_to_b:
+        if link_ab or link_ba:
+            if link_ab:
                 src_flag, dst_flag = flag_a, flag_b
-                target_fn = a_to_b[0]
-                dispatcher_fn = async_parents[flag_a].get(target_fn, target_fn)
-                matched = a_to_b
+                dispatcher_fn, task_fn, target_fn = link_ab
+                matched = async_matched_tasks[(flag_a, flag_b)]
             else:
                 src_flag, dst_flag = flag_b, flag_a
-                target_fn = b_to_a[0]
-                dispatcher_fn = async_parents[flag_b].get(target_fn, target_fn)
-                matched = b_to_a
+                dispatcher_fn, task_fn, target_fn = link_ba
+                matched = async_matched_tasks[(flag_b, flag_a)]
 
             disp_attrs = graph.nodes.get(dispatcher_fn, {})
             path = [f"flag:{src_flag}", dispatcher_fn]
-            if target_fn != dispatcher_fn:
+            if task_fn != dispatcher_fn:
+                path.append(task_fn)
+            if target_fn not in {dispatcher_fn, task_fn}:
                 path.append(target_fn)
             path.append(f"flag:{dst_flag}")
+
+            if target_fn == task_fn:
+                summary = (
+                    f"Asynchronous Celery task dispatch connects {src_flag} to {dst_flag} via "
+                    f"'{_fn_display(dispatcher_fn)}' -> '{_fn_display(task_fn)}' "
+                    f"(execution order and cross-process shared state are not guaranteed)."
+                )
+            else:
+                summary = (
+                    f"Asynchronous Celery task dispatch connects {src_flag} to {dst_flag} via "
+                    f"'{_fn_display(dispatcher_fn)}' -> '{_fn_display(task_fn)}' reaching "
+                    f"'{_fn_display(target_fn)}' (execution order and cross-process shared state are not guaranteed)."
+                )
 
             pair_links[(flag_a, flag_b)] = _AsyncDispatchInfo(
                 file_path=disp_attrs.get("file", ""),
                 function_name=disp_attrs.get("label", dispatcher_fn),
-                line_number=_dispatch_line(dispatcher_fn, target_fn),
+                line_number=_dispatch_line(dispatcher_fn, task_fn),
                 symbol=disp_attrs.get("label", dispatcher_fn),
                 graph_path=path,
-                summary=(
-                    f"Asynchronous Celery task dispatch connects {src_flag} to {dst_flag} via "
-                    f"'{_fn_display(dispatcher_fn)}' -> '{_fn_display(target_fn)}' "
-                    f"(execution order and cross-process shared state are not guaranteed)."
-                ),
+                summary=summary,
                 details={
                     "relationship": "async_task_dispatch",
                     "async_dispatch": True,
@@ -772,31 +855,91 @@ def _compute_async_dispatch_map(
                     "dispatchers": [dispatcher_fn],
                     "targets": matched,
                 },
-                affected_fn_ids=frozenset({dispatcher_fn, *matched}),
+                affected_fn_ids=frozenset({dispatcher_fn, task_fn, *matched}),
             )
             continue
 
-        # Check unflagged / upstream shared dispatchers (e.g., orchestrator calling task_a.delay() and task_b.delay()).
-        combined_a = reach_a | async_downstream[flag_a]
-        combined_b = reach_b | async_downstream[flag_b]
-        shared_dispatchers = sorted(
-            node_id
-            for node_id, desc in fn_mixed_descendants.items()
-            if (desc & combined_a) and (desc & combined_b)
-        )
+        # Check unflagged/upstream shared dispatchers: must reach direct[flag_a] AND direct[flag_b],
+        # with at least one flag reached across a dispatches_async edge.
+        shared_dispatchers = [
+            cand_id
+            for cand_id, dflags in cand_direct_flags.items()
+            if flag_a in dflags
+            and flag_b in dflags
+            and (
+                any(
+                    not (
+                        _dispatch_excluded_by_negated_flag(ed, et, flag_a)
+                        or _dispatch_excluded_by_negated_flag(ed, et, flag_b)
+                    )
+                    for ed, et in cand_async_edges_by_flag[cand_id].get(flag_a, set())
+                )
+                or any(
+                    not (
+                        _dispatch_excluded_by_negated_flag(ed, et, flag_a)
+                        or _dispatch_excluded_by_negated_flag(ed, et, flag_b)
+                    )
+                    for ed, et in cand_async_edges_by_flag[cand_id].get(flag_b, set())
+                )
+            )
+        ]
         if shared_dispatchers:
-            disp_id = shared_dispatchers[0]
+            shared_set = set(shared_dispatchers)
+            # Prefer innermost dispatcher (no descendant candidate also satisfies both flags)
+            minimal_dispatchers = [
+                c
+                for c in shared_dispatchers
+                if not (cand_descendants.get(c, set()) & shared_set)
+            ] or shared_dispatchers
+            minimal_dispatchers.sort(
+                key=lambda c: (
+                    0
+                    if any(
+                        e[0] == c
+                        for fl in (flag_a, flag_b)
+                        for e in cand_async_edges_by_flag[c].get(fl, set())
+                    )
+                    else 1,
+                    c,
+                )
+            )
+            disp_id = minimal_dispatchers[0]
             disp_attrs = graph.nodes.get(disp_id, {})
-            disp_facts = function_facts.get(disp_id)
-            first_line = (
-                disp_facts.async_call_events[0].line_number
-                if disp_facts and disp_facts.async_call_events
-                else None
+            matching_edges = sorted(
+                (ed, et)
+                for ed, et in (
+                    cand_async_edges_by_flag[disp_id].get(flag_a, set())
+                    | cand_async_edges_by_flag[disp_id].get(flag_b, set())
+                )
+                if not (
+                    _dispatch_excluded_by_negated_flag(ed, et, flag_a)
+                    or _dispatch_excluded_by_negated_flag(ed, et, flag_b)
+                )
+            )
+            matching_targets = sorted({edge_t for _edge_d, edge_t in matching_edges})
+            matching_dispatch_fns = sorted({edge_d for edge_d, _edge_t in matching_edges})
+            direct_edge_lines = [
+                ln
+                for edge_d, edge_t in matching_edges
+                if edge_d == disp_id
+                for ln in (_dispatch_line(edge_d, edge_t),)
+                if ln is not None
+            ]
+            fallback_lines = [
+                ln
+                for edge_d, edge_t in matching_edges
+                for ln in (_dispatch_line(edge_d, edge_t),)
+                if ln is not None
+            ]
+            dispatch_line = (
+                min(direct_edge_lines)
+                if direct_edge_lines
+                else (min(fallback_lines) if fallback_lines else None)
             )
             pair_links[(flag_a, flag_b)] = _AsyncDispatchInfo(
                 file_path=disp_attrs.get("file", ""),
                 function_name=disp_attrs.get("label", disp_id),
-                line_number=first_line,
+                line_number=dispatch_line,
                 symbol=disp_attrs.get("label", disp_id),
                 graph_path=[f"flag:{flag_a}", disp_id, f"flag:{flag_b}"],
                 summary=(
@@ -808,9 +951,10 @@ def _compute_async_dispatch_map(
                     "async_dispatch": True,
                     "ordered_flags": None,
                     "execution_order_guaranteed": False,
-                    "dispatchers": shared_dispatchers,
+                    "dispatchers": matching_dispatch_fns or minimal_dispatchers,
+                    "targets": matching_targets,
                 },
-                affected_fn_ids=frozenset({disp_id}),
+                affected_fn_ids=frozenset({disp_id, *matching_targets}),
             )
     return pair_links
 
