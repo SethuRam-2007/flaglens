@@ -1609,7 +1609,11 @@ def check_dict_container_identity_and_provenance():
             "def shared_bot():\n"
             "    return 'bot'\n"
             "\n"
+            "def publish_account_deletion(account: Account):\n"
+            "    return account\n"
+            "\n"
             "def delete_account_pipeline(account: Account):\n"
+            "    publish_account_deletion(account)\n"
             "    account.delete()\n"
             "\n"
             "def mutate_shared_dict(ctx):\n"
@@ -1719,6 +1723,108 @@ def check_dict_container_identity_and_provenance():
     return True
 
 
+def check_orm_false_attribution_and_orchestrator_precision():
+    """Verify mutually exclusive if/elif prologue suppression and accurate orchestrator attribution."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "models.py").write_text(
+            "from django.db import models\n"
+            "\n"
+            "class Question(models.Model):\n"
+            "    is_spam = models.BooleanField(default=False)\n"
+            "\n"
+            "    def mark_as_spam(self):\n"
+            "        self.is_spam = True\n"
+            "        self.save()\n"
+            "\n"
+            "class Ticket(models.Model):\n"
+            "    status = models.CharField(max_length=20)\n",
+            encoding="utf-8",
+        )
+        (root / "bot.py").write_text(
+            "def get_sumo_bot():\n"
+            "    return 'sumo_bot'\n"
+            "\n"
+            "def flag_question(question, by_user=None):\n"
+            "    return question.id\n",
+            encoding="utf-8",
+        )
+        (root / "handlers.py").write_text(
+            "from models import Question\n"
+            "from bot import get_sumo_bot\n"
+            "\n"
+            "def process_classification_result(question: Question):\n"
+            "    _bot = get_sumo_bot()\n"
+            "    question.mark_as_spam()\n",
+            encoding="utf-8",
+        )
+        (root / "tasks.py").write_text(
+            "from models import Question\n"
+            "from bot import get_sumo_bot, flag_question\n"
+            "from handlers import process_classification_result\n"
+            "\n"
+            "def question_classifier(question_id):\n"
+            "    question = Question.objects.get(id=question_id)\n"
+            "    if is_enabled('PRIMARY_CLASSIFIER'):\n"
+            "        process_classification_result(question)\n"
+            "    elif is_enabled('FALLBACK_AUTOFLAG'):\n"
+            "        flag_question(question, by_user=get_sumo_bot())\n"
+            "\n"
+            "def moderation_queue():\n"
+            "    if not is_enabled('PRIMARY_CLASSIFIER'):\n"
+            "        return\n"
+            "    question = Question.objects.get(id=1)\n"
+            "    process_classification_result(question)\n"
+            "\n"
+            "def unrelated_ticket_handler(ticket):\n"
+            "    _bot = get_sumo_bot()\n"
+            "    return ticket\n"
+            "\n"
+            "# Positive independent if-branch orchestrator\n"
+            "def run_first():\n"
+            "    if is_enabled('ORCH_A'):\n"
+            "        return 1\n"
+            "    return 0\n"
+            "\n"
+            "def run_second():\n"
+            "    if is_enabled('ORCH_B'):\n"
+            "        return 2\n"
+            "    return 0\n"
+            "\n"
+            "def real_orchestrator():\n"
+            "    run_first()\n"
+            "    run_second()\n",
+            encoding="utf-8",
+        )
+
+        report = detect_risks(root)
+
+        # Negative 1 & 2: Mutually exclusive if/elif prologue QuerySet get must not trigger
+        # ORM_WRITE_READ_UNCONDITIONAL, and unrelated get_sumo_bot() caller must not be a shared_orchestrator.
+        p_mut = _find_pair(report, "PRIMARY_CLASSIFIER", "FALLBACK_AUTOFLAG")
+        assert p_mut is not None and p_mut.risk_level == "LOW", p_mut
+        assert p_mut.shared_symbols == [], p_mut
+        assert not any(ev.signal_type == "SHARED_STATE" for ev in p_mut.evidence), p_mut.evidence
+        assert not any(
+            ev.function_name == "unrelated_ticket_handler"
+            and (ev.details or {}).get("relationship") == "shared_orchestrator"
+            for ev in p_mut.evidence
+        ), p_mut.evidence
+        assert any(ev.signal_type == "CONDITIONAL_PRECEDENCE" for ev in p_mut.evidence), p_mut.evidence
+
+        # Positive: genuine orchestrator still recognized cleanly
+        p_orch = _find_pair(report, "ORCH_A", "ORCH_B")
+        assert p_orch is not None
+        assert any(
+            ev.function_name == "real_orchestrator"
+            and (ev.details or {}).get("relationship") == "shared_orchestrator"
+            for ev in p_orch.evidence
+        ), p_orch.evidence
+
+    print("ORM false attribution & orchestrator precision regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
@@ -1727,6 +1833,7 @@ def main():
     celery_hardening_ok = check_celery_async_reachability_hardening()
     ctrl_caller_ok = check_sequential_early_exit_and_caller_guarded_reasoning()
     dict_prov_ok = check_dict_container_identity_and_provenance()
+    orm_false_attr_ok = check_orm_false_attribution_and_orchestrator_precision()
     multi_ok = check_multi_flag_guard_and_explainability()
     orm_ok = check_orm_and_cross_module_risks()
     precision_ok = check_orm_precision_and_hardening()
@@ -1740,6 +1847,7 @@ def main():
         and celery_hardening_ok
         and ctrl_caller_ok
         and dict_prov_ok
+        and orm_false_attr_ok
         and multi_ok
         and orm_ok
         and precision_ok

@@ -3915,6 +3915,7 @@ def _evaluate_pair(
         reach_b,
         function_facts,
         descendants_cache=descendants_cache,
+        flag_direct_fns=flag_direct_fns,
     )
 
     evidence: list[RiskEvidence] = []
@@ -4446,10 +4447,13 @@ def _find_common_orchestrators(
     reach_b: set[str],
     function_facts: dict[str, _FunctionFacts],
     descendants_cache: dict[str, frozenset[str]] | None = None,
+    flag_direct_fns: dict[str, set[str]] | None = None,
 ) -> list[tuple[str, tuple[str, str] | None]]:
     """Return callers that invoke both flag subgraphs, preferring direct orchestrators."""
     if descendants_cache is None:
         descendants_cache = {}
+    direct_a = flag_direct_fns.get(flag_a, set()) if flag_direct_fns is not None else None
+    direct_b = flag_direct_fns.get(flag_b, set()) if flag_direct_fns is not None else None
     candidates: list[tuple[int, str, tuple[str, str] | None]] = []
     for node_id, attrs in graph.nodes(data=True):
         if attrs.get("kind") != "function" or _is_infrastructure_function(graph, node_id):
@@ -4461,6 +4465,18 @@ def _find_common_orchestrators(
         first_b_line = _earliest_call_line(facts, reach_b, graph, descendants_cache)
         if first_a_line is None or first_b_line is None:
             continue
+        if direct_a is not None and direct_b is not None:
+            node_desc = descendants_cache.get(node_id)
+            if node_desc is None:
+                node_desc = (
+                    frozenset(nx.descendants(graph, node_id))
+                    if node_id in graph
+                    else frozenset()
+                )
+                descendants_cache[node_id] = node_desc
+            subtree = {node_id} | node_desc
+            if direct_a.isdisjoint(subtree) or direct_b.isdisjoint(subtree):
+                continue
         direct_callees = {callee for _ln, callee in facts.call_order}
         is_direct = bool((direct_callees & reach_a) and (direct_callees & reach_b))
         is_test_file = "test" in attrs.get("file", "")
@@ -4877,6 +4893,37 @@ def _evaluate_shared_variables(
     return min(35, total_pts), conflicting_symbols, evidences
 
 
+def _fn_suppressed_under_other(
+    facts: _FunctionFacts,
+    target_flag: str,
+    other_flag: str,
+) -> bool:
+    """True when target_flag=True inside facts is strictly suppressed whenever other_flag=True."""
+    has_suppression = any(
+        prec.earlier_flag == other_flag
+        and prec.earlier_state is True
+        and prec.later_flag == target_flag
+        and prec.later_state is True
+        for prec in facts.precedence_events
+    )
+    if not has_suppression:
+        return False
+    for ev in facts.symbol_events:
+        ctx = dict(ev.branch_context)
+        if ctx.get(target_flag) is True and ctx.get(other_flag) is not False:
+            return False
+    for ce in facts.call_events:
+        ctx = dict(ce.branch_context)
+        if ctx.get(target_flag) is True and ctx.get(other_flag) is not False:
+            return False
+    for exc in facts.exception_events:
+        for clause in exc.condition_clauses or ((exc.branch_context,) if exc.branch_context else ()):
+            ctx = dict(clause)
+            if ctx.get(target_flag) is True and ctx.get(other_flag) is not False:
+                return False
+    return True
+
+
 def _collect_symbol_events(
     symbol: str,
     fn_ids: set[str],
@@ -4892,6 +4939,9 @@ def _collect_symbol_events(
         if not facts:
             continue
         is_direct_fn = fn_id in all_direct_fns
+        suppressed_prologue = is_direct_fn and _fn_suppressed_under_other(
+            facts, target_flag, other_flag
+        )
         caller_entries = (
             caller_guard_contexts.get((target_flag, fn_id))
             if caller_guard_contexts is not None
@@ -4899,6 +4949,8 @@ def _collect_symbol_events(
         )
         for ev in facts.symbol_events:
             if ev.symbol != symbol:
+                continue
+            if suppressed_prologue and not ev.branch_context:
                 continue
             if not caller_entries:
                 ctx = dict(ev.branch_context)
