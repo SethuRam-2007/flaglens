@@ -126,13 +126,39 @@ _DJANGO_MODEL_BASE_NAMES = frozenset(
     {"Model", "AbstractUser", "AbstractBaseUser", "PermissionsMixin"}
 )
 _DJANGO_CUSTOM_USER_BASES = frozenset({"AbstractUser", "AbstractBaseUser"})
+_DJANGO_MANAGER_BASE_NAMES = frozenset({"Manager", "BaseManager", "QuerySet"})
 _DJANGO_RELATION_FIELD_TYPES = frozenset(
     {"ForeignKey", "OneToOneField", "ManyToManyField"}
 )
 _DRF_SERIALIZER_BASES = frozenset(
     {"Serializer", "ModelSerializer", "HyperlinkedModelSerializer", "BaseSerializer"}
 )
+_KNOWN_FRAMEWORK_ROOT_BASES = (
+    frozenset({"object", "Exception", "BaseException"})
+    | _DJANGO_MODEL_BASE_NAMES
+    | _DJANGO_MANAGER_BASE_NAMES
+    | _DRF_SERIALIZER_BASES
+)
 _ACTIVE_USER_MODEL_SYMBOL = "orm:<AUTH_USER_MODEL>"
+
+
+@dataclass(frozen=True)
+class ManagerMethodEffect:
+    """Static ORM behavior summary for a Django Manager method (`self.<op>` / `self.get_queryset()`)."""
+
+    mode: str  # "READ" | "WRITE"
+    operation: str
+    returns_kind: str | None = None  # "queryset" | "instance" | None
+
+
+@dataclass(frozen=True)
+class ClassMroIndex:
+    """Request-scoped Python C3 MRO index with explicit unresolved/dynamic base tracking."""
+
+    mro_by_class: dict[tuple[str, str], tuple[tuple[str, str], ...]]
+    unresolved_mro_classes: frozenset[tuple[str, str]] = frozenset()
+    has_super_classes: frozenset[tuple[str, str]] = frozenset()
+    class_nodes_by_ref: dict[tuple[str, str], ast.ClassDef] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -168,6 +194,7 @@ class ScopeBindings:
     external_models: dict[str, str] = field(default_factory=dict)
     django_models_modules: frozenset[str] = field(default_factory=frozenset)
     django_model_bases: frozenset[str] = field(default_factory=frozenset)
+    django_manager_bases: frozenset[str] = field(default_factory=frozenset)
     has_django_import: bool = False
     ambiguous_names: frozenset[str] = field(default_factory=frozenset)
     assigned_non_imports: frozenset[str] = field(default_factory=frozenset)
@@ -182,7 +209,7 @@ class ScopeBindings:
 
 @dataclass(frozen=True)
 class DjangoModelIndex:
-    """Indexed project Django models, relations, DRF serializers, and user-model state."""
+    """Indexed project Django models, relations, custom managers, DRF serializers, and user-model state."""
 
     model_symbols: dict[tuple[str, str], str]
     external_models_by_file: dict[str, dict[str, str]]
@@ -194,6 +221,11 @@ class DjangoModelIndex:
     active_user_model_certain: bool = False
     relations: dict[tuple[str, str], OrmRelationTarget] = field(default_factory=dict)
     ambiguous_relations: frozenset[tuple[str, str]] = field(default_factory=frozenset)
+    manager_classes: frozenset[tuple[str, str]] = frozenset()
+    model_managers: dict[tuple[str, str], dict[str, tuple[str, str]]] = field(default_factory=dict)
+    model_dynamic_managers: dict[tuple[str, str], frozenset[str]] = field(default_factory=dict)
+    manager_models: dict[tuple[str, str], frozenset[tuple[str, str]]] = field(default_factory=dict)
+    manager_method_effects: dict[str, ManagerMethodEffect] = field(default_factory=dict)
 
 
 def _is_abstract_django_model(cls_node):
@@ -354,6 +386,7 @@ def _index_django_relations(
     model_symbols,
     active_user_symbol,
     active_user_certain,
+    class_mro_index: ClassMroIndex | None = None,
 ):
     class_nodes_by_ref = {}
     duplicate_class_refs = set()
@@ -414,39 +447,56 @@ def _index_django_relations(
             ambiguous_relations.add(key)
 
     for src_cls_ref in sorted(concrete_models):
-        src_file, src_cls_name = src_cls_ref
-        bindings = module_bindings_by_file.get(src_file)
-        cls_node = class_nodes_by_ref.get(src_cls_ref)
-        if bindings is None or cls_node is None:
-            continue
         src_sym = model_symbols[src_cls_ref]
+        # Walk inheritance hierarchy from base -> subclass so child models inherit abstract/base relations
+        # while child field overrides win for identical field names.
+        mro_chain = (
+            class_mro_index.mro_by_class.get(src_cls_ref, (src_cls_ref,))
+            if class_mro_index is not None
+            else (src_cls_ref,)
+        )
+        field_stmts = {}
+        for owner_ref in reversed(mro_chain):
+            owner_file, _owner_cls_name = owner_ref
+            owner_bindings = module_bindings_by_file.get(owner_file)
+            owner_node = class_nodes_by_ref.get(owner_ref)
+            if owner_bindings is None or owner_node is None:
+                continue
+            for stmt in owner_node.body:
+                target_node_name = None
+                value_node = None
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                ):
+                    target_node_name = stmt.targets[0].id
+                    value_node = stmt.value
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    target_node_name = stmt.target.id
+                    value_node = stmt.value
+                if target_node_name:
+                    field_stmts[target_node_name] = (
+                        owner_ref,
+                        owner_file,
+                        owner_bindings,
+                        value_node,
+                    )
 
-        for stmt in cls_node.body:
-            target_node_name = None
-            value_node = None
-            if (
-                isinstance(stmt, ast.Assign)
-                and len(stmt.targets) == 1
-                and isinstance(stmt.targets[0], ast.Name)
-            ):
-                target_node_name = stmt.targets[0].id
-                value_node = stmt.value
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                target_node_name = stmt.target.id
-                value_node = stmt.value
-            if not target_node_name or not isinstance(value_node, ast.Call):
+        for target_node_name, (owner_ref, owner_file, owner_bindings, value_node) in field_stmts.items():
+            if not isinstance(value_node, ast.Call):
                 continue
 
-            rel_type = _classify_relation_field_call(value_node, bindings)
+            rel_type = _classify_relation_field_call(value_node, owner_bindings)
             if rel_type is None:
                 continue
 
             to_arg = _extract_relation_target_arg(value_node)
             resolved_target = _resolve_relation_target_arg(
                 to_arg,
-                src_file=src_file,
+                src_file=owner_file,
                 src_cls_ref=src_cls_ref,
-                bindings=bindings,
+                bindings=owner_bindings,
                 classes_by_file=classes_by_file,
                 concrete_models=concrete_models,
                 model_symbols=model_symbols,
@@ -470,7 +520,7 @@ def _index_django_relations(
                 ),
             )
 
-            reverse_attr = _extract_related_name(value_node, rel_type, src_cls_name)
+            reverse_attr = _extract_related_name(value_node, rel_type, src_cls_ref[1])
             if reverse_attr:
                 rev_kind = "instance" if rel_type == "OneToOneField" else "queryset"
                 _register_relation(
@@ -727,6 +777,7 @@ def _collect_raw_scope_bindings(
     ext_model_cands = {}
     models_mods = set()
     model_bases = set()
+    manager_bases = set()
     has_django = False
     gum_cands = {}
     auth_mods = set()
@@ -771,6 +822,8 @@ def _collect_raw_scope_bindings(
                     for alias in stmt.names:
                         if alias.name in _DJANGO_MODEL_BASE_NAMES:
                             model_bases.add(alias.asname or alias.name)
+                        if alias.name in _DJANGO_MANAGER_BASE_NAMES:
+                            manager_bases.add(alias.asname or alias.name)
                 elif full_mod == "django.contrib":
                     for alias in stmt.names:
                         if alias.name == "auth":
@@ -883,6 +936,7 @@ def _collect_raw_scope_bindings(
         "ext_model_cands": ext_model_cands,
         "models_mods": models_mods,
         "model_bases": model_bases,
+        "manager_bases": manager_bases,
         "has_django": has_django,
         "gum_cands": gum_cands,
         "auth_mods": auth_mods,
@@ -953,6 +1007,7 @@ def _finalize_scope_bindings(raw):
         external_models=ext_models,
         django_models_modules=frozenset(raw["models_mods"]),
         django_model_bases=frozenset(raw["model_bases"]),
+        django_manager_bases=frozenset(raw.get("manager_bases", ())),
         has_django_import=bool(raw["has_django"]),
         ambiguous_names=frozenset(ambiguous),
         assigned_non_imports=frozenset(raw["assigned_non_imports"]),
@@ -1027,6 +1082,7 @@ def _build_module_scope_bindings(parsed_files, known_files, functions_by_file, c
             external_models=finalized.external_models,
             django_models_modules=finalized.django_models_modules,
             django_model_bases=finalized.django_model_bases,
+            django_manager_bases=finalized.django_manager_bases,
             has_django_import=finalized.has_django_import,
             ambiguous_names=finalized.ambiguous_names,
             assigned_non_imports=finalized.assigned_non_imports,
@@ -1036,6 +1092,7 @@ def _build_module_scope_bindings(parsed_files, known_files, functions_by_file, c
             drf_serializer_bases=finalized.drf_serializer_bases,
             external_drf_serializers=finalized.external_drf_serializers,
             has_drf_import=finalized.has_drf_import,
+            django_relation_fields=finalized.django_relation_fields,
         )
     return bindings_by_file
 
@@ -1123,6 +1180,7 @@ def merge_function_scope_bindings(
             external_models=ext_models,
             django_models_modules=base_bindings.django_models_modules,
             django_model_bases=base_bindings.django_model_bases,
+            django_manager_bases=base_bindings.django_manager_bases,
             has_django_import=base_bindings.has_django_import,
             ambiguous_names=base_bindings.ambiguous_names,
             assigned_non_imports=blocked,
@@ -1132,6 +1190,7 @@ def merge_function_scope_bindings(
             drf_serializer_bases=base_bindings.drf_serializer_bases,
             external_drf_serializers=base_bindings.external_drf_serializers - blocked,
             has_drf_import=base_bindings.has_drf_import,
+            django_relation_fields=base_bindings.django_relation_fields,
         )
 
     fn_aliases = {k: v for k, v in base_bindings.function_aliases.items() if k not in blocked}
@@ -1163,6 +1222,7 @@ def merge_function_scope_bindings(
         external_models=ext_models,
         django_models_modules=base_bindings.django_models_modules | local_b.django_models_modules,
         django_model_bases=base_bindings.django_model_bases | local_b.django_model_bases,
+        django_manager_bases=base_bindings.django_manager_bases | local_b.django_manager_bases,
         has_django_import=base_bindings.has_django_import or local_b.has_django_import,
         ambiguous_names=base_bindings.ambiguous_names | local_b.ambiguous_names,
         assigned_non_imports=blocked,
@@ -1172,13 +1232,391 @@ def merge_function_scope_bindings(
         drf_serializer_bases=base_bindings.drf_serializer_bases | local_b.drf_serializer_bases,
         external_drf_serializers=ext_drf_sers,
         has_drf_import=base_bindings.has_drf_import or local_b.has_drf_import,
+        django_relation_fields={
+            **{k: v for k, v in base_bindings.django_relation_fields.items() if k not in blocked},
+            **local_b.django_relation_fields,
+        },
     )
 
 
-def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file):
-    """Identify Django ORM Models, DRF Serializers, and literal AUTH_USER_MODEL settings."""
+def _c3_merge(sequences):
+    """Standard Python C3 MRO merge returning linearized list or None if inconsistent."""
+    seqs = [list(s) for s in sequences if s]
+    result = []
+    while seqs:
+        candidate = None
+        for seq in seqs:
+            head = seq[0]
+            if all(head not in other[1:] for other in seqs):
+                candidate = head
+                break
+        if candidate is None:
+            return None
+        result.append(candidate)
+        next_seqs = []
+        for seq in seqs:
+            filtered = [item for item in seq if item != candidate]
+            if filtered:
+                next_seqs.append(filtered)
+        seqs = next_seqs
+    return result
+
+
+def _is_known_framework_root_base(base_expr, bindings):
+    dotted = _dotted_name(base_expr)
+    if isinstance(base_expr, ast.Name):
+        if base_expr.id in _KNOWN_FRAMEWORK_ROOT_BASES:
+            return True
+        if base_expr.id in bindings.django_model_bases or base_expr.id in bindings.django_manager_bases:
+            return True
+        if base_expr.id in bindings.drf_serializer_bases:
+            return True
+        return False
+    if dotted and "." in dotted:
+        root, attr = dotted.rsplit(".", 1)
+        models_mods = set(bindings.django_models_modules)
+        if bindings.has_django_import:
+            models_mods.add("models")
+        ser_mods = set(bindings.drf_serializer_modules)
+        if bindings.has_drf_import:
+            ser_mods.add("serializers")
+        if root in models_mods and attr in (_DJANGO_MODEL_BASE_NAMES | _DJANGO_MANAGER_BASE_NAMES):
+            return True
+        if root in ser_mods and attr in _DRF_SERIALIZER_BASES:
+            return True
+    return False
+
+
+def _compute_class_mro_index(parsed_files, module_bindings_by_file, classes_by_file):
+    """Compute conservative Python C3 MROs for all top-level project classes."""
+    class_nodes_by_ref = {}
+    duplicate_refs = set()
+    has_super_classes = set()
+
+    for file_name, tree in parsed_files:
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            ref = (file_name, node.name)
+            if ref in class_nodes_by_ref:
+                duplicate_refs.add(ref)
+            else:
+                class_nodes_by_ref[ref] = node
+            if any(
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id == "super"
+                for sub in ast.walk(node)
+            ):
+                has_super_classes.add(ref)
+    for dup in duplicate_refs:
+        class_nodes_by_ref.pop(dup, None)
+
+    direct_bases = {}
+    unresolved = set(duplicate_refs)
+
+    for cls_ref, cls_node in class_nodes_by_ref.items():
+        file_name = cls_ref[0]
+        bindings = module_bindings_by_file[file_name]
+        if cls_node.keywords:
+            unresolved.add(cls_ref)
+        refs = []
+        bad_base = False
+        for base in cls_node.bases:
+            if isinstance(base, ast.Name):
+                if base.id in bindings.ambiguous_names:
+                    bad_base = True
+                    break
+                target = bindings.class_aliases.get(base.id)
+                if target is not None and target in class_nodes_by_ref:
+                    refs.append(target)
+                elif _is_known_framework_root_base(base, bindings):
+                    continue
+                else:
+                    bad_base = True
+                    break
+            elif isinstance(base, ast.Attribute):
+                mod_file = _resolve_module_expr(base.value, bindings.module_aliases)
+                target = (mod_file, base.attr) if mod_file else None
+                if target is not None and target in class_nodes_by_ref:
+                    refs.append(target)
+                elif _is_known_framework_root_base(base, bindings):
+                    continue
+                else:
+                    bad_base = True
+                    break
+            elif _is_known_framework_root_base(base, bindings):
+                continue
+            else:
+                bad_base = True
+                break
+        if bad_base:
+            unresolved.add(cls_ref)
+            direct_bases[cls_ref] = []
+        else:
+            direct_bases[cls_ref] = refs
+
+    mro_by_class = {}
+
+    def _compute_one(cls_ref, visiting):
+        if cls_ref in mro_by_class:
+            return mro_by_class[cls_ref]
+        if cls_ref in visiting or cls_ref in unresolved or cls_ref not in class_nodes_by_ref:
+            unresolved.add(cls_ref)
+            return (cls_ref,)
+        bases = direct_bases.get(cls_ref, [])
+        if not bases:
+            mro_by_class[cls_ref] = (cls_ref,)
+            return mro_by_class[cls_ref]
+        next_visiting = visiting | {cls_ref}
+        parent_mros = []
+        for base_ref in bases:
+            pm = _compute_one(base_ref, next_visiting)
+            if base_ref in unresolved:
+                unresolved.add(cls_ref)
+                mro_by_class[cls_ref] = (cls_ref,)
+                return mro_by_class[cls_ref]
+            parent_mros.append(list(pm))
+        merged = _c3_merge([*parent_mros, list(bases)])
+        if merged is None:
+            unresolved.add(cls_ref)
+            mro_by_class[cls_ref] = (cls_ref,)
+            return mro_by_class[cls_ref]
+        mro_by_class[cls_ref] = (cls_ref, *merged)
+        return mro_by_class[cls_ref]
+
+    for cls_ref in sorted(class_nodes_by_ref):
+        _compute_one(cls_ref, frozenset())
+
+    return ClassMroIndex(
+        mro_by_class=mro_by_class,
+        unresolved_mro_classes=frozenset(unresolved),
+        has_super_classes=frozenset(has_super_classes),
+        class_nodes_by_ref=class_nodes_by_ref,
+    )
+
+
+def _resolve_class_method(
+    cls_ref: tuple[str, str] | None,
+    method_name: str,
+    classes_by_file: dict[str, dict[str, Any]],
+    class_mro_index: ClassMroIndex | None = None,
+) -> tuple[str, str, str] | None:
+    """Resolve `cls_ref.method_name` along verified C3 MRO precedence (overrides win cleanly)."""
+    if cls_ref is None or not method_name:
+        return None
+    mro = (
+        class_mro_index.mro_by_class.get(cls_ref, (cls_ref,))
+        if class_mro_index is not None
+        else (cls_ref,)
+    )
+    for owner_file, owner_cls in mro:
+        methods = classes_by_file.get(owner_file, {}).get(owner_cls, {})
+        if method_name in methods:
+            return (owner_file, owner_cls, method_name)
+    return None
+
+
+def _resolve_model_manager_method(
+    func: ast.expr,
+    *,
+    bindings: ScopeBindings,
+    classes_by_file: dict[str, dict[str, Any]],
+    orm_index: DjangoModelIndex,
+    class_mro_index: ClassMroIndex | None = None,
+    shadowed=None,
+) -> tuple[tuple[str, str], str, tuple[str, str], str] | None:
+    """Resolve `<Model>.<mgr_attr>.<method>` -> (model_cls_ref, mgr_attr, mgr_cls_ref, method_fn_id)."""
+    if not isinstance(func, ast.Attribute) or not isinstance(func.value, ast.Attribute):
+        return None
+    mgr_attr = func.value.attr
+    model_expr = func.value.value
+    shadow_set = set(shadowed or ())
+    _orm_sym, model_cls_ref = _resolve_orm_model_expr(
+        model_expr, bindings, classes_by_file, orm_index, shadowed=shadow_set
+    )
+    if model_cls_ref is None:
+        return None
+    mgr_cls_ref = orm_index.model_managers.get(model_cls_ref, {}).get(mgr_attr)
+    if mgr_cls_ref is None:
+        return None
+    resolved = _resolve_class_method(
+        mgr_cls_ref, func.attr, classes_by_file, class_mro_index=class_mro_index
+    )
+    if resolved is None:
+        return None
+    owner_file, owner_cls, method_name = resolved
+    return (
+        model_cls_ref,
+        mgr_attr,
+        mgr_cls_ref,
+        _function_id(owner_file, f"{owner_cls}.{method_name}"),
+    )
+
+
+def _summarize_manager_method_effects(
+    *,
+    confirmed_managers,
+    classes_by_file,
+    class_mro_index: ClassMroIndex | None,
+    module_bindings_by_file,
+    model_symbols,
+    confirmed_models,
+):
+    """Statically summarize ORM operations performed via `self` / `self.get_queryset()` on Manager methods."""
+    effects: dict[str, ManagerMethodEffect] = {}
+    if not confirmed_managers or class_mro_index is None:
+        return effects
+
+    manager_method_nodes = []
+    for mgr_ref in sorted(confirmed_managers):
+        cls_node = class_mro_index.class_nodes_by_ref.get(mgr_ref)
+        if cls_node is None:
+            continue
+        mgr_file, mgr_cls = mgr_ref
+        bindings = module_bindings_by_file.get(mgr_file)
+        for item in cls_node.body:
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            mkind = _classify_method_kind(item)
+            recv_name, _ = _method_receiver(item, mkind)
+            if not recv_name:
+                continue
+            fn_id = _function_id(mgr_file, f"{mgr_cls}.{item.name}")
+            manager_method_nodes.append((fn_id, mgr_ref, item, recv_name, bindings))
+
+    def _unpack_self_chain(call_node: ast.Call, recv_name: str):
+        calls = []
+        ops = []
+        cur = call_node
+        while isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+            calls.append(cur)
+            ops.append(cur.func.attr)
+            cur = cur.func.value
+        calls.reverse()
+        ops.reverse()
+        if not ops or not isinstance(cur, ast.Name) or cur.id != recv_name:
+            return None
+        if ops[0] == "get_queryset":
+            ops = ops[1:] or ["all"]
+        return ops
+
+    def _unpack_model_qs_return(ret_expr: ast.expr | None, recv_name: str, local_qs_vars: set[str], prior_effs: dict[str, ManagerMethodEffect], mgr_ref: tuple[str, str]):
+        if isinstance(ret_expr, ast.Name) and ret_expr.id in local_qs_vars:
+            return "queryset"
+        if isinstance(ret_expr, ast.Call):
+            s_ops = _unpack_self_chain(ret_expr, recv_name)
+            if s_ops:
+                last = s_ops[-1]
+                if last in _ORM_QUERYSET_CHAIN_METHODS or last == "all":
+                    return "queryset"
+                if last in _ORM_INSTANCE_METHODS:
+                    return "instance"
+                if len(s_ops) >= 1 and prior_effs:
+                    res_m = _resolve_class_method(mgr_ref, s_ops[0], classes_by_file, class_mro_index)
+                    if res_m is not None:
+                        sub_id = _function_id(res_m[0], f"{res_m[1]}.{res_m[2]}")
+                        sub_eff = prior_effs.get(sub_id)
+                        if sub_eff is not None and sub_eff.returns_kind == "queryset":
+                            if len(s_ops) == 1 or s_ops[-1] in _ORM_QUERYSET_CHAIN_METHODS:
+                                return "queryset"
+                            if s_ops[-1] in _ORM_INSTANCE_METHODS:
+                                return "instance"
+            # Direct `<Model>.objects.<qs>()` where Model is a confirmed model in file
+            calls = []
+            ops = []
+            c = ret_expr
+            while isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute):
+                calls.append(c)
+                ops.append(c.func.attr)
+                c = c.func.value
+            ops.reverse()
+            if isinstance(c, ast.Attribute) and c.attr == "objects" and ops:
+                last = ops[-1]
+                if last in _ORM_QUERYSET_CHAIN_METHODS:
+                    return "queryset"
+                if last in _ORM_INSTANCE_METHODS:
+                    return "instance"
+        return None
+
+    for _round in range(3):
+        prior = dict(effects)
+        changed = False
+        for fn_id, mgr_ref, fn_node, recv_name, _bindings in manager_method_nodes:
+            writes = []
+            reads = []
+            local_qs_vars = set()
+            ret_kinds = []
+
+            for sub in ast.walk(fn_node):
+                if sub is not fn_node and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                    tname = sub.targets[0].id
+                    rk = _unpack_model_qs_return(sub.value, recv_name, local_qs_vars, prior, mgr_ref)
+                    if rk == "queryset":
+                        local_qs_vars.add(tname)
+                    else:
+                        local_qs_vars.discard(tname)
+                if isinstance(sub, ast.Return):
+                    rk = _unpack_model_qs_return(sub.value, recv_name, local_qs_vars, prior, mgr_ref)
+                    if rk is not None:
+                        ret_kinds.append(rk)
+                if isinstance(sub, ast.Call):
+                    s_ops = _unpack_self_chain(sub, recv_name)
+                    if s_ops:
+                        if all(op in _ORM_ALL_MANAGER_METHODS for op in s_ops):
+                            last = s_ops[-1]
+                            is_w = any(op in _ORM_WRITE_METHODS for op in s_ops)
+                            if is_w:
+                                w_op = last if last in _ORM_WRITE_METHODS else next(op for op in reversed(s_ops) if op in _ORM_WRITE_METHODS)
+                                writes.append(w_op)
+                            else:
+                                reads.append(last)
+                        elif s_ops[0] in _ORM_ALL_MANAGER_METHODS or all(op in _ORM_ALL_MANAGER_METHODS for op in s_ops[1:]):
+                            # Check delegated `self.helper().delete()` or `self.helper()`
+                            res_m = _resolve_class_method(mgr_ref, s_ops[0], classes_by_file, class_mro_index)
+                            if res_m is not None:
+                                sub_id = _function_id(res_m[0], f"{res_m[1]}.{res_m[2]}")
+                                sub_eff = prior.get(sub_id)
+                                if sub_eff is not None:
+                                    if sub_eff.mode == "WRITE":
+                                        writes.append(sub_eff.operation)
+                                    elif len(s_ops) > 1 and sub_eff.returns_kind == "queryset" and all(op in _ORM_ALL_MANAGER_METHODS for op in s_ops[1:]):
+                                        if any(op in _ORM_WRITE_METHODS for op in s_ops[1:]):
+                                            writes.append(s_ops[-1])
+                                        else:
+                                            reads.append(s_ops[-1])
+                                    else:
+                                        reads.append(sub_eff.operation)
+
+            if writes or reads:
+                mode = "WRITE" if writes else "READ"
+                op = writes[0] if writes else reads[0]
+                ret_kind = ret_kinds[0] if len(set(ret_kinds)) == 1 else None
+                eff = ManagerMethodEffect(mode=mode, operation=op, returns_kind=ret_kind)
+                if effects.get(fn_id) != eff:
+                    effects[fn_id] = eff
+                    changed = True
+        if not changed:
+            break
+    return effects
+
+
+def _index_django_models(
+    parsed_files,
+    module_bindings_by_file,
+    classes_by_file,
+    class_mro_index: ClassMroIndex | None = None,
+):
+    """Identify Django ORM Models, custom Managers, DRF Serializers, and literal AUTH_USER_MODEL settings."""
+    if class_mro_index is None:
+        class_mro_index = _compute_class_mro_index(
+            parsed_files, module_bindings_by_file, classes_by_file
+        )
     class_bases = {}
     confirmed = set()
+    confirmed_managers = set()
     custom_user_models = set()
     drf_serializers = set()
     file_django_context = {}
@@ -1239,6 +1677,17 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
                             custom_user_models.add(ref)
                         break
 
+                if isinstance(base, ast.Name) and base.id in bindings.django_manager_bases:
+                    confirmed_managers.add(ref)
+                    file_has_django = True
+                    break
+                if dotted and "." in dotted:
+                    root, attr = dotted.rsplit(".", 1)
+                    if root in models_mods and attr in _DJANGO_MANAGER_BASE_NAMES:
+                        confirmed_managers.add(ref)
+                        file_has_django = True
+                        break
+
                 if isinstance(base, ast.Name) and base.id in bindings.drf_serializer_bases:
                     drf_serializers.add(ref)
                     file_drf_context[file_name] = True
@@ -1261,7 +1710,7 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
                     break
         file_django_context[file_name] = file_has_django
 
-    # Propagate project-local subclasses of confirmed Django Models and DRF Serializers.
+    # Propagate project-local subclasses of confirmed Django Models, Managers, and DRF Serializers.
     changed = True
     while changed:
         changed = False
@@ -1287,6 +1736,11 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
                     file_django_context[file_name] = True
                     changed = True
                     break
+                if ref not in confirmed_managers and target in confirmed_managers:
+                    confirmed_managers.add(ref)
+                    file_django_context[file_name] = True
+                    changed = True
+                    break
                 if ref not in drf_serializers and target in drf_serializers:
                     drf_serializers.add(ref)
                     file_drf_context[file_name] = True
@@ -1305,6 +1759,92 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
         )
         for file_name, cls_name in confirmed
     }
+
+    # Index custom manager assignments on models (`objects = CustomManager()` / `active = QuerySet.as_manager()`),
+    # inheriting manager bindings along MRO while letting model overrides win.
+    direct_model_managers: dict[tuple[str, str], dict[str, tuple[str, str]]] = {}
+    direct_dynamic_managers: dict[tuple[str, str], set[str]] = {}
+    for cls_ref in sorted(confirmed):
+        cls_node = class_mro_index.class_nodes_by_ref.get(cls_ref)
+        if cls_node is None:
+            continue
+        cls_file = cls_ref[0]
+        bindings = module_bindings_by_file[cls_file]
+        for stmt in cls_node.body:
+            tname = None
+            val = None
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                tname = stmt.targets[0].id
+                val = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                tname = stmt.target.id
+                val = stmt.value
+            if not tname or not isinstance(val, ast.Call):
+                continue
+            # Check explicit `CustomManager()` or `CustomQuerySet.as_manager()`
+            mgr_cls_ref = None
+            if (
+                isinstance(val.func, ast.Attribute)
+                and val.func.attr == "as_manager"
+            ):
+                cand = _infer_expr_class_ref(val.func.value, bindings, classes_by_file)
+                if cand in confirmed_managers:
+                    mgr_cls_ref = cand
+            else:
+                cand = _infer_expr_class_ref(val.func, bindings, classes_by_file)
+                if cand in confirmed_managers:
+                    mgr_cls_ref = cand
+            if mgr_cls_ref is not None:
+                direct_model_managers.setdefault(cls_ref, {})[tname] = mgr_cls_ref
+            elif tname == "objects" and not _is_known_default_manager_call(val, bindings):
+                direct_dynamic_managers.setdefault(cls_ref, set()).add(tname)
+
+    model_managers: dict[tuple[str, str], dict[str, tuple[str, str]]] = {}
+    model_dynamic_managers: dict[tuple[str, str], frozenset[str]] = {}
+    manager_models_mut: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    concrete_models_set = {
+        cls_ref
+        for cls_ref in confirmed
+        if not (
+            cls_ref in class_mro_index.class_nodes_by_ref
+            and _is_abstract_django_model(class_mro_index.class_nodes_by_ref[cls_ref])
+        )
+    }
+
+    for cls_ref in sorted(confirmed):
+        mro_chain = class_mro_index.mro_by_class.get(cls_ref, (cls_ref,))
+        resolved_mgrs: dict[str, tuple[str, str]] = {}
+        dyn_mgrs: set[str] = set()
+        for owner_ref in reversed(mro_chain):
+            for attr_name, m_ref in direct_model_managers.get(owner_ref, {}).items():
+                resolved_mgrs[attr_name] = m_ref
+                dyn_mgrs.discard(attr_name)
+            for attr_name in direct_dynamic_managers.get(owner_ref, ()):
+                resolved_mgrs.pop(attr_name, None)
+                dyn_mgrs.add(attr_name)
+        if resolved_mgrs:
+            model_managers[cls_ref] = resolved_mgrs
+            if cls_ref in concrete_models_set:
+                for m_ref in resolved_mgrs.values():
+                    for anc_ref in class_mro_index.mro_by_class.get(m_ref, (m_ref,)):
+                        if anc_ref in confirmed_managers:
+                            manager_models_mut.setdefault(anc_ref, set()).add(cls_ref)
+        if dyn_mgrs:
+            model_dynamic_managers[cls_ref] = frozenset(dyn_mgrs)
+
+    manager_models = {k: frozenset(v) for k, v in manager_models_mut.items()}
+    manager_method_effects = _summarize_manager_method_effects(
+        confirmed_managers=confirmed_managers,
+        classes_by_file=classes_by_file,
+        class_mro_index=class_mro_index,
+        module_bindings_by_file=module_bindings_by_file,
+        model_symbols=model_symbols,
+        confirmed_models=confirmed,
+    )
 
     # Conservative AUTH_USER_MODEL resolution: never assume auth.User unless statically confirmed.
     active_user_symbol = _ACTIVE_USER_MODEL_SYMBOL
@@ -1338,6 +1878,7 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
         model_symbols=model_symbols,
         active_user_symbol=active_user_symbol,
         active_user_certain=active_user_certain,
+        class_mro_index=class_mro_index,
     )
     return DjangoModelIndex(
         model_symbols=model_symbols,
@@ -1350,7 +1891,25 @@ def _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
         active_user_model_certain=active_user_certain,
         relations=relations,
         ambiguous_relations=ambiguous_relations,
+        manager_classes=frozenset(confirmed_managers),
+        model_managers=model_managers,
+        model_dynamic_managers=model_dynamic_managers,
+        manager_models=manager_models,
+        manager_method_effects=manager_method_effects,
     )
+
+
+def _is_known_default_manager_call(call_node: ast.Call, bindings: ScopeBindings) -> bool:
+    dotted = _dotted_name(call_node.func)
+    if isinstance(call_node.func, ast.Name):
+        return call_node.func.id in bindings.django_manager_bases
+    if dotted and "." in dotted:
+        root, attr = dotted.rsplit(".", 1)
+        models_mods = set(bindings.django_models_modules)
+        if bindings.has_django_import:
+            models_mods.add("models")
+        return root in models_mods and attr in _DJANGO_MANAGER_BASE_NAMES
+    return False
 
 
 def _is_get_user_model_call(expr, bindings, shadowed=None):
@@ -1555,6 +2114,7 @@ def classify_orm_call(
     in_flag_scope=False,
     orm_return_summaries=None,
     functions_by_file=None,
+    class_mro_index: ClassMroIndex | None = None,
 ):
     """Conservatively classify Django ORM manager chains and model instance save/delete calls."""
     local_orm_instances = local_orm_instances or {}
@@ -1582,12 +2142,11 @@ def classify_orm_call(
 
     last_op = chain_ops[-1]
 
-    # Case 1: Explicit Django `<Model>.objects.<ops>(...)` manager / queryset chain
-    if (
-        isinstance(cur, ast.Attribute)
-        and cur.attr == "objects"
-        and last_op in _ORM_ALL_MANAGER_METHODS
-    ):
+    # Case 1: Explicit Django `<Model>.<mgr_attr>.<ops>(...)` manager / queryset chain
+    # Covers built-in `objects`, custom manager attributes (`Model.active_objects`),
+    # custom manager methods (`Model.objects.custom()`), and dynamic manager uncertainty.
+    if isinstance(cur, ast.Attribute):
+        mgr_attr = cur.attr
         model_expr = cur.value
         uncertainty_note = None
         via_get_user_model = False
@@ -1614,7 +2173,7 @@ def classify_orm_call(
                 orm_symbol = _canonical_orm_symbol_for_class(
                     current_class_ref[0], current_class_ref[1], orm_index
                 )
-            if orm_symbol is None:
+            if orm_symbol is None and mgr_attr == "objects":
                 # Conservative fallback for unimported/self-contained ORM snippets with PascalCase Model.objects.<op>()
                 if (
                     isinstance(model_expr, ast.Name)
@@ -1624,65 +2183,198 @@ def classify_orm_call(
                     and model_expr.id not in {"self", "cls"}
                 ):
                     orm_symbol = f"orm:{model_expr.id}"
-        consumed_calls = frozenset(id(c) for c in chain_calls[:-1])
-        consumed_attrs = frozenset({id(cur)})
-        if via_get_user_model and isinstance(model_expr, ast.Call):
-            desc_prefix = f"{_dotted_name(model_expr.func) or 'get_user_model'}()"
-        else:
-            desc_prefix = _dotted_name(model_expr) or "<dynamic>"
-        desc = f"{desc_prefix}.objects.{'.'.join(chain_ops)}()"
 
-        if via_get_user_model and not orm_index.active_user_model_certain:
-            uncertainty_note = (
-                f"{file_name}:{fn_label}:{call_node.lineno}: ORM .objects.{last_op}() via "
-                f"get_user_model() depends on runtime AUTH_USER_MODEL; concrete user model "
-                f"identity cannot be established statically."
+        model_mgrs = orm_index.model_managers.get(cls_ref, {}) if cls_ref is not None else {}
+        dyn_mgrs = orm_index.model_dynamic_managers.get(cls_ref, ()) if cls_ref is not None else ()
+        is_manager_attr = (
+            mgr_attr == "objects"
+            or mgr_attr in model_mgrs
+            or mgr_attr in dyn_mgrs
+        )
+        if is_manager_attr:
+            first_op = chain_ops[0]
+            mgr_cls_ref = model_mgrs.get(mgr_attr)
+            if first_op not in _ORM_ALL_MANAGER_METHODS and mgr_cls_ref is not None and orm_symbol is not None:
+                resolved_mgr_m = _resolve_class_method(
+                    mgr_cls_ref, first_op, classes_by_file, class_mro_index=class_mro_index
+                )
+                if resolved_mgr_m is not None:
+                    mgr_fn_id = _function_id(resolved_mgr_m[0], f"{resolved_mgr_m[1]}.{resolved_mgr_m[2]}")
+                    eff = orm_index.manager_method_effects.get(mgr_fn_id)
+                    trailing_ops = chain_ops[1:]
+                    if eff is not None and (
+                        not trailing_ops
+                        or (
+                            eff.returns_kind == "queryset"
+                            and all(op in _ORM_ALL_MANAGER_METHODS for op in trailing_ops)
+                        )
+                    ):
+                        is_write = eff.mode == "WRITE" or any(op in _ORM_WRITE_METHODS for op in trailing_ops)
+                        mode = "WRITE" if is_write else "READ"
+                        op_name = (
+                            last_op
+                            if last_op in _ORM_WRITE_METHODS
+                            else next((op for op in reversed(trailing_ops) if op in _ORM_WRITE_METHODS), None)
+                            or (eff.operation if eff.mode == "WRITE" else last_op)
+                        )
+                        ret_inst_sym = (
+                            orm_symbol
+                            if (
+                                (not trailing_ops and eff.returns_kind == "instance")
+                                or (trailing_ops and last_op in _ORM_INSTANCE_METHODS)
+                            )
+                            else None
+                        )
+                        ret_inst_cls = cls_ref if ret_inst_sym is not None else None
+                        ret_tuple_sym = (
+                            orm_symbol if (trailing_ops and last_op in _ORM_TUPLE_RETURN_WRITES) else None
+                        )
+                        ret_qs_sym = (
+                            orm_symbol
+                            if (
+                                not is_write
+                                and (
+                                    (not trailing_ops and eff.returns_kind == "queryset")
+                                    or (trailing_ops and last_op in _ORM_QUERYSET_CHAIN_METHODS)
+                                )
+                            )
+                            else None
+                        )
+                        desc_prefix = _dotted_name(model_expr) or "<dynamic>"
+                        return OrmCallClassification(
+                            kind="resolved",
+                            orm_symbol=orm_symbol,
+                            mode=mode,
+                            operation=op_name,
+                            description=f"{desc_prefix}.{mgr_attr}.{'.'.join(chain_ops)}()",
+                            consumed_call_ids=frozenset(id(c) for c in chain_calls[:-1]),
+                            consumed_attr_ids=frozenset({id(cur)}),
+                            returns_instance_symbol=ret_inst_sym,
+                            returns_instance_class=ret_inst_cls,
+                            returns_tuple_symbol=ret_tuple_sym,
+                            returns_queryset_symbol=ret_qs_sym,
+                            uncertainty_note=uncertainty_note,
+                        )
+                    return None
+            if mgr_attr in dyn_mgrs and first_op not in _ORM_ALL_MANAGER_METHODS:
+                desc_prefix = _dotted_name(model_expr) or "<dynamic>"
+                return OrmCallClassification(
+                    kind="uncertain",
+                    orm_symbol=None,
+                    mode="READ",
+                    operation=first_op,
+                    description=f"{desc_prefix}.{mgr_attr}.{'.'.join(chain_ops)}()",
+                    consumed_call_ids=frozenset(id(c) for c in chain_calls[:-1]),
+                    consumed_attr_ids=frozenset({id(cur)}),
+                    reason=(
+                        f"{file_name}:{fn_label}:{call_node.lineno}: Custom manager method "
+                        f"'.{first_op}()' on dynamic manager '{desc_prefix}.{mgr_attr}' cannot be mapped statically."
+                    ),
+                )
+            if last_op in _ORM_ALL_MANAGER_METHODS:
+                consumed_calls = frozenset(id(c) for c in chain_calls[:-1])
+                consumed_attrs = frozenset({id(cur)})
+                if via_get_user_model and isinstance(model_expr, ast.Call):
+                    desc_prefix = f"{_dotted_name(model_expr.func) or 'get_user_model'}()"
+                else:
+                    desc_prefix = _dotted_name(model_expr) or "<dynamic>"
+                desc = f"{desc_prefix}.{mgr_attr}.{'.'.join(chain_ops)}()"
+
+                if via_get_user_model and not orm_index.active_user_model_certain:
+                    uncertainty_note = (
+                        f"{file_name}:{fn_label}:{call_node.lineno}: ORM .{mgr_attr}.{last_op}() via "
+                        f"get_user_model() depends on runtime AUTH_USER_MODEL; concrete user model "
+                        f"identity cannot be established statically."
+                    )
+
+                if orm_symbol is None:
+                    model_desc = _dotted_name(model_expr) or "<dynamic>"
+                    reason = (
+                        f"{file_name}:{fn_label}:{call_node.lineno}: ORM .{mgr_attr}.{last_op}() on "
+                        f"'{model_desc}' has uncertain model identity and cannot be mapped statically."
+                    )
+                    return OrmCallClassification(
+                        kind="uncertain",
+                        orm_symbol=None,
+                        mode="WRITE" if last_op in _ORM_WRITE_METHODS else "READ",
+                        operation=last_op,
+                        description=desc,
+                        consumed_call_ids=consumed_calls,
+                        consumed_attr_ids=consumed_attrs,
+                        reason=reason,
+                    )
+
+                is_write = any(op in _ORM_WRITE_METHODS for op in chain_ops)
+                mode = "WRITE" if is_write else "READ"
+                op_name = (
+                    last_op
+                    if last_op in _ORM_WRITE_METHODS
+                    else next((op for op in reversed(chain_ops) if op in _ORM_WRITE_METHODS), last_op)
+                )
+                ret_inst_sym = orm_symbol if last_op in _ORM_INSTANCE_METHODS else None
+                ret_inst_cls = cls_ref if last_op in _ORM_INSTANCE_METHODS else None
+                ret_tuple_sym = orm_symbol if last_op in _ORM_TUPLE_RETURN_WRITES else None
+                ret_qs_sym = (
+                    orm_symbol if (not is_write and last_op in _ORM_QUERYSET_CHAIN_METHODS) else None
+                )
+                return OrmCallClassification(
+                    kind="resolved",
+                    orm_symbol=orm_symbol,
+                    mode=mode,
+                    operation=op_name,
+                    description=desc,
+                    consumed_call_ids=consumed_calls,
+                    consumed_attr_ids=consumed_attrs,
+                    returns_instance_symbol=ret_inst_sym,
+                    returns_instance_class=ret_inst_cls,
+                    returns_tuple_symbol=ret_tuple_sym,
+                    returns_queryset_symbol=ret_qs_sym,
+                    uncertainty_note=uncertainty_note,
+                )
+
+    # Case 1-mgr: Inside a statically bound single-model Django Manager (`self.filter(...)` / `self.get_queryset().filter(...)`)
+    if (
+        current_class_ref is not None
+        and current_class_ref in orm_index.manager_classes
+        and isinstance(cur, ast.Name)
+        and receiver_name
+        and cur.id == receiver_name
+    ):
+        mgr_ops = chain_ops[1:] if chain_ops[0] == "get_queryset" else chain_ops
+        mgr_calls = chain_calls[1:] if chain_ops[0] == "get_queryset" else chain_calls
+        mgr_ops_valid = bool(mgr_ops) and all(op in _ORM_ALL_MANAGER_METHODS for op in mgr_ops)
+        bound_models = orm_index.manager_models.get(current_class_ref, frozenset())
+        if mgr_ops_valid and len(bound_models) == 1:
+            only_model_ref = next(iter(bound_models))
+            orm_symbol = _canonical_orm_symbol_for_class(
+                only_model_ref[0], only_model_ref[1], orm_index
             )
-
-        if orm_symbol is None:
-            model_desc = _dotted_name(model_expr) or "<dynamic>"
-            reason = (
-                f"{file_name}:{fn_label}:{call_node.lineno}: ORM .objects.{last_op}() on "
-                f"'{model_desc}' has uncertain model identity and cannot be mapped statically."
+            last_mgr_op = mgr_ops[-1]
+            is_write = any(op in _ORM_WRITE_METHODS for op in mgr_ops)
+            mode = "WRITE" if is_write else "READ"
+            op_name = (
+                last_mgr_op
+                if last_mgr_op in _ORM_WRITE_METHODS
+                else next((op for op in reversed(mgr_ops) if op in _ORM_WRITE_METHODS), last_mgr_op)
+            )
+            ret_inst_sym = orm_symbol if last_mgr_op in _ORM_INSTANCE_METHODS else None
+            ret_inst_cls = only_model_ref if last_mgr_op in _ORM_INSTANCE_METHODS else None
+            ret_tuple_sym = orm_symbol if last_mgr_op in _ORM_TUPLE_RETURN_WRITES else None
+            ret_qs_sym = (
+                orm_symbol if (not is_write and last_mgr_op in _ORM_QUERYSET_CHAIN_METHODS) else None
             )
             return OrmCallClassification(
-                kind="uncertain",
-                orm_symbol=None,
-                mode="WRITE" if last_op in _ORM_WRITE_METHODS else "READ",
-                operation=last_op,
-                description=desc,
-                consumed_call_ids=consumed_calls,
-                consumed_attr_ids=consumed_attrs,
-                reason=reason,
+                kind="resolved",
+                orm_symbol=orm_symbol,
+                mode=mode,
+                operation=op_name,
+                description=f"{cur.id}.{'.'.join(chain_ops)}()",
+                consumed_call_ids=frozenset(id(c) for c in mgr_calls[:-1]),
+                returns_instance_symbol=ret_inst_sym,
+                returns_instance_class=ret_inst_cls,
+                returns_tuple_symbol=ret_tuple_sym,
+                returns_queryset_symbol=ret_qs_sym,
             )
-
-        is_write = any(op in _ORM_WRITE_METHODS for op in chain_ops)
-        mode = "WRITE" if is_write else "READ"
-        op_name = (
-            last_op
-            if last_op in _ORM_WRITE_METHODS
-            else next((op for op in reversed(chain_ops) if op in _ORM_WRITE_METHODS), last_op)
-        )
-        ret_inst_sym = orm_symbol if last_op in _ORM_INSTANCE_METHODS else None
-        ret_inst_cls = cls_ref if last_op in _ORM_INSTANCE_METHODS else None
-        ret_tuple_sym = orm_symbol if last_op in _ORM_TUPLE_RETURN_WRITES else None
-        ret_qs_sym = (
-            orm_symbol if (not is_write and last_op in _ORM_QUERYSET_CHAIN_METHODS) else None
-        )
-        return OrmCallClassification(
-            kind="resolved",
-            orm_symbol=orm_symbol,
-            mode=mode,
-            operation=op_name,
-            description=desc,
-            consumed_call_ids=consumed_calls,
-            consumed_attr_ids=consumed_attrs,
-            returns_instance_symbol=ret_inst_sym,
-            returns_instance_class=ret_inst_cls,
-            returns_tuple_symbol=ret_tuple_sym,
-            returns_queryset_symbol=ret_qs_sym,
-            uncertainty_note=uncertainty_note,
-        )
 
     # Case 2: Chained operations on a tracked local QuerySet variable (e.g., `qs = Order.objects.filter(...); qs.delete()`)
     if (
@@ -1829,6 +2521,8 @@ def classify_orm_call(
                 receiver_name=receiver_name,
                 local_instance_types=local_instance_types,
                 shadowed=shadowed_set,
+                orm_index=orm_index,
+                class_mro_index=class_mro_index,
             )
             ret_sum = orm_return_summaries.get(callee_id) if callee_id else None
             if ret_sum is not None and ret_sum.direct is not None and ret_sum.direct.kind == "queryset":
@@ -1899,6 +2593,8 @@ def classify_orm_call(
                     receiver_name=receiver_name,
                     local_instance_types=local_instance_types,
                     shadowed=shadowed_set,
+                    orm_index=orm_index,
+                    class_mro_index=class_mro_index,
                 )
                 ret_sum = orm_return_summaries.get(callee_id) if callee_id else None
                 if (
@@ -2093,8 +2789,10 @@ def _resolve_project_callable(
     receiver_name=None,
     local_instance_types=None,
     shadowed=None,
+    orm_index=None,
+    class_mro_index: ClassMroIndex | None = None,
 ):
-    """Conservatively resolve a call expression to `function:<file>:<fn>` when unambiguous."""
+    """Conservatively resolve a call expression to `function:<file>:<fn>` along MRO & managers."""
     shadow_set = set(shadowed or ())
     local_instance_types = local_instance_types or {}
     if isinstance(func, ast.Name):
@@ -2110,30 +2808,54 @@ def _resolve_project_callable(
                 func.value.value, bindings.module_aliases, shadowed=shadow_set
             )
             cls_name = func.value.attr
-            methods = classes_by_file.get(mod_file, {}).get(cls_name, {})
-            if mod_file and func.attr in methods:
-                return _function_id(mod_file, f"{cls_name}.{func.attr}")
+            if mod_file and cls_name in classes_by_file.get(mod_file, {}):
+                res = _resolve_class_method(
+                    (mod_file, cls_name), func.attr, classes_by_file, class_mro_index=class_mro_index
+                )
+                if res is not None:
+                    return _function_id(res[0], f"{res[1]}.{res[2]}")
+            if orm_index is not None:
+                mgr_match = _resolve_model_manager_method(
+                    func,
+                    bindings=bindings,
+                    classes_by_file=classes_by_file,
+                    orm_index=orm_index,
+                    class_mro_index=class_mro_index,
+                    shadowed=shadow_set,
+                )
+                if mgr_match is not None:
+                    return mgr_match[3]
         if isinstance(func.value, ast.Name):
             base = func.value.id
             if current_class and base == receiver_name:
-                methods = classes_by_file.get(current_file, {}).get(current_class, {})
-                if func.attr in methods:
-                    return _function_id(current_file, f"{current_class}.{func.attr}")
+                res = _resolve_class_method(
+                    (current_file, current_class),
+                    func.attr,
+                    classes_by_file,
+                    class_mro_index=class_mro_index,
+                )
+                if res is not None:
+                    return _function_id(res[0], f"{res[1]}.{res[2]}")
                 return None
             if base in local_instance_types:
-                cls_file, cls_name = local_instance_types[base]
-                methods = classes_by_file.get(cls_file, {}).get(cls_name, {})
-                if func.attr in methods:
-                    return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                res = _resolve_class_method(
+                    local_instance_types[base],
+                    func.attr,
+                    classes_by_file,
+                    class_mro_index=class_mro_index,
+                )
+                if res is not None:
+                    return _function_id(res[0], f"{res[1]}.{res[2]}")
                 return None
             if base in shadow_set or base in bindings.ambiguous_names:
                 return None
             cls_ref = bindings.class_aliases.get(base)
             if cls_ref:
-                cls_file, cls_name = cls_ref
-                methods = classes_by_file.get(cls_file, {}).get(cls_name, {})
-                if func.attr in methods:
-                    return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                res = _resolve_class_method(
+                    cls_ref, func.attr, classes_by_file, class_mro_index=class_mro_index
+                )
+                if res is not None:
+                    return _function_id(res[0], f"{res[1]}.{res[2]}")
                 return None
         module_file = _resolve_module_expr(func.value, bindings.module_aliases, shadowed=shadow_set)
         if module_file and func.attr in functions_by_file.get(module_file, ()):
@@ -2143,10 +2865,11 @@ def _resolve_project_callable(
                 func.value.func, bindings, classes_by_file, shadowed=shadow_set
             )
             if cls_ref is not None:
-                cls_file, cls_name = cls_ref
-                methods = classes_by_file.get(cls_file, {}).get(cls_name, {})
-                if func.attr in methods:
-                    return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                res = _resolve_class_method(
+                    cls_ref, func.attr, classes_by_file, class_mro_index=class_mro_index
+                )
+                if res is not None:
+                    return _function_id(res[0], f"{res[1]}.{res[2]}")
     return None
 
 
@@ -2232,6 +2955,8 @@ def _resolve_callee_summary_for_call(
     shadowed,
     file_name,
     prior_summaries,
+    orm_index=None,
+    class_mro_index=None,
 ):
     if not prior_summaries or not isinstance(call_node, ast.Call):
         return None, None
@@ -2251,6 +2976,8 @@ def _resolve_callee_summary_for_call(
         receiver_name=receiver_name,
         local_instance_types=local_inst_types,
         shadowed=shadowed,
+        orm_index=orm_index,
+        class_mro_index=class_mro_index,
     )
     if not callee_id:
         return None, None
@@ -2274,6 +3001,7 @@ def _eval_single_hop_orm_value(
     prior_summaries=None,
     current_fn_id=None,
     max_hops=MAX_ORM_RETURN_HOPS,
+    class_mro_index=None,
 ):
     """Evaluate direct or bounded multi-hop ORM return identity of expr."""
     if expr is None or (isinstance(expr, ast.Constant) and expr.value is None):
@@ -2284,6 +3012,7 @@ def _eval_single_hop_orm_value(
             "prior_summaries": prior_summaries,
             "current_fn_id": current_fn_id,
             "max_hops": max_hops,
+            "class_mro_index": class_mro_index,
         }
         return _eval_single_hop_orm_value(
             expr.body,
@@ -2374,6 +3103,7 @@ def _eval_single_hop_orm_value(
             in_flag_scope=False,
             orm_return_summaries=prior_summaries,
             functions_by_file=functions_by_file,
+            class_mro_index=class_mro_index,
         )
         if orm_res is not None and orm_res.kind == "resolved":
             base_chain = (current_fn_id,) if current_fn_id else ()
@@ -2441,6 +3171,8 @@ def _eval_single_hop_orm_value(
                 shadowed=shadowed,
                 file_name=file_name,
                 prior_summaries=prior_summaries,
+                orm_index=orm_index,
+                class_mro_index=class_mro_index,
             )
             if callee_id and callee_summary is not None and callee_summary.direct is not None:
                 advanced = _advance_return_slot(
@@ -2762,6 +3494,7 @@ def _build_orm_return_summaries(
     module_bindings_by_file,
     orm_index,
     max_hops=MAX_ORM_RETURN_HOPS,
+    class_mro_index=None,
 ):
     """Build bounded multi-hop FunctionOrmReturnSummary objects safely without infinite recursion."""
     prepared_fns = []
@@ -2880,6 +3613,7 @@ def _build_orm_return_summaries(
                     "prior_summaries": frozen_prior,
                     "current_fn_id": fn_id,
                     "max_hops": hop_limit,
+                    "class_mro_index": class_mro_index,
                 },
             )
             if not returns_out:
@@ -2928,7 +3662,7 @@ def _build_orm_return_summaries(
 
 
 def _build_dependency_context(parsed_files, files):
-    """Build shared function/class/import/ORM context once for dependency and unsupported analysis."""
+    """Build shared function/class/MRO/import/ORM context once for dependency and unsupported analysis."""
     known_files = set(files)
     functions = _index_functions(parsed_files)
     functions_by_file = {file_name: set(names) for file_name, names in functions.items()}
@@ -2936,7 +3670,12 @@ def _build_dependency_context(parsed_files, files):
     module_bindings_by_file = _build_module_scope_bindings(
         parsed_files, known_files, functions_by_file, classes_by_file
     )
-    orm_index = _index_django_models(parsed_files, module_bindings_by_file, classes_by_file)
+    class_mro_index = _compute_class_mro_index(
+        parsed_files, module_bindings_by_file, classes_by_file
+    )
+    orm_index = _index_django_models(
+        parsed_files, module_bindings_by_file, classes_by_file, class_mro_index=class_mro_index
+    )
     orm_return_summaries = _build_orm_return_summaries(
         parsed_files,
         known_files=known_files,
@@ -2944,6 +3683,7 @@ def _build_dependency_context(parsed_files, files):
         classes_by_file=classes_by_file,
         module_bindings_by_file=module_bindings_by_file,
         orm_index=orm_index,
+        class_mro_index=class_mro_index,
     )
     return {
         "known_files": known_files,
@@ -2951,9 +3691,45 @@ def _build_dependency_context(parsed_files, files):
         "functions_by_file": functions_by_file,
         "classes_by_file": classes_by_file,
         "module_bindings_by_file": module_bindings_by_file,
+        "class_mro_index": class_mro_index,
         "orm_index": orm_index,
         "orm_return_summaries": orm_return_summaries,
     }
+
+
+def _validate_dependency_context_root(dependency_context, source_dir):
+    """Ensure a precomputed dependency context belongs strictly to source_dir."""
+    source_root = dependency_context.get("source_root")
+    if source_root is None:
+        return
+    resolved_target = str(Path(source_dir).resolve())
+    if source_root != resolved_target:
+        raise ValueError(
+            f"DependencyContext was built for '{source_root}', not '{resolved_target}'."
+        )
+
+
+def build_dependency_context(
+    source_dir,
+    *,
+    parsed_project: ParsedProject | None = None,
+    skip_syntax_errors: bool = False,
+):
+    """Build a request-scoped DependencyContext for reuse across static analysis stages."""
+    source_dir = Path(source_dir)
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"Folder not found: {source_dir}")
+    if parsed_project is not None:
+        validate_parsed_project_root(parsed_project, source_dir)
+    else:
+        parsed_project = parse_project(source_dir)
+    if not skip_syntax_errors:
+        ensure_strict_ok(parsed_project)
+    parsed_files = parsed_project.parsed_files
+    files = [file_name for file_name, _tree in parsed_files]
+    dep_ctx = _build_dependency_context(parsed_files, files)
+    dep_ctx["source_root"] = str(source_dir.resolve())
+    return dep_ctx
 
 
 def _file_has_flag_check(tree):
@@ -2981,6 +3757,7 @@ def build_graph(
     *,
     parsed_project: ParsedProject | None = None,
     discovery_bundle: DiscoveryBundle | None = None,
+    dependency_context: dict | None = None,
 ):
     """Read a Python folder and return a NetworkX directed graph."""
     source_dir = Path(source_dir)
@@ -3010,7 +3787,11 @@ def build_graph(
 
     parsed_files = parsed_project.parsed_files
     files = [file_name for file_name, _tree in parsed_files]
-    dep_ctx = _build_dependency_context(parsed_files, files)
+    if dependency_context is not None:
+        _validate_dependency_context_root(dependency_context, source_dir)
+        dep_ctx = dependency_context
+    else:
+        dep_ctx = _build_dependency_context(parsed_files, files)
     functions = dep_ctx["functions"]
 
     graph = nx.DiGraph()
@@ -3375,6 +4156,8 @@ def _add_call_edges(
     functions_by_file = dep_ctx["functions_by_file"]
     classes_by_file = dep_ctx["classes_by_file"]
     module_bindings_by_file = dep_ctx["module_bindings_by_file"]
+    class_mro_index = dep_ctx.get("class_mro_index")
+    orm_index = dep_ctx.get("orm_index")
     celery_tasks_by_file = _index_celery_tasks(parsed_files)
     flagged_modules = set(module_scope_files or ())
 
@@ -3401,6 +4184,8 @@ def _add_call_edges(
                 celery_tasks_by_file=celery_tasks_by_file,
                 known_files=known_files,
                 base_bindings=base_bindings,
+                class_mro_index=class_mro_index,
+                orm_index=orm_index,
             )
             for stmt in tree.body:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -3422,6 +4207,8 @@ def _add_call_edges(
                     celery_tasks_by_file=celery_tasks_by_file,
                     known_files=known_files,
                     base_bindings=base_bindings,
+                    class_mro_index=class_mro_index,
+                    orm_index=orm_index,
                 )
                 visitor.visit(node)
                 _record_edges(caller_id, visitor)
@@ -3447,6 +4234,8 @@ def _add_call_edges(
                         celery_tasks_by_file=celery_tasks_by_file,
                         known_files=known_files,
                         base_bindings=base_bindings,
+                        class_mro_index=class_mro_index,
+                        orm_index=orm_index,
                     )
                     visitor.visit(item)
                     _record_edges(caller_id, visitor)
@@ -3477,6 +4266,7 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
     module_bindings_by_file = dep_ctx["module_bindings_by_file"]
     orm_index = dep_ctx["orm_index"]
     orm_return_summaries = dep_ctx.get("orm_return_summaries", {})
+    class_mro_index = dep_ctx.get("class_mro_index")
     flagged_modules = set(module_scope_files or ())
 
     for file_name, tree in parsed_files:
@@ -3496,6 +4286,7 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
                 orm_index=orm_index,
                 orm_return_summaries=orm_return_summaries,
                 in_flag_scope=True,
+                class_mro_index=class_mro_index,
             )
             for stmt in tree.body:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -3519,6 +4310,7 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
                     orm_index=orm_index,
                     orm_return_summaries=orm_return_summaries,
                     in_flag_scope=in_flag_file,
+                    class_mro_index=class_mro_index,
                 )
                 collector.visit(node)
                 for name in collector.names:
@@ -3546,6 +4338,7 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
                         orm_index=orm_index,
                         orm_return_summaries=orm_return_summaries,
                         in_flag_scope=in_flag_file,
+                        class_mro_index=class_mro_index,
                     )
                     collector.visit(item)
                     for name in collector.names:
@@ -3628,7 +4421,10 @@ def _module_to_file(module_name, known_files):
 
 
 def collect_unsupported_constructs(
-    source_dir, *, parsed_project: ParsedProject | None = None
+    source_dir,
+    *,
+    parsed_project: ParsedProject | None = None,
+    dependency_context: dict | None = None,
 ):
     """Report Python constructs not modeled statically (inheritance, super, dynamic dispatch, uncertain ORM models)."""
     source_dir = Path(source_dir)
@@ -3637,7 +4433,12 @@ def collect_unsupported_constructs(
         parsed = parsed_project.parsed_files
     else:
         parsed = _parse_python_files(source_dir, skip_syntax_errors=True)
-    dep_ctx = _build_dependency_context(parsed, [file_name for file_name, _tree in parsed])
+    if dependency_context is not None:
+        _validate_dependency_context_root(dependency_context, source_dir)
+        dep_ctx = dependency_context
+    else:
+        dep_ctx = _build_dependency_context(parsed, [file_name for file_name, _tree in parsed])
+    class_mro_index = dep_ctx.get("class_mro_index")
     constructs = []
     for file_name, tree in parsed:
         inherited = [
@@ -3648,10 +4449,15 @@ def collect_unsupported_constructs(
                 not (isinstance(base, ast.Name) and base.id in {"object", "Exception"})
                 for base in node.bases
             )
+            and (
+                class_mro_index is None
+                or (file_name, node.name) in class_mro_index.unresolved_mro_classes
+                or (file_name, node.name) in class_mro_index.has_super_classes
+            )
         ]
         if inherited:
             constructs.append(
-                f"{file_name}: class inheritance ({', '.join(inherited[:4])}) — inherited base methods are not resolved via MRO."
+                f"{file_name}: class inheritance ({', '.join(inherited[:4])}) — unresolved bases/MRO or super()."
             )
         has_super = any(
             isinstance(node, ast.Call)
@@ -3693,6 +4499,7 @@ def collect_unsupported_constructs(
                     orm_index=orm_index,
                     orm_return_summaries=orm_return_summaries,
                     in_flag_scope=in_flag_file,
+                    class_mro_index=class_mro_index,
                 )
                 collector.visit(node)
                 constructs.extend(collector.uncertain_orm)
@@ -3717,6 +4524,7 @@ def collect_unsupported_constructs(
                         orm_index=orm_index,
                         orm_return_summaries=orm_return_summaries,
                         in_flag_scope=in_flag_file,
+                        class_mro_index=class_mro_index,
                     )
                     collector.visit(item)
                     constructs.extend(collector.uncertain_orm)
@@ -3823,6 +4631,8 @@ class _CallVisitor(ast.NodeVisitor):
         celery_tasks_by_file=None,
         known_files=None,
         base_bindings=None,
+        class_mro_index=None,
+        orm_index=None,
     ):
         self.caller_id = caller_id
         self.current_file = current_file
@@ -3841,6 +4651,8 @@ class _CallVisitor(ast.NodeVisitor):
             class_aliases=self.class_aliases,
             module_aliases=self.modules,
         )
+        self.class_mro_index = class_mro_index
+        self.orm_index = orm_index
         self.local_instance_types = {}
         self._shadowed_params = set()
         self.calls = []
@@ -3973,37 +4785,63 @@ class _CallVisitor(ast.NodeVisitor):
                     func.value.value, self.modules, shadowed=self._shadowed_params
                 )
                 cls_name = func.value.attr
-                methods = self.classes_by_file.get(mod_file, {}).get(cls_name, {})
-                if mod_file and func.attr in methods:
-                    return _function_id(mod_file, f"{cls_name}.{func.attr}")
+                if mod_file and cls_name in self.classes_by_file.get(mod_file, {}):
+                    res = _resolve_class_method(
+                        (mod_file, cls_name),
+                        func.attr,
+                        self.classes_by_file,
+                        class_mro_index=self.class_mro_index,
+                    )
+                    if res is not None:
+                        return _function_id(res[0], f"{res[1]}.{res[2]}")
+                if self.orm_index is not None:
+                    mgr_match = _resolve_model_manager_method(
+                        func,
+                        bindings=self.base_bindings,
+                        classes_by_file=self.classes_by_file,
+                        orm_index=self.orm_index,
+                        class_mro_index=self.class_mro_index,
+                        shadowed=self._shadowed_params,
+                    )
+                    if mgr_match is not None:
+                        return mgr_match[3]
 
             if isinstance(func.value, ast.Name):
                 base = func.value.id
                 # self.method() or cls.method()
                 if self.current_class and base == self.receiver_name:
-                    methods = self.classes_by_file.get(self.current_file, {}).get(
-                        self.current_class, {}
+                    res = _resolve_class_method(
+                        (self.current_file, self.current_class),
+                        func.attr,
+                        self.classes_by_file,
+                        class_mro_index=self.class_mro_index,
                     )
-                    if func.attr in methods:
-                        return _function_id(
-                            self.current_file, f"{self.current_class}.{func.attr}"
-                        )
+                    if res is not None:
+                        return _function_id(res[0], f"{res[1]}.{res[2]}")
                     return None
                 # ClassName.method()
                 cls_ref = self.class_aliases.get(base)
                 if cls_ref:
-                    cls_file, cls_name = cls_ref
-                    methods = self.classes_by_file.get(cls_file, {}).get(cls_name, {})
-                    if func.attr in methods:
-                        return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                    res = _resolve_class_method(
+                        cls_ref,
+                        func.attr,
+                        self.classes_by_file,
+                        class_mro_index=self.class_mro_index,
+                    )
+                    if res is not None:
+                        return _function_id(res[0], f"{res[1]}.{res[2]}")
                     return None
                 # local_instance.method()
                 inst_ref = self.local_instance_types.get(base)
                 if inst_ref:
-                    cls_file, cls_name = inst_ref
-                    methods = self.classes_by_file.get(cls_file, {}).get(cls_name, {})
-                    if func.attr in methods:
-                        return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                    res = _resolve_class_method(
+                        inst_ref,
+                        func.attr,
+                        self.classes_by_file,
+                        class_mro_index=self.class_mro_index,
+                    )
+                    if res is not None:
+                        return _function_id(res[0], f"{res[1]}.{res[2]}")
                     return None
 
             # module.func() or pkg.submod.func()
@@ -4017,10 +4855,14 @@ class _CallVisitor(ast.NodeVisitor):
             # Worker().method() or ph.Worker().method()
             cls_ref = self._infer_class_ref(func.value)
             if cls_ref is not None:
-                cls_file, cls_name = cls_ref
-                methods = self.classes_by_file.get(cls_file, {}).get(cls_name, {})
-                if func.attr in methods:
-                    return _function_id(cls_file, f"{cls_name}.{func.attr}")
+                res = _resolve_class_method(
+                    cls_ref,
+                    func.attr,
+                    self.classes_by_file,
+                    class_mro_index=self.class_mro_index,
+                )
+                if res is not None:
+                    return _function_id(res[0], f"{res[1]}.{res[2]}")
         return None
 
 
@@ -4043,6 +4885,7 @@ class _NameUseCollector(ast.NodeVisitor):
         orm_index=None,
         orm_return_summaries=None,
         in_flag_scope=False,
+        class_mro_index=None,
     ):
         self.module_names = module_names
         self.class_aliases = dict(class_aliases or {})
@@ -4062,6 +4905,7 @@ class _NameUseCollector(ast.NodeVisitor):
         self.orm_index = orm_index or DjangoModelIndex({}, {}, {}, False)
         self.orm_return_summaries = orm_return_summaries or {}
         self.in_flag_scope = in_flag_scope
+        self.class_mro_index = class_mro_index
         self.local_instance_types = {}
         self.local_orm_instances = {}
         self.local_querysets = {}
@@ -4132,6 +4976,7 @@ class _NameUseCollector(ast.NodeVisitor):
             in_flag_scope=self.in_flag_scope,
             orm_return_summaries=self.orm_return_summaries,
             functions_by_file=self.functions_by_file,
+            class_mro_index=self.class_mro_index,
         )
         if orm_res is not None:
             self._consumed_orm_calls.update(orm_res.consumed_call_ids)
@@ -4210,6 +5055,8 @@ class _NameUseCollector(ast.NodeVisitor):
             receiver_name=self.receiver_name,
             local_instance_types=self.local_instance_types,
             shadowed=self._shadowed_params,
+            orm_index=self.orm_index,
+            class_mro_index=self.class_mro_index,
         )
         return self.orm_return_summaries.get(callee_id) if callee_id else None
 

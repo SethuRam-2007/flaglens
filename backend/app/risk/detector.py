@@ -12,6 +12,7 @@ from typing import Any
 import networkx as nx
 
 from app.dependencies.analyzer import (
+    ClassMroIndex,
     DjangoModelIndex,
     FunctionOrmReturnSummary,
     ScopeBindings,
@@ -26,11 +27,15 @@ from app.dependencies.analyzer import (
     _is_verified_drf_ctor_or_getter,
     _method_receiver,
     _module_aliases,
+    _resolve_class_method,
     _resolve_drf_serializer_annotation,
+    _resolve_model_manager_method,
     _resolve_module_expr,
     _resolve_orm_expr_target,
     _resolve_orm_model_expr,
     _resolve_project_callable,
+    _validate_dependency_context_root,
+    build_dependency_context,
     build_graph,
     classify_orm_call,
     merge_function_scope_bindings,
@@ -256,6 +261,7 @@ def detect_risks(
     parsed_project: ParsedProject | None = None,
     discovery_bundle: DiscoveryBundle | None = None,
     precomputed_graph: nx.DiGraph | None = None,
+    dependency_context: dict[str, Any] | None = None,
 ) -> RiskReport:
     """Analyze all feature-flag pairs and return a structured RiskReport."""
     source_dir = Path(source_dir)
@@ -283,6 +289,15 @@ def detect_risks(
             skip_syntax_errors=skip_syntax_errors,
         )
 
+    if dependency_context is not None:
+        _validate_dependency_context_root(dependency_context, source_dir)
+    else:
+        dependency_context = build_dependency_context(
+            source_dir,
+            parsed_project=parsed_project,
+            skip_syntax_errors=skip_syntax_errors,
+        )
+
     graph, source_graph_label = _load_or_build_graph(
         source_dir,
         graph_path,
@@ -290,6 +305,7 @@ def detect_risks(
         parsed_project=parsed_project,
         discovery_bundle=discovery_bundle,
         precomputed_graph=precomputed_graph,
+        dependency_context=dependency_context,
     )
     parsed_files = parsed_project.parsed_files
     known_flags, flag_order = _extract_flags(
@@ -305,10 +321,12 @@ def detect_risks(
         known_flags,
         flag_aliases_by_file,
         discovery_bundle=discovery_bundle,
+        dependency_context=dependency_context,
     )
 
+    infra_fn_ids = _index_infrastructure_functions(graph)
     flag_direct_fns, flag_reachable_fns = _compute_flag_reachability(
-        graph, flag_order, function_facts
+        graph, flag_order, function_facts, infra_fn_ids=infra_fn_ids
     )
     has_async_edges = any(
         attrs.get("relation") == "dispatches_async"
@@ -333,18 +351,32 @@ def detect_risks(
             flag_reachable_fns,
             function_facts,
             pure_helper_fns=pure_helper_fns,
+            infra_fn_ids=infra_fn_ids,
         )
         if has_async_edges
         else {}
     )
     shared_var_index = _index_graph_shared_variables(graph)
     caller_guard_contexts = _compute_caller_guard_contexts(
-        graph, flag_order, flag_direct_fns, flag_reachable_fns, function_facts
+        graph,
+        flag_order,
+        flag_direct_fns,
+        flag_reachable_fns,
+        function_facts,
+        infra_fn_ids=infra_fn_ids,
     )
     pos_guard_flag_map, neg_guard_flag_map = _index_symbol_flag_guards(function_facts)
     dict_container_resolver = _DictContainerResolver(function_facts)
     # Scoped strictly to this read-only graph traversal inside detect_risks.
     descendants_cache: dict[str, frozenset[str]] = {}
+    orchestrator_index = _build_orchestrator_index(
+        sync_graph,
+        flag_order,
+        flag_direct_fns,
+        flag_reachable_fns,
+        function_facts,
+        infra_fn_ids=infra_fn_ids,
+    )
 
     evidence_counter = 0
     unresolved_scopes: set[str] = set()
@@ -367,6 +399,7 @@ def detect_risks(
             next_evidence_id=next_evidence_id,
             unresolved_scopes=unresolved_scopes,
             descendants_cache=descendants_cache,
+            orchestrator_index=orchestrator_index,
             async_dispatch_info=async_dispatch_map.get((flag_a, flag_b))
             or async_dispatch_map.get((flag_b, flag_a)),
             pos_guard_flag_map=pos_guard_flag_map,
@@ -530,6 +563,7 @@ def _load_or_build_graph(
     parsed_project: ParsedProject | None = None,
     discovery_bundle: DiscoveryBundle | None = None,
     precomputed_graph: nx.DiGraph | None = None,
+    dependency_context: dict[str, Any] | None = None,
 ) -> tuple[nx.DiGraph, str]:
     if precomputed_graph is not None:
         if graph_path is not None:
@@ -547,6 +581,7 @@ def _load_or_build_graph(
         skip_syntax_errors=skip_syntax_errors,
         parsed_project=parsed_project,
         discovery_bundle=discovery_bundle,
+        dependency_context=dependency_context,
     )
     return graph, "in-memory"
 
@@ -648,9 +683,16 @@ def _compute_flag_reachability(
     graph: nx.DiGraph,
     flag_order: list[str],
     function_facts: dict[str, _FunctionFacts] | None = None,
+    *,
+    infra_fn_ids: frozenset[str] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     direct: dict[str, set[str]] = {flag: set() for flag in flag_order}
     reachable: dict[str, set[str]] = {flag: set() for flag in flag_order}
+    infra_set = (
+        infra_fn_ids
+        if infra_fn_ids is not None
+        else _index_infrastructure_functions(graph)
+    )
 
     for source, target, attrs in graph.edges(data=True):
         if attrs.get("relation") != "checks":
@@ -666,7 +708,7 @@ def _compute_flag_reachability(
         queue = deque(direct[flag])
         while queue:
             current = queue.popleft()
-            if _is_infrastructure_function(graph, current):
+            if current in infra_set:
                 continue
             reachable[flag].add(current)
 
@@ -689,7 +731,7 @@ def _compute_flag_reachability(
                     continue
                 if allowed_callees is not None and nxt not in allowed_callees:
                     continue
-                if nxt not in visited and not _is_infrastructure_function(graph, nxt):
+                if nxt not in visited and nxt not in infra_set:
                     visited.add(nxt)
                     queue.append(nxt)
     return direct, reachable
@@ -697,9 +739,23 @@ def _compute_flag_reachability(
 
 def _is_infrastructure_function(graph: nx.DiGraph, fn_id: str) -> bool:
     attrs = graph.nodes.get(fn_id, {})
-    return (
-        Path(attrs.get("file", "")).name in _INFRASTRUCTURE_FILES
-        or attrs.get("label") in _INFRASTRUCTURE_FUNCTIONS
+    if attrs.get("label") in _INFRASTRUCTURE_FUNCTIONS:
+        return True
+    file_path = attrs.get("file", "")
+    if not file_path:
+        return False
+    trimmed = file_path.rstrip("/\\")
+    idx = max(trimmed.rfind("/"), trimmed.rfind("\\"))
+    basename = trimmed[idx + 1 :] if idx >= 0 else trimmed
+    return basename in _INFRASTRUCTURE_FILES
+
+
+def _index_infrastructure_functions(graph: nx.DiGraph) -> frozenset[str]:
+    """Precompute infrastructure function node IDs once per analysis graph."""
+    return frozenset(
+        fn_id
+        for fn_id, _attrs in graph.nodes(data=True)
+        if _is_infrastructure_function(graph, fn_id)
     )
 
 
@@ -727,6 +783,8 @@ def _compute_async_dispatch_map(
     reachable: dict[str, set[str]],
     function_facts: dict[str, _FunctionFacts],
     pure_helper_fns: frozenset[str] = frozenset(),
+    *,
+    infra_fn_ids: frozenset[str] | None = None,
 ) -> dict[tuple[str, str], _AsyncDispatchInfo]:
     """Identify pairs genuinely linked across Celery `.delay()` / `.apply_async()` edges.
 
@@ -735,6 +793,11 @@ def _compute_async_dispatch_map(
     function(s) (`direct[flag]`), never mere overlap on shared downstream
     utility functions or unrelated Celery tasks in the same caller.
     """
+    infra_set = (
+        infra_fn_ids
+        if infra_fn_ids is not None
+        else _index_infrastructure_functions(graph)
+    )
     all_direct_fns = {fn_id for fns in direct.values() for fn_id in fns}
     direct_fn_flags: dict[str, set[str]] = {}
     for flag in flag_order:
@@ -770,8 +833,8 @@ def _compute_async_dispatch_map(
         (u, v)
         for u, v, attrs in graph.edges(data=True)
         if attrs.get("relation") == "dispatches_async"
-        and not _is_infrastructure_function(graph, u)
-        and not _is_infrastructure_function(graph, v)
+        and u not in infra_set
+        and v not in infra_set
     )
     task_flag_targets: dict[str, dict[str, list[str]]] = {}
     for _disp, task_fn in async_edges:
@@ -787,7 +850,7 @@ def _compute_async_dispatch_map(
             for _s, nxt, attrs in graph.out_edges(cur, data=True):
                 if attrs.get("relation") not in {"calls", "dispatches_async"}:
                     continue
-                if nxt not in seen_t and not _is_infrastructure_function(graph, nxt):
+                if nxt not in seen_t and nxt not in infra_set:
                     seen_t.add(nxt)
                     q_t.append(nxt)
         task_flag_targets[task_fn] = {
@@ -813,7 +876,7 @@ def _compute_async_dispatch_map(
                     continue
                 if allowed_async is not None and task_fn not in allowed_async:
                     continue
-                if _is_infrastructure_function(graph, task_fn):
+                if task_fn in infra_set:
                     continue
                 for dst_flag, check_fns in task_flag_targets.get(task_fn, {}).items():
                     if dst_flag == flag:
@@ -1055,15 +1118,21 @@ def _analyze_functions(
     flag_aliases_by_file: dict[str, dict[str, str]],
     *,
     discovery_bundle: DiscoveryBundle | None = None,
+    dependency_context: dict[str, Any] | None = None,
 ) -> dict[str, _FunctionFacts]:
     module_names_by_file = {
         file_name: _module_level_names(tree) for file_name, tree in parsed_files
     }
     known_files = {file_name for file_name, _ in parsed_files}
-    dep_ctx = _build_dependency_context(parsed_files, sorted(known_files))
+    dep_ctx = (
+        dependency_context
+        if dependency_context is not None
+        else _build_dependency_context(parsed_files, sorted(known_files))
+    )
     functions_by_file = dep_ctx["functions_by_file"]
     classes_by_file = dep_ctx["classes_by_file"]
     module_bindings_by_file = dep_ctx["module_bindings_by_file"]
+    class_mro_index = dep_ctx.get("class_mro_index")
     orm_index = dep_ctx["orm_index"]
     orm_return_summaries = dep_ctx.get("orm_return_summaries", {})
     call_targets_by_fn: dict[str, dict[str, str]] = {}
@@ -1171,6 +1240,7 @@ def _analyze_functions(
                 base_bindings=base_bindings,
                 orm_index=orm_index,
                 orm_return_summaries=orm_return_summaries,
+                class_mro_index=class_mro_index,
                 module_names_by_file=module_names_by_file,
                 mod_var_aliases=mod_var_aliases,
             )
@@ -1203,6 +1273,7 @@ def _analyze_functions(
                 base_bindings=base_bindings,
                 orm_index=orm_index,
                 orm_return_summaries=orm_return_summaries,
+                class_mro_index=class_mro_index,
                 module_names_by_file=module_names_by_file,
                 mod_var_aliases=mod_var_aliases,
             )
@@ -1300,6 +1371,7 @@ class _FunctionBodyAnalyzer:
         base_bindings: ScopeBindings | None = None,
         orm_index: DjangoModelIndex | None = None,
         orm_return_summaries: dict[str, FunctionOrmReturnSummary] | None = None,
+        class_mro_index: ClassMroIndex | None = None,
         module_names_by_file: dict[str, set[str]] | None = None,
         mod_var_aliases: dict[str, tuple[str, str]] | None = None,
     ) -> None:
@@ -1331,6 +1403,7 @@ class _FunctionBodyAnalyzer:
         self.bindings = self.base_bindings
         self.orm_index = orm_index or DjangoModelIndex({}, {}, {}, False)
         self.orm_return_summaries = orm_return_summaries or {}
+        self.class_mro_index = class_mro_index
         self.module_names_by_file = module_names_by_file or {}
         self.mod_var_aliases: dict[str, tuple[str, str]] = dict(mod_var_aliases or {})
         self._shadowed_names: set[str] = set()
@@ -2159,6 +2232,8 @@ class _FunctionBodyAnalyzer:
                 receiver_name=self.receiver_name,
                 local_instance_types=self.local_instance_types,
                 shadowed=self._shadowed_names,
+                orm_index=self.orm_index,
+                class_mro_index=self.class_mro_index,
             )
             if callee_id:
                 ret_summary = self.orm_return_summaries.get(callee_id)
@@ -2865,6 +2940,7 @@ class _FunctionBodyAnalyzer:
             in_flag_scope=bool(branch_ctx),
             orm_return_summaries=self.orm_return_summaries,
             functions_by_file=self.functions_by_file,
+            class_mro_index=self.class_mro_index,
         )
         if orm_res is None:
             return None
@@ -3399,10 +3475,38 @@ class _FunctionBodyAnalyzer:
         obj = func.value
         if isinstance(obj, ast.Name):
             if self.class_name and self.receiver_name and obj.id == self.receiver_name:
+                resolved_m = _resolve_class_method(
+                    (self.file_name, self.class_name),
+                    func.attr,
+                    self.classes_by_file,
+                    class_mro_index=self.class_mro_index,
+                )
+                if resolved_m is not None:
+                    return self._match_callee(resolved_m[0], f"{resolved_m[1]}.{resolved_m[2]}")
                 return self._match_callee(self.file_name, f"{self.class_name}.{func.attr}")
             if obj.id in self.local_instance_types:
+                resolved_m = _resolve_class_method(
+                    self.local_instance_types[obj.id],
+                    func.attr,
+                    self.classes_by_file,
+                    class_mro_index=self.class_mro_index,
+                )
+                if resolved_m is not None:
+                    return self._match_callee(resolved_m[0], f"{resolved_m[1]}.{resolved_m[2]}")
                 owner_file, cls_name = self.local_instance_types[obj.id]
                 return self._match_callee(owner_file, f"{cls_name}.{func.attr}")
+
+        if isinstance(obj, ast.Attribute):
+            mgr_match = _resolve_model_manager_method(
+                func,
+                bindings=self.bindings,
+                classes_by_file=self.classes_by_file,
+                orm_index=self.orm_index,
+                class_mro_index=self.class_mro_index,
+                shadowed=self._shadowed_names,
+            )
+            if mgr_match is not None and mgr_match[3] in self.call_target_ids:
+                return mgr_match[3]
 
         mod_file = _resolve_module_expr(
             obj, self.module_aliases, shadowed=self._shadowed_names
@@ -3414,6 +3518,14 @@ class _FunctionBodyAnalyzer:
 
         cls_ref = self._infer_class_ref(obj.func if isinstance(obj, ast.Call) else obj)
         if cls_ref is not None:
+            resolved_m = _resolve_class_method(
+                cls_ref,
+                func.attr,
+                self.classes_by_file,
+                class_mro_index=self.class_mro_index,
+            )
+            if resolved_m is not None:
+                return self._match_callee(resolved_m[0], f"{resolved_m[1]}.{resolved_m[2]}")
             owner_file, cls_name = cls_ref
             return self._match_callee(owner_file, f"{cls_name}.{func.attr}")
         return None
@@ -4259,6 +4371,7 @@ def _evaluate_pair(
     next_evidence_id: Any,
     unresolved_scopes: set[str] | None = None,
     descendants_cache: dict[str, frozenset[str]] | None = None,
+    orchestrator_index: "_OrchestratorIndex | None" = None,
     async_dispatch_info: _AsyncDispatchInfo | None = None,
     pos_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
     neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
@@ -4283,6 +4396,7 @@ def _evaluate_pair(
         function_facts,
         descendants_cache=descendants_cache,
         flag_direct_fns=flag_direct_fns,
+        orchestrator_index=orchestrator_index,
     )
 
     evidence: list[RiskEvidence] = []
@@ -4822,6 +4936,123 @@ def _evaluate_pair(
     )
 
 
+@dataclass
+class _OrchestratorIndex:
+    """Request-scoped reverse-reachability index for shared-orchestrator pruning."""
+
+    non_infra_function_ids: frozenset[str]
+    sync_succs: dict[str, tuple[str, ...]]
+    flag_direct_ancestors: dict[str, frozenset[str]]
+    flag_reach_ancestors: dict[str, frozenset[str]]
+    candidate_checks: int = 0
+    bfs_edge_steps: int = 0
+
+
+def _reverse_bfs_inclusive(
+    seeds: set[str],
+    sync_preds: dict[str, list[str]],
+    valid_nodes: set[str],
+) -> tuple[frozenset[str], int]:
+    """Return every node reaching at least one seed over >= 0 sync edges plus BFS step count."""
+    visited: set[str] = {s for s in seeds if s in valid_nodes}
+    queue: deque[str] = deque(visited)
+    steps = 0
+    while queue:
+        cur = queue.popleft()
+        for pred in sync_preds.get(cur, ()):
+            steps += 1
+            if pred not in visited:
+                visited.add(pred)
+                queue.append(pred)
+    return frozenset(visited), steps
+
+
+def _build_orchestrator_index(
+    sync_graph: nx.DiGraph,
+    flag_order: list[str],
+    flag_direct_fns: dict[str, set[str]],
+    flag_reachable_fns: dict[str, set[str]],
+    function_facts: dict[str, _FunctionFacts],
+    *,
+    infra_fn_ids: frozenset[str],
+) -> _OrchestratorIndex:
+    """Precompute per-flag ancestor sets over sync edges once per detect_risks run."""
+    valid_nodes = set(sync_graph.nodes)
+    sync_preds: dict[str, list[str]] = {}
+    sync_succs_list: dict[str, list[str]] = {}
+    for u, v in sync_graph.edges():
+        sync_succs_list.setdefault(u, []).append(v)
+        sync_preds.setdefault(v, []).append(u)
+    sync_succs = {u: tuple(vs) for u, vs in sync_succs_list.items()}
+
+    non_infra_function_ids = frozenset(
+        node_id
+        for node_id, attrs in sync_graph.nodes(data=True)
+        if attrs.get("kind") == "function"
+        and node_id not in infra_fn_ids
+        and node_id in function_facts
+    )
+    flag_direct_ancestors: dict[str, frozenset[str]] = {}
+    flag_reach_ancestors: dict[str, frozenset[str]] = {}
+    steps = 0
+    for flag in flag_order:
+        d_anc, d_steps = _reverse_bfs_inclusive(
+            flag_direct_fns.get(flag, set()), sync_preds, valid_nodes
+        )
+        r_anc, r_steps = _reverse_bfs_inclusive(
+            flag_reachable_fns.get(flag, set()), sync_preds, valid_nodes
+        )
+        flag_direct_ancestors[flag] = d_anc
+        flag_reach_ancestors[flag] = r_anc
+        steps += d_steps + r_steps
+
+    return _OrchestratorIndex(
+        non_infra_function_ids=non_infra_function_ids,
+        sync_succs=sync_succs,
+        flag_direct_ancestors=flag_direct_ancestors,
+        flag_reach_ancestors=flag_reach_ancestors,
+        candidate_checks=0,
+        bfs_edge_steps=steps,
+    )
+
+
+def _graph_descendants(
+    graph: nx.DiGraph,
+    start: str,
+    descendants_cache: dict[str, frozenset[str]] | None = None,
+) -> frozenset[str]:
+    """Return cached reachable descendants without triggering NetworkX view __len__ scans."""
+    if descendants_cache is not None:
+        cached = descendants_cache.get(start)
+        if cached is not None:
+            return cached
+    if start not in graph:
+        result: frozenset[str] = frozenset()
+    else:
+        visited: set[str] = set()
+        queue: deque[str] = deque([start])
+        while queue:
+            cur = queue.popleft()
+            for nxt in graph.successors(cur):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        result = frozenset(visited)
+    if descendants_cache is not None:
+        descendants_cache[start] = result
+    return result
+
+
+def _earliest_call_line_from_ancestors(
+    facts: _FunctionFacts,
+    reach_ancestors: frozenset[str],
+) -> int | None:
+    for line_no, callee in facts.call_order:
+        if callee in reach_ancestors:
+            return line_no
+    return None
+
+
 def _find_common_orchestrators(
     graph: nx.DiGraph,
     flag_a: str,
@@ -4831,6 +5062,7 @@ def _find_common_orchestrators(
     function_facts: dict[str, _FunctionFacts],
     descendants_cache: dict[str, frozenset[str]] | None = None,
     flag_direct_fns: dict[str, set[str]] | None = None,
+    orchestrator_index: _OrchestratorIndex | None = None,
 ) -> list[tuple[str, tuple[str, str] | None]]:
     """Return callers that invoke both flag subgraphs, preferring direct orchestrators."""
     if descendants_cache is None:
@@ -4838,6 +5070,53 @@ def _find_common_orchestrators(
     direct_a = flag_direct_fns.get(flag_a, set()) if flag_direct_fns is not None else None
     direct_b = flag_direct_fns.get(flag_b, set()) if flag_direct_fns is not None else None
     candidates: list[tuple[int, str, tuple[str, str] | None]] = []
+
+    if (
+        orchestrator_index is not None
+        and direct_a is not None
+        and direct_b is not None
+        and flag_a in orchestrator_index.flag_direct_ancestors
+        and flag_b in orchestrator_index.flag_direct_ancestors
+    ):
+        direct_anc_a = orchestrator_index.flag_direct_ancestors[flag_a]
+        direct_anc_b = orchestrator_index.flag_direct_ancestors[flag_b]
+        reach_anc_a = orchestrator_index.flag_reach_ancestors[flag_a]
+        reach_anc_b = orchestrator_index.flag_reach_ancestors[flag_b]
+        pruned_nodes = (
+            orchestrator_index.non_infra_function_ids & direct_anc_a & direct_anc_b
+        )
+        orchestrator_index.candidate_checks += len(pruned_nodes)
+        for node_id in pruned_nodes:
+            facts = function_facts[node_id]
+            first_a_line = _earliest_call_line_from_ancestors(facts, reach_anc_a)
+            if first_a_line is None:
+                continue
+            first_b_line = _earliest_call_line_from_ancestors(facts, reach_anc_b)
+            if first_b_line is None:
+                continue
+            if node_id in direct_a and node_id in direct_b:
+                succs = orchestrator_index.sync_succs.get(node_id, ())
+                if (
+                    not any(s in direct_anc_a for s in succs)
+                    and not any(s in direct_anc_b for s in succs)
+                    and _are_flags_mutually_exclusive_in_fn(facts, flag_a, flag_b)
+                ):
+                    continue
+            direct_callees = {callee for _ln, callee in facts.call_order}
+            is_direct = bool((direct_callees & reach_a) and (direct_callees & reach_b))
+            file_attr = graph.nodes[node_id].get("file", "")
+            is_test_file = "test" in file_attr
+            rank = (0 if is_direct else 1) + (2 if is_test_file else 0)
+            order = None
+            if first_a_line != first_b_line:
+                order = (
+                    (flag_a, flag_b) if first_a_line < first_b_line else (flag_b, flag_a)
+                )
+            candidates.append((rank, node_id, order))
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return [(node_id, order) for _rank, node_id, order in candidates]
+
     for node_id, attrs in graph.nodes(data=True):
         if attrs.get("kind") != "function" or _is_infrastructure_function(graph, node_id):
             continue
@@ -4849,14 +5128,7 @@ def _find_common_orchestrators(
         if first_a_line is None or first_b_line is None:
             continue
         if direct_a is not None and direct_b is not None:
-            node_desc = descendants_cache.get(node_id)
-            if node_desc is None:
-                node_desc = (
-                    frozenset(nx.descendants(graph, node_id))
-                    if node_id in graph
-                    else frozenset()
-                )
-                descendants_cache[node_id] = node_desc
+            node_desc = _graph_descendants(graph, node_id, descendants_cache)
             subtree = {node_id} | node_desc
             if direct_a.isdisjoint(subtree) or direct_b.isdisjoint(subtree):
                 continue
@@ -4923,17 +5195,7 @@ def _earliest_call_line(
         if callee in target_set:
             return line_no
         # Check transitive reachability from callee
-        if descendants_cache is not None:
-            descendants = descendants_cache.get(callee)
-            if descendants is None:
-                descendants = (
-                    frozenset(nx.descendants(graph, callee))
-                    if callee in graph
-                    else frozenset()
-                )
-                descendants_cache[callee] = descendants
-        else:
-            descendants = nx.descendants(graph, callee) if callee in graph else ()
+        descendants = _graph_descendants(graph, callee, descendants_cache)
         if not target_set.isdisjoint(descendants):
             return line_no
     return None
@@ -4945,8 +5207,15 @@ def _compute_caller_guard_contexts(
     direct: dict[str, set[str]],
     reachable: dict[str, set[str]],
     function_facts: dict[str, _FunctionFacts],
+    *,
+    infra_fn_ids: frozenset[str] | None = None,
 ) -> dict[tuple[str, str], list[tuple[BranchContext, str | None, bool]]]:
     """Propagate per-flag caller guard contexts across statically resolved sync call edges."""
+    infra_set = (
+        infra_fn_ids
+        if infra_fn_ids is not None
+        else _index_infrastructure_functions(graph)
+    )
     all_direct_fns = {fn_id for fns in direct.values() for fn_id in fns}
     contexts: dict[tuple[str, str], list[tuple[BranchContext, str | None, bool]]] = {}
 
@@ -4979,7 +5248,7 @@ def _compute_caller_guard_contexts(
             is_cur_direct = cur_fn in all_direct_fns
             for ce in facts.call_events:
                 callee = ce.callee_id
-                if callee not in reach_set or _is_infrastructure_function(graph, callee):
+                if callee not in reach_set or callee in infra_set:
                     continue
                 ce_ctx = dict(ce.branch_context)
                 if ce_ctx.get(flag) is False:

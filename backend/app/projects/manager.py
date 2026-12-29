@@ -16,6 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.dependencies.analyzer import (
+    build_dependency_context,
     build_graph,
     collect_unsupported_constructs,
     graph_to_dict,
@@ -501,8 +502,15 @@ class ProjectManager:
             parsed_project = (
                 bundle.parsed_project if bundle is not None else parse_project(source_dir)
             )
+            dep_ctx = build_dependency_context(
+                source_dir,
+                parsed_project=parsed_project,
+                skip_syntax_errors=is_uploaded,
+            )
             unsupported_constructs = collect_unsupported_constructs(
-                source_dir, parsed_project=parsed_project
+                source_dir,
+                parsed_project=parsed_project,
+                dependency_context=dep_ctx,
             )
 
             graph = build_graph(
@@ -510,6 +518,7 @@ class ProjectManager:
                 skip_syntax_errors=is_uploaded,
                 parsed_project=parsed_project,
                 discovery_bundle=bundle,
+                dependency_context=dep_ctx,
             )
             graph_path = save_graph(graph, data_dir / "graph.json")
 
@@ -536,6 +545,7 @@ class ProjectManager:
                 parsed_project=parsed_project,
                 discovery_bundle=bundle,
                 precomputed_graph=graph,
+                dependency_context=dep_ctx,
             )
             risks_path = save_risks(risk_report, data_dir / "risks.json")
 

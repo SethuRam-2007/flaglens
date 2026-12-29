@@ -16,9 +16,11 @@ import networkx as nx
 
 from app.explainability.explainer import generate_explanations
 from app.risk.detector import (
+    _build_orchestrator_index,
     _find_common_orchestrators,
     detect_risks,
     format_report,
+    report_to_dict,
     save_risks,
 )
 
@@ -2438,6 +2440,373 @@ def check_pure_utility_dependency_precision():
     return True
 
 
+def check_django_manager_and_inheritance_precision():
+    """Verify Django custom managers, MRO inheritance, overrides, dynamic/unresolved fallbacks, and multi-hop ORM."""
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "managers.py").write_text(
+            "from django.db import models\n\n"
+            "SHARED_SIDE_LOG = []\n\n"
+            "def dyn_mgr():\n"
+            "    return object()\n\n"
+            "class BaseOrderManager(models.Manager):\n"
+            "    def active(self):\n"
+            "        return self.filter(active=True)\n\n"
+            "    def cleanup_stale(self):\n"
+            "        return self.filter(stale=True).delete()\n\n"
+            "    def mode_action(self):\n"
+            "        return self.filter(old=True).delete()\n\n"
+            "class ChildOrderManager(BaseOrderManager):\n"
+            "    def mode_action(self):\n"
+            "        return self.filter(fresh=True)\n\n"
+            "    def audit_side_effect(self):\n"
+            "        SHARED_SIDE_LOG.append('mgr')\n"
+            "        if len(SHARED_SIDE_LOG) > 0:\n"
+            "            raise RuntimeError('mgr audit')\n",
+            encoding="utf-8",
+        )
+        (src / "base_models.py").write_text(
+            "from django.db import models\n"
+            "from managers import ChildOrderManager\n\n"
+            "class Account(models.Model):\n"
+            "    pass\n\n"
+            "class AbstractStampedOrder(models.Model):\n"
+            "    account = models.ForeignKey(Account, on_delete=models.CASCADE, related_name='orders')\n"
+            "    objects = ChildOrderManager()\n\n"
+            "    class Meta:\n"
+            "        abstract = True\n",
+            encoding="utf-8",
+        )
+        (src / "app_models.py").write_text(
+            "from django.db import models\n"
+            "from external_lib import ExternalBase\n"
+            "from managers import dyn_mgr\n"
+            "from base_models import Account, AbstractStampedOrder\n\n"
+            "class Order(AbstractStampedOrder):\n"
+            "    pass\n\n"
+            "class DynOrder(models.Model):\n"
+            "    objects = dyn_mgr()\n\n"
+            "class BaseHandler:\n"
+            "    def execute(self, cfg):\n"
+            "        cfg['mode'] = None\n\n"
+            "    def base_only(self, cfg):\n"
+            "        cfg['base_key'] = None\n\n"
+            "class LeftMixin(BaseHandler):\n"
+            "    def execute(self, cfg):\n"
+            "        cfg['left_key'] = None\n\n"
+            "class RightMixin(BaseHandler):\n"
+            "    def execute(self, cfg):\n"
+            "        cfg['right_key'] = 'safe'\n\n"
+            "    def right_only(self, cfg):\n"
+            "        if not cfg['left_key']:\n"
+            "            raise RuntimeError('left_key missing')\n\n"
+            "class DiamondHandler(LeftMixin, RightMixin):\n"
+            "    pass\n\n"
+            "class ChildOverride(BaseHandler):\n"
+            "    def execute(self, cfg):\n"
+            "        cfg['child_safe'] = 'ok'\n\n"
+            "class UnresolvedSub(ExternalBase, BaseHandler):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        (src / "flows.py").write_text(
+            "from base_models import Account\n"
+            "from app_models import (\n"
+            "    Order, DynOrder,\n"
+            "    DiamondHandler, ChildOverride, UnresolvedSub,\n"
+            ")\n\n"
+            "MRO_CFG = {'mode': 'x', 'left_key': 'ok', 'right_key': 'ok', 'base_key': 'ok'}\n\n"
+            "def _h1():\n"
+            "    return Order.objects.active()\n\n"
+            "def _h2():\n"
+            "    return _h1()\n\n"
+            "def orm_and_mro_flows(acc: Account):\n"
+            "    if is_enabled('MGR_PURGE'):\n"
+            "        Order.objects.cleanup_stale()\n"
+            "    if is_enabled('MGR_QS_DEL'):\n"
+            "        qs = _h2()\n"
+            "        qs.delete()\n"
+            "    if is_enabled('MGR_OVERRIDE'):\n"
+            "        Order.objects.mode_action()\n"
+            "    if is_enabled('REV_REL_DEL'):\n"
+            "        acc.orders.filter(archived=True).delete()\n"
+            "    if is_enabled('MGR_DYNAMIC'):\n"
+            "        DynOrder.objects.custom_op()\n"
+            "    if is_enabled('MGR_SIDE_A'):\n"
+            "        Order.objects.audit_side_effect()\n"
+            "    if is_enabled('MGR_SIDE_B'):\n"
+            "        Order.objects.audit_side_effect()\n"
+            "    if is_enabled('DIA_LEFT'):\n"
+            "        DiamondHandler().execute(MRO_CFG)\n"
+            "    if is_enabled('DIA_RIGHT'):\n"
+            "        DiamondHandler().right_only(MRO_CFG)\n"
+            "    if is_enabled('OVR_CHILD'):\n"
+            "        ChildOverride().execute(MRO_CFG)\n"
+            "    if is_enabled('OVR_READ'):\n"
+            "        if not MRO_CFG['mode']:\n"
+            "            raise RuntimeError('mode missing')\n"
+            "    if is_enabled('UNRES_BASE'):\n"
+            "        UnresolvedSub().base_only(MRO_CFG)\n",
+            encoding="utf-8",
+        )
+
+        rep = detect_risks(src)
+
+        # 1, 2, 3, 7, 11: Custom manager purge + inherited QuerySet 2-hop delete share orm:Order
+        p_mgr = _find_pair(rep, "MGR_PURGE", "MGR_QS_DEL")
+        assert p_mgr is not None and "orm:Order" in p_mgr.shared_symbols, p_mgr
+        assert any(
+            ev.signal_type == "SHARED_STATE"
+            and (ev.details or {}).get("access_pattern") == "ORM_WRITE_WRITE"
+            for ev in p_mgr.evidence
+        ), p_mgr.evidence
+
+        # 6: Overridden manager method mode_action() is READ, NOT BaseOrderManager's WRITE delete
+        p_ovr_mgr = _find_pair(rep, "MGR_OVERRIDE", "MGR_QS_DEL")
+        assert p_ovr_mgr is not None and "orm:Order" in p_ovr_mgr.shared_symbols, p_ovr_mgr
+        assert any(
+            (ev.details or {}).get("access_pattern") == "ORM_WRITE_READ"
+            for ev in p_ovr_mgr.evidence
+        ), p_ovr_mgr.evidence
+
+        # 8: Inherited cross-module reverse relation Account.orders -> orm:Order
+        p_rev = _find_pair(rep, "MGR_PURGE", "REV_REL_DEL")
+        assert p_rev is not None and "orm:Order" in p_rev.shared_symbols, p_rev
+
+        # 9: Dynamic manager method emits uncertainty & does not claim orm:DynOrder
+        p_dyn = _find_pair(rep, "MGR_PURGE", "MGR_DYNAMIC")
+        assert p_dyn is not None and "orm:DynOrder" not in p_dyn.shared_symbols, p_dyn
+        assert any(
+            "custom_op" in m and "dynamic manager" in m
+            for m in ((p_dyn.multi_flag_context or {}).get("uncertain_conditions") or [])
+        ), p_dyn.multi_flag_context
+
+        # Negative safety: custom manager method with non-ORM side effects is NOT treated as pure
+        p_side = _find_pair(rep, "MGR_SIDE_A", "MGR_SIDE_B")
+        assert p_side is not None and p_side.score_breakdown["shared_function"] >= 10, p_side
+        assert "audit_side_effect" in " ".join(p_side.affected_functions), p_side
+
+        # 5: Multiple inheritance MRO resolves LeftMixin.execute (not BaseHandler/RightMixin)
+        p_dia = _find_pair(rep, "DIA_LEFT", "OVR_READ")
+        assert p_dia is not None and "mode" not in p_dia.shared_symbols, p_dia
+
+        p_dia_r = _find_pair(rep, "DIA_LEFT", "DIA_RIGHT")
+        assert p_dia_r is not None and p_dia_r.risk_level in {"MEDIUM", "HIGH"}, p_dia_r
+        assert "left_key" in p_dia_r.shared_symbols, p_dia_r
+        assert any("LeftMixin.execute" in f or "RightMixin.right_only" in f for f in p_dia_r.affected_functions), p_dia_r
+
+        # 4 & 6: Single inheritance override ChildOverride.execute shadows BaseHandler.execute
+        p_ovr = _find_pair(rep, "OVR_CHILD", "OVR_READ")
+        assert p_ovr is not None and "mode" not in p_ovr.shared_symbols, p_ovr
+
+        # 10: Unresolved external base does NOT invent call edge to BaseHandler.base_only
+        p_unres = _find_pair(rep, "MGR_PURGE", "UNRES_BASE")
+        assert p_unres is not None
+        assert "BaseHandler.base_only" not in p_unres.affected_functions, p_unres
+
+    print("Django manager and inheritance precision regressions: PASSED.")
+    return True
+
+
+def check_orchestrator_optimization_and_parity():
+    from app.dependencies.analyzer import build_dependency_context, build_graph
+    from app.discovery.scanner import discover_flags_with_bundle, parse_project
+    import app.risk.detector as det_mod
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Path(tmpdir)
+        (src / "flags.py").write_text(
+            "def is_enabled(name):\n"
+            "    return True\n",
+            encoding="utf-8",
+        )
+        (src / "tasks.py").write_text(
+            "from celery import shared_task\n"
+            "from flags import is_enabled\n\n"
+            "@shared_task\n"
+            "def async_worker():\n"
+            "    if is_enabled('CELERY_B'):\n"
+            "        return 1\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        (src / "flows.py").write_text(
+            "from flags import is_enabled\n"
+            "from tasks import async_worker\n\n"
+            "def step_alpha(state):\n"
+            "    if is_enabled('ORCH_A'):\n"
+            "        state['x'] = 1\n\n"
+            "def step_beta(state):\n"
+            "    if is_enabled('ORCH_B'):\n"
+            "        return state['x']\n"
+            "    return 0\n\n"
+            "def mid_layer(state):\n"
+            "    step_alpha(state)\n\n"
+            "def genuine_pipeline(state):\n"
+            "    mid_layer(state)\n"
+            "    step_beta(state)\n\n"
+            "def mutually_exclusive_fn():\n"
+            "    if is_enabled('EXCL_A'):\n"
+            "        return 1\n"
+            "    elif is_enabled('EXCL_B'):\n"
+            "        return 2\n"
+            "    return 0\n\n"
+            "def nested_three_flag():\n"
+            "    if is_enabled('M1'):\n"
+            "        if is_enabled('M2'):\n"
+            "            if is_enabled('M3'):\n"
+            "                raise RuntimeError('3-flag fault')\n\n"
+            "def celery_caller():\n"
+            "    if is_enabled('CELERY_A'):\n"
+            "        async_worker.delay()\n",
+            encoding="utf-8",
+        )
+        # Extra unrelated functions to verify candidate pruning
+        (src / "noise.py").write_text(
+            "\n".join(f"def helper_{i}(x):\n    return x + {i}\n" for i in range(30)),
+            encoding="utf-8",
+        )
+
+        parsed = parse_project(src)
+        bundle = discover_flags_with_bundle(src, parsed_project=parsed)
+        dep_ctx = build_dependency_context(src, parsed_project=parsed)
+        graph = build_graph(
+            src,
+            parsed_project=parsed,
+            discovery_bundle=bundle,
+            dependency_context=dep_ctx,
+        )
+
+        # Indexed (optimized) vs unindexed fallback must return exact same orchestrators
+        flag_order = list(bundle.flag_order)
+        known_flags = set(bundle.known_flags)
+        facts = det_mod._analyze_functions(
+            parsed.parsed_files,
+            graph,
+            known_flags,
+            det_mod._collect_flag_aliases(parsed.parsed_files, known_flags),
+            discovery_bundle=bundle,
+            dependency_context=dep_ctx,
+        )
+        infra_ids = det_mod._index_infrastructure_functions(graph)
+        direct_fns, reach_fns = det_mod._compute_flag_reachability(
+            graph, flag_order, facts, infra_fn_ids=infra_ids
+        )
+        has_async = any(a.get("relation") == "dispatches_async" for _, _, a in graph.edges(data=True))
+        sync_g = (
+            nx.subgraph_view(
+                graph,
+                filter_edge=lambda u, v: graph[u][v].get("relation") != "dispatches_async",
+            )
+            if has_async
+            else graph
+        )
+        orch_index = _build_orchestrator_index(
+            sync_g,
+            flag_order,
+            direct_fns,
+            reach_fns,
+            facts,
+            infra_fn_ids=infra_ids,
+        )
+
+        for fa, fb in [("ORCH_A", "ORCH_B"), ("EXCL_A", "EXCL_B"), ("CELERY_A", "CELERY_B"), ("M1", "M2")]:
+            indexed = _find_common_orchestrators(
+                sync_g,
+                fa,
+                fb,
+                reach_fns[fa],
+                reach_fns[fb],
+                facts,
+                flag_direct_fns=direct_fns,
+                orchestrator_index=orch_index,
+            )
+            unindexed = _find_common_orchestrators(
+                sync_g,
+                fa,
+                fb,
+                reach_fns[fa],
+                reach_fns[fb],
+                facts,
+                flag_direct_fns=direct_fns,
+                orchestrator_index=None,
+            )
+            assert indexed == unindexed, f"Mismatch for {fa}+{fb}: {indexed} != {unindexed}"
+
+        # Pruned candidate count must skip unrelated 30 helper_* functions
+        assert orch_index.candidate_checks < 20, f"Unexpectedly high candidate checks: {orch_index.candidate_checks}"
+
+        rep = detect_risks(
+            src,
+            parsed_project=parsed,
+            discovery_bundle=bundle,
+            precomputed_graph=graph,
+            dependency_context=dep_ctx,
+        )
+        p_orch = _find_pair(rep, "ORCH_A", "ORCH_B")
+        assert p_orch is not None
+        assert any(
+            ev.signal_type == "SHARED_FUNCTION"
+            and (ev.details or {}).get("relationship") == "shared_orchestrator"
+            and ev.function_name == "genuine_pipeline"
+            for ev in p_orch.evidence
+        ), p_orch.evidence
+
+        # Infrastructure function flags.py:is_enabled never promoted as orchestrator
+        assert all(ev.file_path != "flags.py" for r in rep.risks for ev in r.evidence)
+
+        # Mutually exclusive pair has no shared_orchestrator
+        p_excl = _find_pair(rep, "EXCL_A", "EXCL_B")
+        assert p_excl is not None
+        assert not any(
+            (ev.details or {}).get("relationship") == "shared_orchestrator"
+            for ev in p_excl.evidence
+        ), p_excl.evidence
+
+        # Multi-flag 3-flag guard preserved
+        p_multi = _find_pair(rep, "M1", "M2")
+        assert p_multi is not None
+        assert p_multi.multi_flag_context and p_multi.multi_flag_context.get("requires_third_flag") is True
+
+        # Celery async edge remains distinct from sync orchestrator traversal
+        p_cel = _find_pair(rep, "CELERY_A", "CELERY_B")
+        assert p_cel is not None and p_cel.risk_level == "LOW"
+        assert any((ev.details or {}).get("async_dispatch") is True for ev in p_cel.evidence), p_cel.evidence
+
+        # Full report parity with and without dependency_context
+        rep_standalone = report_to_dict(detect_risks(src))
+        rep_reused = report_to_dict(rep)
+        rep_reused["generated_at"] = rep_standalone["generated_at"]
+        assert rep_reused == rep_standalone
+
+    # Verify sample_app parity with explicit DependencyContext
+    sa_standalone = report_to_dict(detect_risks(SAMPLE_APP, graph_path=GRAPH_JSON))
+    sa_parsed = parse_project(SAMPLE_APP)
+    sa_bundle = discover_flags_with_bundle(SAMPLE_APP, parsed_project=sa_parsed)
+    sa_ctx = build_dependency_context(SAMPLE_APP, parsed_project=sa_parsed)
+    sa_graph = build_graph(
+        SAMPLE_APP,
+        parsed_project=sa_parsed,
+        discovery_bundle=sa_bundle,
+        dependency_context=sa_ctx,
+    )
+    sa_reused = report_to_dict(
+        detect_risks(
+            SAMPLE_APP,
+            graph_path=GRAPH_JSON,
+            parsed_project=sa_parsed,
+            discovery_bundle=sa_bundle,
+            precomputed_graph=sa_graph,
+            dependency_context=sa_ctx,
+        )
+    )
+    sa_reused["generated_at"] = sa_standalone["generated_at"]
+    assert sa_reused == sa_standalone
+
+    print("Orchestrator optimization and parity regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
@@ -2455,6 +2824,8 @@ def main():
     ret_prop_ok = check_single_hop_orm_return_propagation()
     multi_hop_ret_ok = check_bounded_multi_hop_return_propagation()
     rev_rel_ok = check_django_reverse_relation_risks()
+    mgr_mro_ok = check_django_manager_and_inheritance_precision()
+    orch_opt_ok = check_orchestrator_optimization_and_parity()
     if (
         sample_ok
         and synthetic_ok
@@ -2472,6 +2843,8 @@ def main():
         and ret_prop_ok
         and multi_hop_ret_ok
         and rev_rel_ok
+        and mgr_mro_ok
+        and orch_opt_ok
     ):
         return 0
     return 1

@@ -30,6 +30,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.dependencies.analyzer import (  # noqa: E402
+    build_dependency_context,
     build_graph,
     collect_unsupported_constructs,
     save_graph,
@@ -181,8 +182,15 @@ def run_ci_analysis(
         usages, diagnostics = discover_flags_with_diagnostics(resolved_project)
         bundle = get_discovery_bundle(diagnostics)
         parsed_project = bundle.parsed_project if bundle is not None else None
+        dep_ctx = build_dependency_context(
+            resolved_project,
+            parsed_project=parsed_project,
+            skip_syntax_errors=True,
+        )
         unsupported_constructs = collect_unsupported_constructs(
-            resolved_project, parsed_project=parsed_project
+            resolved_project,
+            parsed_project=parsed_project,
+            dependency_context=dep_ctx,
         )
 
         graph = build_graph(
@@ -190,6 +198,7 @@ def run_ci_analysis(
             skip_syntax_errors=True,
             parsed_project=parsed_project,
             discovery_bundle=bundle,
+            dependency_context=dep_ctx,
         )
         graph_path = save_graph(graph, scratch_dir / "graph.json")
 
@@ -207,6 +216,7 @@ def run_ci_analysis(
             parsed_project=parsed_project,
             discovery_bundle=bundle,
             precomputed_graph=graph,
+            dependency_context=dep_ctx,
         )
         risks_path = save_risks(risk_report, scratch_dir / "risks.json")
         explanations_report = generate_explanations(

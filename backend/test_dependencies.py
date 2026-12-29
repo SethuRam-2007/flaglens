@@ -12,7 +12,15 @@ from pathlib import Path
 
 import networkx as nx
 
-from app.dependencies.analyzer import build_graph, format_report, save_graph
+from app.dependencies.analyzer import (
+    build_dependency_context,
+    build_graph,
+    collect_unsupported_constructs,
+    format_report,
+    graph_to_dict,
+    save_graph,
+)
+from app.discovery.scanner import discover_flags_with_bundle, parse_project
 
 SAMPLE_APP = Path(__file__).resolve().parents[1] / "sample_app"
 
@@ -770,6 +778,309 @@ def check_django_reverse_relation_detection():
     return True
 
 
+def check_django_custom_managers_and_mro_inheritance():
+    """Verify custom Django ORM managers, C3 MRO method resolution, overrides, and dynamic/unresolved safety."""
+    from app.dependencies.analyzer import collect_unsupported_constructs, graph_to_dict
+
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "managers_mod.py").write_text(
+            "from django.db import models\n\n"
+            "def get_dynamic_manager():\n"
+            "    return object()\n\n"
+            "class BaseManager(models.Manager):\n"
+            "    def active(self):\n"
+            "        return self.filter(active=True)\n\n"
+            "    def purge_stale(self):\n"
+            "        return self.filter(stale=True).delete()\n\n"
+            "    def overridden_action(self):\n"
+            "        return self.filter(old=True).delete()\n\n"
+            "class OrderManager(BaseManager):\n"
+            "    def overridden_action(self):\n"
+            "        return self.filter(fresh=True)\n",
+            encoding="utf-8",
+        )
+        (src / "models_base.py").write_text(
+            "from django.db import models\n"
+            "from managers_mod import OrderManager\n\n"
+            "class Account(models.Model):\n"
+            "    pass\n\n"
+            "class AbstractAudited(models.Model):\n"
+            "    account = models.ForeignKey(Account, on_delete=models.CASCADE, related_name='orders')\n"
+            "    objects = OrderManager()\n\n"
+            "    class Meta:\n"
+            "        abstract = True\n",
+            encoding="utf-8",
+        )
+        (src / "models.py").write_text(
+            "from django.db import models\n"
+            "from external_unknown_pkg import ExternalMixin\n"
+            "from managers_mod import get_dynamic_manager\n"
+            "from models_base import Account, AbstractAudited\n\n"
+            "class Order(AbstractAudited):\n"
+            "    pass\n\n"
+            "class DynModel(models.Model):\n"
+            "    objects = get_dynamic_manager()\n\n"
+            "class BaseOp:\n"
+            "    def step(self):\n"
+            "        return 'base'\n\n"
+            "    def only_base(self):\n"
+            "        return 'only_base'\n\n"
+            "class LeftMixin(BaseOp):\n"
+            "    def step(self):\n"
+            "        return 'left'\n\n"
+            "class RightMixin(BaseOp):\n"
+            "    def step(self):\n"
+            "        return 'right'\n\n"
+            "    def only_right(self):\n"
+            "        return 'only_right'\n\n"
+            "class Diamond(LeftMixin, RightMixin):\n"
+            "    def run_all(self):\n"
+            "        return self.step(), self.only_right(), self.only_base()\n\n"
+            "class OverrideChild(BaseOp):\n"
+            "    def step(self):\n"
+            "        return 'child'\n\n"
+            "    def exec_step(self):\n"
+            "        return self.step()\n\n"
+            "class BrokenInherited(ExternalMixin, BaseOp):\n"
+            "    def call_unknown_base(self):\n"
+            "        return self.only_base()\n",
+            encoding="utf-8",
+        )
+        (src / "services.py").write_text(
+            "from models import Order, DynModel, Diamond, OverrideChild\n"
+            "from models_base import Account\n\n"
+            "def _fetch_active():\n"
+            "    return Order.objects.active()\n\n"
+            "def wrap_active():\n"
+            "    return _fetch_active()\n\n"
+            "def use_custom_manager():\n"
+            "    Order.objects.purge_stale()\n"
+            "    qs = wrap_active()\n"
+            "    qs.delete()\n"
+            "    Order.objects.overridden_action()\n\n"
+            "def use_reverse_rel(acc: Account):\n"
+            "    acc.orders.filter(archived=True).delete()\n\n"
+            "def use_dynamic_manager():\n"
+            "    DynModel.objects.purge_custom()\n\n"
+            "def use_diamond_and_override():\n"
+            "    d = Diamond()\n"
+            "    d.run_all()\n"
+            "    c = OverrideChild()\n"
+            "    c.exec_step()\n",
+            encoding="utf-8",
+        )
+
+        graph = build_graph(src)
+        data = graph_to_dict(graph)
+        call_edges = {(e["source"], e["target"]) for e in data["edges"] if e["relation"] == "calls"}
+
+        # Custom manager call resolution + MRO inheritance + override precedence
+        assert (
+            "function:services.py:use_custom_manager",
+            "function:managers_mod.py:BaseManager.purge_stale",
+        ) in call_edges
+        assert (
+            "function:services.py:_fetch_active",
+            "function:managers_mod.py:BaseManager.active",
+        ) in call_edges
+        assert (
+            "function:services.py:use_custom_manager",
+            "function:managers_mod.py:OrderManager.overridden_action",
+        ) in call_edges
+        assert (
+            "function:services.py:use_custom_manager",
+            "function:managers_mod.py:BaseManager.overridden_action",
+        ) not in call_edges
+
+        # Multiple inheritance C3 MRO + single inheritance override precedence
+        assert (
+            "function:models.py:Diamond.run_all",
+            "function:models.py:LeftMixin.step",
+        ) in call_edges
+        assert (
+            "function:models.py:Diamond.run_all",
+            "function:models.py:RightMixin.step",
+        ) not in call_edges
+        assert (
+            "function:models.py:Diamond.run_all",
+            "function:models.py:RightMixin.only_right",
+        ) in call_edges
+        assert (
+            "function:models.py:Diamond.run_all",
+            "function:models.py:BaseOp.only_base",
+        ) in call_edges
+        assert (
+            "function:models.py:OverrideChild.exec_step",
+            "function:models.py:OverrideChild.step",
+        ) in call_edges
+        assert (
+            "function:models.py:OverrideChild.exec_step",
+            "function:models.py:BaseOp.step",
+        ) not in call_edges
+
+        # Unresolved external base must NOT resolve BaseOp via MRO
+        assert (
+            "function:models.py:BrokenInherited.call_unknown_base",
+            "function:models.py:BaseOp.only_base",
+        ) not in call_edges
+
+        # Custom manager + inherited cross-module reverse relation attach orm:Order
+        order_fns = _shared_functions(graph, "orm:Order")
+        assert order_fns is not None
+        assert ("services.py", "use_custom_manager") in order_fns
+        assert ("services.py", "use_reverse_rel") in order_fns
+        assert ("services.py", "_fetch_active") in order_fns
+
+        unsupported = collect_unsupported_constructs(src)
+        assert any("dynamic manager" in msg and "purge_custom" in msg for msg in unsupported), unsupported
+        assert any("BrokenInherited" in msg for msg in unsupported), unsupported
+        assert not any("Diamond" in msg or "OverrideChild" in msg for msg in unsupported), unsupported
+
+    print("Django custom managers and C3 MRO inheritance regressions: PASSED.")
+    return True
+
+
+def check_dependency_context_reuse_and_isolation():
+    from unittest.mock import patch
+    import app.dependencies.analyzer as an_mod
+    import app.risk.detector as det_mod
+    from app.projects.manager import ProjectManager
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        src_a = root / "proj_a"
+        src_b = root / "proj_b"
+        src_a.mkdir()
+        src_b.mkdir()
+        (src_a / "app.py").write_text(
+            "def is_enabled(flag):\n"
+            "    return True\n\n"
+            "def step_a():\n"
+            "    if is_enabled('A1'):\n"
+            "        return 1\n"
+            "    return 0\n\n"
+            "def step_b():\n"
+            "    if is_enabled('A2'):\n"
+            "        return 2\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        (src_b / "other.py").write_text(
+            "def is_enabled(flag):\n"
+            "    return True\n\n"
+            "def run():\n"
+            "    if is_enabled('B1'):\n"
+            "        return 1\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+
+        # Baseline standalone outputs
+        expected_unsup = collect_unsupported_constructs(src_a)
+        expected_graph = graph_to_dict(build_graph(src_a))
+        expected_report = det_mod.report_to_dict(det_mod.detect_risks(src_a))
+
+        # 1. Explicit request-scoped DependencyContext reuse builds context once
+        parsed_a = parse_project(src_a)
+        bundle_a = discover_flags_with_bundle(src_a, parsed_project=parsed_a)
+        orig_build_ctx = an_mod._build_dependency_context
+        build_calls = []
+
+        def _counting_build_ctx(*args, **kwargs):
+            build_calls.append(1)
+            return orig_build_ctx(*args, **kwargs)
+
+        with (
+            patch.object(an_mod, "_build_dependency_context", side_effect=_counting_build_ctx),
+            patch.object(det_mod, "_build_dependency_context", side_effect=_counting_build_ctx),
+        ):
+            dep_ctx_a = build_dependency_context(src_a, parsed_project=parsed_a)
+            unsup_reused = collect_unsupported_constructs(
+                src_a, parsed_project=parsed_a, dependency_context=dep_ctx_a
+            )
+            graph_reused = build_graph(
+                src_a,
+                parsed_project=parsed_a,
+                discovery_bundle=bundle_a,
+                dependency_context=dep_ctx_a,
+            )
+            risk_reused = det_mod.detect_risks(
+                src_a,
+                parsed_project=parsed_a,
+                discovery_bundle=bundle_a,
+                precomputed_graph=graph_reused,
+                dependency_context=dep_ctx_a,
+            )
+
+        assert len(build_calls) == 1, f"Expected 1 dependency-context build, got {len(build_calls)}"
+        assert unsup_reused == expected_unsup
+        assert graph_to_dict(graph_reused) == expected_graph
+        reused_dict = det_mod.report_to_dict(risk_reused)
+        reused_dict["generated_at"] = expected_report["generated_at"]
+        expected_cmp = dict(expected_report)
+        assert reused_dict == expected_cmp
+
+        # 2. Standalone detect_risks builds context only once internally (reused across build_graph & _analyze_functions)
+        standalone_calls = []
+
+        def _counting_standalone(*args, **kwargs):
+            standalone_calls.append(1)
+            return orig_build_ctx(*args, **kwargs)
+
+        with (
+            patch.object(an_mod, "_build_dependency_context", side_effect=_counting_standalone),
+            patch.object(det_mod, "_build_dependency_context", side_effect=_counting_standalone),
+        ):
+            standalone_rep = det_mod.detect_risks(src_a)
+        assert len(standalone_calls) == 1, f"Expected 1 build in standalone detect_risks, got {len(standalone_calls)}"
+        assert standalone_rep.summary == expected_report["summary"]
+
+        # 3. ProjectManager.analyze_project reuses one DependencyContext across all stages
+        pm_root = root / "pm_root"
+        pm_root.mkdir()
+        (pm_root / "sample_app").mkdir()
+        (pm_root / "sample_app" / "main.py").write_text(
+            "def is_enabled(flag):\n"
+            "    return True\n\n"
+            "def entry():\n"
+            "    if is_enabled('F1') and is_enabled('F2'):\n"
+            "        return 1\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+        manager = ProjectManager(project_root=pm_root)
+        pm_calls = []
+
+        def _counting_pm(*args, **kwargs):
+            pm_calls.append(1)
+            return orig_build_ctx(*args, **kwargs)
+
+        with (
+            patch.object(an_mod, "_build_dependency_context", side_effect=_counting_pm),
+            patch.object(det_mod, "_build_dependency_context", side_effect=_counting_pm),
+        ):
+            res = manager.analyze_project()
+        assert len(pm_calls) == 1, f"Expected 1 build in analyze_project, got {len(pm_calls)}"
+        assert res["status"] == "analyzed"
+
+        # 4. Cross-project isolation rejects DependencyContext from another workspace root
+        for fn in (
+            lambda: collect_unsupported_constructs(src_b, dependency_context=dep_ctx_a),
+            lambda: build_graph(src_b, dependency_context=dep_ctx_a),
+            lambda: det_mod.detect_risks(src_b, dependency_context=dep_ctx_a),
+        ):
+            try:
+                fn()
+            except ValueError as exc:
+                assert "DependencyContext" in str(exc), exc
+            else:
+                raise AssertionError("Expected cross-project DependencyContext rejection")
+
+    print("Dependency-context reuse and isolation regressions: PASSED.")
+    return True
+
+
 def main():
     if (
         check_sample_app()
@@ -779,6 +1090,8 @@ def main():
         and check_single_hop_orm_return_propagation()
         and check_bounded_multi_hop_return_propagation()
         and check_django_reverse_relation_detection()
+        and check_django_custom_managers_and_mro_inheritance()
+        and check_dependency_context_reuse_and_isolation()
     ):
         return 0
     return 1
