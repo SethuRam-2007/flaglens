@@ -61,6 +61,56 @@ SCHEMA_VERSION = "1.0"
 
 _INFRASTRUCTURE_FILES = {"flags.py"}
 _INFRASTRUCTURE_FUNCTIONS = {"is_enabled", "enable", "reset"}
+_PURE_BUILTIN_CALLS = frozenset(
+    {
+        "str",
+        "int",
+        "float",
+        "bool",
+        "len",
+        "abs",
+        "min",
+        "max",
+        "sum",
+        "round",
+        "repr",
+        "ord",
+        "chr",
+        "tuple",
+        "frozenset",
+    }
+)
+_PURE_STR_METHODS = frozenset(
+    {
+        "strip",
+        "lstrip",
+        "rstrip",
+        "lower",
+        "upper",
+        "title",
+        "replace",
+        "split",
+        "join",
+        "format",
+        "startswith",
+        "endswith",
+    }
+)
+
+
+def _is_known_str_expr(expr: ast.expr, shadowed: set[str]) -> bool:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return True
+    if isinstance(expr, ast.JoinedStr):
+        return True
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "str"
+        and "str" not in shadowed
+    ):
+        return True
+    return False
 
 
 BranchContext = tuple[tuple[str, bool], ...]
@@ -159,6 +209,8 @@ class _FunctionFacts:
     kwonly_names: tuple[str, ...] = ()
     returned_dict_containers: tuple[tuple[str, str], ...] = ()
     flag_branch_clauses: tuple[BranchContext, ...] = ()
+    is_pure_candidate: bool = False
+    pure_callee_deps: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.call_events is None:
@@ -270,9 +322,17 @@ def detect_risks(
         if has_async_edges
         else graph
     )
+    pure_helper_fns = _resolve_pure_helper_functions(
+        function_facts, graph, flag_direct_fns
+    )
     async_dispatch_map = (
         _compute_async_dispatch_map(
-            graph, flag_order, flag_direct_fns, flag_reachable_fns, function_facts
+            graph,
+            flag_order,
+            flag_direct_fns,
+            flag_reachable_fns,
+            function_facts,
+            pure_helper_fns=pure_helper_fns,
         )
         if has_async_edges
         else {}
@@ -313,6 +373,7 @@ def detect_risks(
             neg_guard_flag_map=neg_guard_flag_map,
             caller_guard_contexts=caller_guard_contexts,
             dict_container_resolver=dict_container_resolver,
+            pure_helper_fns=pure_helper_fns,
         )
         interactions.append(interaction)
 
@@ -665,6 +726,7 @@ def _compute_async_dispatch_map(
     direct: dict[str, set[str]],
     reachable: dict[str, set[str]],
     function_facts: dict[str, _FunctionFacts],
+    pure_helper_fns: frozenset[str] = frozenset(),
 ) -> dict[tuple[str, str], _AsyncDispatchInfo]:
     """Identify pairs genuinely linked across Celery `.delay()` / `.apply_async()` edges.
 
@@ -819,7 +881,7 @@ def _compute_async_dispatch_map(
     for flag_a, flag_b in combinations(flag_order, 2):
         reach_a = reachable.get(flag_a, set())
         reach_b = reachable.get(flag_b, set())
-        if reach_a & reach_b:
+        if (reach_a & reach_b) - pure_helper_fns:
             continue
 
         link_ab = async_flag_links[flag_a].get(flag_b)
@@ -1295,6 +1357,8 @@ class _FunctionBodyAnalyzer:
         self._local_read_uses: dict[str, list[tuple[int, BranchContext, BranchContext, bool]]] = {}
         self._processed_elif_ids: set[int] = set()
         self.flag_branch_clauses: list[BranchContext] = []
+        self._is_pure_candidate: bool = False
+        self._pure_callee_deps: tuple[str, ...] = ()
         self._event_seq: int = 0
         self._active_clauses: tuple[BranchContext, ...] = ((),)
         self._active_logic: str = ""
@@ -1377,6 +1441,9 @@ class _FunctionBodyAnalyzer:
                 ):
                     self.local_orm_instances[arg.arg] = orm_sym
         self.analyze_statements(fn_node.body)
+        self._is_pure_candidate, self._pure_callee_deps = self._compute_pure_candidate(
+            fn_node
+        )
 
     def analyze_statements(self, statements: list[ast.stmt]) -> None:
         """Walk a top-level or callable statement block and finalize local-read tracking."""
@@ -1406,7 +1473,123 @@ class _FunctionBodyAnalyzer:
             kwonly_names=self._kwonly_names,
             returned_dict_containers=tuple(dict.fromkeys(self.returned_dict_containers)),
             flag_branch_clauses=tuple(dict.fromkeys(self.flag_branch_clauses)),
+            is_pure_candidate=self._is_pure_candidate,
+            pure_callee_deps=self._pure_callee_deps,
         )
+
+    def _compute_pure_candidate(
+        self, fn_node: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> tuple[bool, tuple[str, ...]]:
+        if isinstance(fn_node, ast.AsyncFunctionDef) or fn_node.decorator_list:
+            return False, ()
+        if (
+            self.symbol_events
+            or self.exception_events
+            or self.precedence_events
+            or self.uncertain_orm_events
+            or self.async_call_events
+            or self.flag_branch_clauses
+        ):
+            return False, ()
+        has_value_return = any(
+            isinstance(node, ast.Return) and node.value is not None
+            for node in ast.walk(fn_node)
+        )
+        if not has_value_return:
+            return False, ()
+
+        disallowed_nodes: tuple[type[ast.AST], ...] = (
+            ast.Global,
+            ast.Nonlocal,
+            ast.Delete,
+            ast.Raise,
+            ast.Assert,
+            ast.With,
+            ast.AsyncWith,
+            ast.For,
+            ast.AsyncFor,
+            ast.While,
+            ast.Yield,
+            ast.YieldFrom,
+            ast.Await,
+            ast.Import,
+            ast.ImportFrom,
+            ast.Try,
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.ClassDef,
+            ast.Lambda,
+            ast.AugAssign,
+            ast.NamedExpr,
+            ast.Subscript,
+            ast.Dict,
+            ast.List,
+            ast.Set,
+            ast.ListComp,
+            ast.SetComp,
+            ast.DictComp,
+            ast.GeneratorExp,
+        )
+        try_star = getattr(ast, "TryStar", None)
+        if try_star is not None:
+            disallowed_nodes = (*disallowed_nodes, try_star)
+
+        allowed_attr_ids: set[int] = set()
+        callee_deps: list[str] = []
+
+        for node in ast.walk(fn_node):
+            if node is fn_node:
+                continue
+            if isinstance(node, disallowed_nodes):
+                return False, ()
+            if isinstance(node, ast.Assign):
+                if not all(
+                    isinstance(t, ast.Name) and t.id not in self.module_names
+                    for t in node.targets
+                ):
+                    return False, ()
+            elif isinstance(node, ast.AnnAssign):
+                if (
+                    not isinstance(node.target, ast.Name)
+                    or node.target.id in self.module_names
+                ):
+                    return False, ()
+            elif isinstance(node, ast.Call):
+                if any(isinstance(a, ast.Starred) for a in node.args) or any(
+                    kw.arg is None for kw in node.keywords
+                ):
+                    return False, ()
+                callee_id = self._resolve_call_target(node.func)
+                if callee_id:
+                    if callee_id in self.async_target_ids:
+                        return False, ()
+                    if isinstance(node.func, ast.Attribute):
+                        allowed_attr_ids.add(id(node.func))
+                    callee_deps.append(callee_id)
+                elif (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in _PURE_BUILTIN_CALLS
+                    and node.func.id not in self._shadowed_names
+                    and node.func.id not in self.module_names
+                    and node.func.id not in self.function_aliases
+                    and node.func.id not in self.class_aliases
+                ):
+                    continue
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in _PURE_STR_METHODS
+                    and _is_known_str_expr(node.func.value, self._shadowed_names)
+                ):
+                    allowed_attr_ids.add(id(node.func))
+                else:
+                    return False, ()
+
+        for node in ast.walk(fn_node):
+            if node is not fn_node and isinstance(node, ast.Attribute):
+                if id(node) not in allowed_attr_ids:
+                    return False, ()
+
+        return True, tuple(dict.fromkeys(callee_deps))
 
     def _walk_block(
         self,
@@ -4019,6 +4202,47 @@ def _compatible_clauses_for_pair(
     return pairwise_only, requires_extra
 
 
+def _resolve_pure_helper_functions(
+    function_facts: dict[str, _FunctionFacts],
+    graph: nx.DiGraph,
+    flag_direct_fns: dict[str, set[str]],
+) -> set[str]:
+    """Identify project functions that are statically demonstrable as pure side-effect-free helpers."""
+    all_direct = {fn_id for fns in flag_direct_fns.values() for fn_id in fns}
+    candidates: dict[str, tuple[str, ...]] = {}
+    for fn_id, facts in function_facts.items():
+        if not facts.is_pure_candidate:
+            continue
+        if fn_id in all_direct or _is_infrastructure_function(graph, fn_id):
+            continue
+        if any(
+            attrs.get("relation") in {"writes", "reads", "raises", "dispatches_async"}
+            for _u, _v, attrs in graph.out_edges(fn_id, data=True)
+        ):
+            continue
+        call_targets = [
+            v
+            for _u, v, attrs in graph.out_edges(fn_id, data=True)
+            if attrs.get("relation") == "calls"
+        ]
+        if any(v not in function_facts for v in call_targets):
+            continue
+        deps = tuple(dict.fromkeys([*facts.pure_callee_deps, *call_targets]))
+        candidates[fn_id] = deps
+
+    pure: set[str] = {fn_id for fn_id, deps in candidates.items() if not deps}
+    changed = True
+    while changed:
+        changed = False
+        for fn_id, deps in candidates.items():
+            if fn_id in pure:
+                continue
+            if all(dep in pure for dep in deps):
+                pure.add(fn_id)
+                changed = True
+    return pure
+
+
 def _evaluate_pair(
     flag_a: str,
     flag_b: str,
@@ -4035,13 +4259,16 @@ def _evaluate_pair(
     neg_guard_flag_map: dict[str, tuple[str, bool]] | None = None,
     caller_guard_contexts: dict[tuple[str, str], list[tuple[BranchContext, str | None, bool]]] | None = None,
     dict_container_resolver: Any = None,
+    pure_helper_fns: set[str] | None = None,
 ) -> RiskInteraction:
     pair_flags = [flag_a, flag_b]
     pair_id = "+".join(sorted(pair_flags))
+    pure_set = pure_helper_fns or set()
 
     reach_a = flag_reachable_fns.get(flag_a, set())
     reach_b = flag_reachable_fns.get(flag_b, set())
     direct_overlap = sorted(reach_a & reach_b)
+    meaningful_overlap = [fn_id for fn_id in direct_overlap if fn_id not in pure_set]
     common_orchestrators = _find_common_orchestrators(
         graph,
         flag_a,
@@ -4057,10 +4284,10 @@ def _evaluate_pair(
 
     # 1. Shared Functions & Pipeline Coupling (max 20)
     s_func = 0
-    if direct_overlap:
-        resolved_overlap = [fn_id for fn_id in direct_overlap if fn_id in function_facts]
+    if meaningful_overlap:
+        resolved_overlap = [fn_id for fn_id in meaningful_overlap if fn_id in function_facts]
         if unresolved_scopes is not None:
-            unresolved_scopes.update(fn_id for fn_id in direct_overlap if fn_id not in function_facts)
+            unresolved_scopes.update(fn_id for fn_id in meaningful_overlap if fn_id not in function_facts)
         if resolved_overlap:
             fn_pts = min(15, 10 + 5 * (len(resolved_overlap) - 1))
             s_func += fn_pts
@@ -4122,7 +4349,7 @@ def _evaluate_pair(
             )
 
     # Asynchronous Celery dispatch boundary (no guaranteed order, no in-process shared-state/exception coupling)
-    if not direct_overlap and not common_orchestrators and async_dispatch_info is not None:
+    if not meaningful_overlap and not common_orchestrators and async_dispatch_info is not None:
         s_func = 10
         evidence.append(
             RiskEvidence(
@@ -4527,8 +4754,8 @@ def _evaluate_pair(
     risk_level = _classify_risk_level(risk_score)
     should_generate = risk_level in {"MEDIUM", "HIGH"}
 
-    affected_fn_ids = set(direct_overlap)
-    if primary_orchestrator and (s_state > 0 or s_exc > 0 or direct_overlap):
+    affected_fn_ids = set(meaningful_overlap)
+    if primary_orchestrator and (s_state > 0 or s_exc > 0 or meaningful_overlap):
         affected_fn_ids.add(primary_orchestrator)
     if s_state > 0 or s_exc > 0:
         affected_fn_ids.update(reach_a)

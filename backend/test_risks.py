@@ -1606,10 +1606,14 @@ def check_dict_container_identity_and_provenance():
         (root / "helpers.py").write_text(
             "from models import Account\n"
             "\n"
+            "BOT_LOG = []\n"
+            "\n"
             "def shared_bot():\n"
+            "    BOT_LOG.append('bot')\n"
             "    return 'bot'\n"
             "\n"
             "def publish_account_deletion(account: Account):\n"
+            "    BOT_LOG.append(account)\n"
             "    return account\n"
             "\n"
             "def delete_account_pipeline(account: Account):\n"
@@ -1851,6 +1855,7 @@ def check_mutually_exclusive_branch_precision():
             "    return 'b'\n"
             "\n"
             "def sumo_bot():\n"
+            "    SHARED_STATE.get('rate')\n"
             "    return 'bot'\n"
             "\n"
             "def flag_q(question, by_user=None):\n"
@@ -2063,6 +2068,223 @@ def check_mutually_exclusive_branch_precision():
     return True
 
 
+def check_pure_utility_dependency_precision():
+    """Verify demonstrably pure utilities do not inflate SHARED_FUNCTION while preserving real interactions."""
+    from app.dependencies.analyzer import build_graph
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "utils_mod.py").write_text(
+            "def normalize_label(value):\n"
+            "    return str(value).strip()\n"
+            "\n"
+            "def wrap_pure(value):\n"
+            "    return normalize_label(value)\n",
+            encoding="utf-8",
+        )
+        (root / "helpers.py").write_text(
+            "MUTABLE_LOG = []\n"
+            "\n"
+            "def format_response(data):\n"
+            "    return str(data)\n"
+            "\n"
+            "def mutable_helper(ctx, item):\n"
+            "    MUTABLE_LOG.append(item)\n"
+            "    ctx['item'] = item\n"
+            "\n"
+            "def guard_or_fail(val):\n"
+            "    if not val:\n"
+            "        raise ValueError('empty value')\n"
+            "    return val\n"
+            "\n"
+            "def dynamic_dispatch(cb, val):\n"
+            "    return cb(val)\n"
+            "\n"
+            "def write_cfg(cfg):\n"
+            "    cfg['token'] = None\n"
+            "\n"
+            "def read_cfg(cfg):\n"
+            "    if not cfg['token']:\n"
+            "        raise RuntimeError('token missing')\n",
+            encoding="utf-8",
+        )
+        (root / "tasks.py").write_text(
+            "from celery import shared_task\n"
+            "from utils_mod import normalize_label, wrap_pure\n"
+            "import utils_mod as um\n"
+            "from helpers import (\n"
+            "    format_response,\n"
+            "    mutable_helper,\n"
+            "    guard_or_fail,\n"
+            "    dynamic_dispatch,\n"
+            "    write_cfg,\n"
+            "    read_cfg,\n"
+            ")\n"
+            "\n"
+            "# 1. Shared pure helper only\n"
+            "def process_payment():\n"
+            "    if is_enabled('PURE_PAY'):\n"
+            "        return format_response('payment')\n"
+            "    return ''\n"
+            "\n"
+            "def process_search():\n"
+            "    if is_enabled('PURE_SEARCH'):\n"
+            "        return format_response('search')\n"
+            "    return ''\n"
+            "\n"
+            "# 2. Shared mutable helper\n"
+            "def mut_a(ctx):\n"
+            "    if is_enabled('MUT_A'):\n"
+            "        mutable_helper(ctx, 'a')\n"
+            "\n"
+            "def mut_b(ctx):\n"
+            "    if is_enabled('MUT_B'):\n"
+            "        mutable_helper(ctx, 'b')\n"
+            "\n"
+            "# 3. Shared helper with exceptions\n"
+            "def exc_a():\n"
+            "    if is_enabled('EXC_A'):\n"
+            "        return guard_or_fail('ok')\n"
+            "    return ''\n"
+            "\n"
+            "def exc_b():\n"
+            "    if is_enabled('EXC_B'):\n"
+            "        return guard_or_fail('')\n"
+            "    return ''\n"
+            "\n"
+            "# 4. Cross-module pure helper (direct + transitive)\n"
+            "def cm_a():\n"
+            "    if is_enabled('CM_PURE_A'):\n"
+            "        return normalize_label('alpha')\n"
+            "    return ''\n"
+            "\n"
+            "def cm_b():\n"
+            "    if is_enabled('CM_PURE_B'):\n"
+            "        return wrap_pure('beta') + um.normalize_label('gamma')\n"
+            "    return ''\n"
+            "\n"
+            "# 5. Unknown/dynamic helper\n"
+            "def dyn_a(cb):\n"
+            "    if is_enabled('DYN_A'):\n"
+            "        return dynamic_dispatch(cb, 1)\n"
+            "\n"
+            "def dyn_b(cb):\n"
+            "    if is_enabled('DYN_B'):\n"
+            "        return dynamic_dispatch(cb, 2)\n"
+            "\n"
+            "# 6. Caller-guarded state mutation alongside pure helper\n"
+            "def cg_pipeline():\n"
+            "    cfg = {'token': 'ok'}\n"
+            "    if is_enabled('CG_WRITE'):\n"
+            "        format_response('w')\n"
+            "        write_cfg(cfg)\n"
+            "    if is_enabled('CG_READ'):\n"
+            "        format_response('r')\n"
+            "        read_cfg(cfg)\n"
+            "\n"
+            "# Meaningful shared orchestrator wrapping pure helpers' callers\n"
+            "def pay_search_orchestrator():\n"
+            "    process_payment()\n"
+            "    process_search()\n"
+            "\n"
+            "# 7. Celery async dispatch alongside pure helper\n"
+            "@shared_task\n"
+            "def celery_worker_task():\n"
+            "    if is_enabled('CEL_WORKER'):\n"
+            "        return format_response('worker')\n"
+            "\n"
+            "def celery_trigger():\n"
+            "    if is_enabled('CEL_TRIGGER'):\n"
+            "        format_response('trigger')\n"
+            "        celery_worker_task.delay()\n",
+            encoding="utf-8",
+        )
+
+        graph = build_graph(root)
+        # Preserve graph call edges to pure helper
+        assert graph.has_edge("function:tasks.py:process_payment", "function:helpers.py:format_response")
+        assert graph.has_edge("function:tasks.py:process_search", "function:helpers.py:format_response")
+        assert graph.has_edge("function:tasks.py:cm_a", "function:utils_mod.py:normalize_label")
+
+        report = detect_risks(root, precomputed_graph=graph)
+
+        # 1. Pure-only overlap: orchestrator above keeps +10, format_response itself gives 0;
+        # wait: verify directly via separate root without orchestrator AND here check format_response absent!
+        p_pure = _find_pair(report, "PURE_PAY", "PURE_SEARCH")
+        assert p_pure is not None and p_pure.risk_level == "LOW", p_pure
+        assert not any(
+            ev.function_name == "format_response" and ev.signal_type == "SHARED_FUNCTION"
+            for ev in p_pure.evidence
+        ), p_pure.evidence
+        assert "format_response" not in p_pure.affected_functions, p_pure.affected_functions
+        # Meaningful shared orchestrator preserved!
+        assert any(
+            ev.function_name == "pay_search_orchestrator"
+            and (ev.details or {}).get("relationship") == "shared_orchestrator"
+            for ev in p_pure.evidence
+        ), p_pure.evidence
+
+        # 2. Shared mutable helper preserved
+        p_mut = _find_pair(report, "MUT_A", "MUT_B")
+        assert p_mut is not None and p_mut.score_breakdown["shared_function"] >= 10, p_mut
+        assert any(ev.function_name == "mutable_helper" for ev in p_mut.evidence), p_mut.evidence
+
+        # 3. Shared helper with exceptions preserved (disqualified by raise, not treated as pure)
+        p_exc = _find_pair(report, "EXC_A", "EXC_B")
+        assert p_exc is not None and p_exc.score_breakdown["shared_function"] >= 10, p_exc
+        assert any(ev.function_name == "guard_or_fail" for ev in p_exc.evidence), p_exc.evidence
+
+        # 4. Cross-module pure helper yields 0 risk score & no SHARED_FUNCTION evidence
+        p_cm = _find_pair(report, "CM_PURE_A", "CM_PURE_B")
+        assert p_cm is not None and p_cm.risk_score == 0 and p_cm.evidence == [], p_cm
+
+        # 5. Unknown/dynamic helper preserved
+        p_dyn = _find_pair(report, "DYN_A", "DYN_B")
+        assert p_dyn is not None and p_dyn.score_breakdown["shared_function"] >= 10, p_dyn
+        assert any(ev.function_name == "dynamic_dispatch" for ev in p_dyn.evidence), p_dyn.evidence
+
+        # 6. Caller-guarded state mutation preserved (HIGH/MEDIUM), format_response excluded
+        p_cg = _find_pair(report, "CG_WRITE", "CG_READ")
+        assert p_cg is not None and p_cg.risk_level in {"MEDIUM", "HIGH"}, p_cg
+        assert "token" in p_cg.shared_symbols, p_cg
+
+        # 7. Celery async dispatch still detected even when both touch format_response
+        p_cel = _find_pair(report, "CEL_TRIGGER", "CEL_WORKER")
+        assert p_cel is not None and p_cel.risk_level == "LOW", p_cel
+        assert any(
+            ev.signal_type == "SHARED_FUNCTION"
+            and (ev.details or {}).get("relationship") == "async_task_dispatch"
+            and (ev.details or {}).get("async_dispatch") is True
+            for ev in p_cel.evidence
+        ), p_cel.evidence
+
+    # Minimal standalone 2-flag snippet with zero orchestrators scores 0
+    with tempfile.TemporaryDirectory() as td:
+        sroot = Path(td)
+        (sroot / "app.py").write_text(
+            "def format_response(data):\n"
+            "    return str(data)\n"
+            "\n"
+            "def process_payment():\n"
+            "    if is_enabled('NEW_PAYMENT'):\n"
+            "        format_response('payment')\n"
+            "\n"
+            "def process_search():\n"
+            "    if is_enabled('NEW_SEARCH'):\n"
+            "        format_response('search')\n",
+            encoding="utf-8",
+        )
+        sg = build_graph(sroot)
+        assert sg.has_edge("function:app.py:process_payment", "function:app.py:format_response")
+        assert sg.has_edge("function:app.py:process_search", "function:app.py:format_response")
+        srep = detect_risks(sroot, precomputed_graph=sg)
+        spair = _find_pair(srep, "NEW_PAYMENT", "NEW_SEARCH")
+        assert spair is not None and spair.risk_score == 0 and spair.score_breakdown["shared_function"] == 0, spair
+
+    print("pure utility dependency precision regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
@@ -2073,6 +2295,7 @@ def main():
     dict_prov_ok = check_dict_container_identity_and_provenance()
     orm_false_attr_ok = check_orm_false_attribution_and_orchestrator_precision()
     mut_excl_ok = check_mutually_exclusive_branch_precision()
+    pure_util_ok = check_pure_utility_dependency_precision()
     multi_ok = check_multi_flag_guard_and_explainability()
     orm_ok = check_orm_and_cross_module_risks()
     precision_ok = check_orm_precision_and_hardening()
@@ -2088,6 +2311,7 @@ def main():
         and dict_prov_ok
         and orm_false_attr_ok
         and mut_excl_ok
+        and pure_util_ok
         and multi_ok
         and orm_ok
         and precision_ok
