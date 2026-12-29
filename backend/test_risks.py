@@ -1229,17 +1229,170 @@ def check_single_hop_orm_return_propagation():
         ), p_shadow.multi_flag_context
 
         p_two = _find_pair(rep, "INST_SAVE", "TWO_HOP")
-        assert p_two is not None
+        assert p_two is not None and "orm:Order" in p_two.shared_symbols, p_two
         assert not any(
-            (ev.details or {}).get("orm_operation") == "save" and ev.function_name == "neg_two_hop"
-            for ev in p_two.evidence
-        ), p_two
-        assert any(
             "'rec'" in m and "uncertain model identity" in m
             for m in ((p_two.multi_flag_context or {}).get("uncertain_conditions") or [])
         ), p_two.multi_flag_context
 
     print("single-hop ORM return propagation risk regressions: PASSED.")
+    return True
+
+
+def check_bounded_multi_hop_return_propagation():
+    """Verify bounded multi-hop ORM & dict return propagation, branch consumption, cycles, and unconsumed negatives."""
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.db import models\n"
+            "class Order(models.Model):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        (src / "mod_a.py").write_text(
+            "from models import Order\n\n"
+            "CFG_A = {'token': 'ok'}\n\n"
+            "def leaf_order():\n"
+            "    return Order.objects.get(id=1)\n\n"
+            "def pass_order(arg: Order):\n"
+            "    return arg\n\n"
+            "def set_cfg_token():\n"
+            "    if is_enabled('DICT_FLAG_A'):\n"
+            "        CFG_A['token'] = None\n\n"
+            "def leaf_cfg():\n"
+            "    return CFG_A\n\n"
+            "def recur_order(n):\n"
+            "    if n <= 0:\n"
+            "        return Order.objects.get(id=1)\n"
+            "    return recur_order(n - 1)\n\n"
+            "def cyc_a(cond):\n"
+            "    if cond:\n"
+            "        return Order.objects.get(id=1)\n"
+            "    return cyc_b(cond)\n\n"
+            "def cyc_b(cond):\n"
+            "    return cyc_a(cond)\n",
+            encoding="utf-8",
+        )
+        (src / "mod_b.py").write_text(
+            "import mod_a as ma\n\n"
+            "def hop2_order():\n"
+            "    res = ma.leaf_order()\n"
+            "    return res\n\n"
+            "def hop3_order():\n"
+            "    return hop2_order()\n\n"
+            "def hop4_order():\n"
+            "    return hop3_order()\n\n"
+            "def hop2_pass(arg):\n"
+            "    x = ma.pass_order(arg)\n"
+            "    return x\n\n"
+            "def hop3_pass(arg):\n"
+            "    return hop2_pass(arg)\n\n"
+            "def hop2_cfg():\n"
+            "    c = ma.leaf_cfg()\n"
+            "    return c\n\n"
+            "def hop3_cfg():\n"
+            "    return hop2_cfg()\n\n"
+            "def hop4_cfg():\n"
+            "    return hop3_cfg()\n",
+            encoding="utf-8",
+        )
+        (src / "views.py").write_text(
+            "from models import Order\n"
+            "import mod_a as ma\n"
+            "import mod_b as mb\n\n"
+            "def orm_flows(cb, arg):\n"
+            "    if is_enabled('H1_SAVE'):\n"
+            "        o1 = ma.leaf_order()\n"
+            "        o1.save()\n"
+            "    if is_enabled('H2_SAVE'):\n"
+            "        o2 = mb.hop2_order()\n"
+            "        o2.save()\n"
+            "    if is_enabled('H3_SAVE'):\n"
+            "        o3 = mb.hop3_order()\n"
+            "        o3.save()\n"
+            "    if is_enabled('H4_SAVE'):\n"
+            "        o4 = mb.hop4_order()\n"
+            "        o4.save()\n"
+            "    if is_enabled('REC_SAVE'):\n"
+            "        r = ma.recur_order(2)\n"
+            "        r.save()\n"
+            "    if is_enabled('CYC_SAVE'):\n"
+            "        c = ma.cyc_a(True)\n"
+            "        c.save()\n"
+            "    if is_enabled('DYN_SAVE'):\n"
+            "        d = cb()\n"
+            "        d.save()\n"
+            "    if is_enabled('ORM_PASS_UNUSED'):\n"
+            "        _unused_ord = mb.hop3_pass(arg)\n"
+            "        return\n\n"
+            "def dict_flag_consumer():\n"
+            "    cfg = mb.hop3_cfg()\n"
+            "    if is_enabled('DICT_FLAG_B'):\n"
+            "        if not cfg['token']:\n"
+            "            raise RuntimeError('Missing token')\n\n"
+            "def dict_unconsumed():\n"
+            "    if is_enabled('DICT_UNCONSUMED'):\n"
+            "        _unused = mb.hop3_cfg()\n"
+            "        return 1\n\n"
+            "def dict_over_limit():\n"
+            "    cfg4 = mb.hop4_cfg()\n"
+            "    if is_enabled('DICT_FLAG_H4'):\n"
+            "        if not cfg4['token']:\n"
+            "            raise RuntimeError('Missing token')\n",
+            encoding="utf-8",
+        )
+
+        rep = detect_risks(src)
+
+        # 1, 2, 3, 4: Cross-module 1-hop, 2-hop, and 3-hop ORM return propagation share orm:Order
+        for f1, f2 in (("H1_SAVE", "H2_SAVE"), ("H2_SAVE", "H3_SAVE"), ("H1_SAVE", "H3_SAVE")):
+            pair = _find_pair(rep, f1, f2)
+            assert pair is not None and "orm:Order" in pair.shared_symbols, (f1, f2, pair)
+            assert any((ev.details or {}).get("orm_operation") == "save" for ev in pair.evidence), pair
+            assert not any(
+                v in m
+                for m in ((pair.multi_flag_context or {}).get("uncertain_conditions") or [])
+                for v in ("'o1'", "'o2'", "'o3'")
+            ), pair.multi_flag_context
+
+        # Negative bounds: >3 hops (hop4), recursive, cyclic, and dynamic stay uncertain
+        for neg_flag, var in (
+            ("H4_SAVE", "'o4'"),
+            ("REC_SAVE", "'r'"),
+            ("CYC_SAVE", "'c'"),
+            ("DYN_SAVE", "'d'"),
+        ):
+            p_neg = _find_pair(rep, "H1_SAVE", neg_flag)
+            assert p_neg is not None, neg_flag
+            assert any(
+                var in m and "uncertain model identity" in m
+                for m in ((p_neg.multi_flag_context or {}).get("uncertain_conditions") or [])
+            ), (neg_flag, p_neg.multi_flag_context)
+            assert not any(
+                (ev.details or {}).get("access_pattern") == "ORM_WRITE_WRITE"
+                and (ev.details or {}).get("orm_operation") == "save"
+                and neg_flag in ev.summary
+                for ev in p_neg.evidence
+            ), p_neg.evidence
+
+        # 8 & 9: Local assignment of 3-hop returned dict consumed inside another feature-flag branch
+        p_dict = _find_pair(rep, "DICT_FLAG_A", "DICT_FLAG_B")
+        assert p_dict is not None and p_dict.risk_level in {"MEDIUM", "HIGH"}, p_dict
+        assert "token" in p_dict.shared_symbols, p_dict
+
+        # Negative: returned dict or ORM passthrough not consumed -> no shared_state on 'token' or 'orm:Order'
+        p_unused = _find_pair(rep, "DICT_FLAG_A", "DICT_UNCONSUMED")
+        assert p_unused is not None and "token" not in p_unused.shared_symbols, p_unused
+        assert p_unused.score_breakdown["shared_state"] == 0, p_unused
+
+        p_orm_unused = _find_pair(rep, "H1_SAVE", "ORM_PASS_UNUSED")
+        assert p_orm_unused is not None and "orm:Order" not in p_orm_unused.shared_symbols, p_orm_unused
+
+        # Negative bound: 4-hop dict wrapper exceeds max_depth=3 so 'token' origin does not resolve to CFG_A
+        p_h4_dict = _find_pair(rep, "DICT_FLAG_A", "DICT_FLAG_H4")
+        assert p_h4_dict is not None and "token" not in p_h4_dict.shared_symbols, p_h4_dict
+
+    print("bounded multi-hop return propagation risk regressions: PASSED.")
     return True
 
 
@@ -2300,6 +2453,7 @@ def main():
     orm_ok = check_orm_and_cross_module_risks()
     precision_ok = check_orm_precision_and_hardening()
     ret_prop_ok = check_single_hop_orm_return_propagation()
+    multi_hop_ret_ok = check_bounded_multi_hop_return_propagation()
     rev_rel_ok = check_django_reverse_relation_risks()
     if (
         sample_ok
@@ -2316,6 +2470,7 @@ def main():
         and orm_ok
         and precision_ok
         and ret_prop_ok
+        and multi_hop_ret_ok
         and rev_rel_ok
     ):
         return 0

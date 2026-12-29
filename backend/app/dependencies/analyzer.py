@@ -618,6 +618,9 @@ class OrmCallClassification:
     uncertainty_note: str | None = None
 
 
+MAX_ORM_RETURN_HOPS = 3
+
+
 @dataclass(frozen=True)
 class OrmReturnSlot:
     """Conservative static ORM return type for one direct return or fixed tuple slot."""
@@ -626,14 +629,18 @@ class OrmReturnSlot:
     kind: str  # "instance" | "queryset"
     class_ref: tuple[str, str] | None = None
     uncertainty_note: str | None = None
+    hop_depth: int = 1
+    provenance_chain: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class FunctionOrmReturnSummary:
-    """Request-scoped single-hop ORM return summary for a project function/method."""
+    """Request-scoped bounded multi-hop ORM return summary for a project function/method."""
 
     direct: OrmReturnSlot | None = None
     tuple_slots: dict[int, OrmReturnSlot] = field(default_factory=dict)
+    hop_depth: int = 1
+    provenance_chain: tuple[str, ...] = ()
 
 
 def _dotted_name(expr):
@@ -1539,19 +1546,25 @@ def classify_orm_call(
     local_querysets=None,
     local_active_user_models=None,
     local_drf_serializers=None,
+    local_instance_types=None,
     current_class_ref=None,
     receiver_name=None,
     shadowed=None,
     file_name="",
     fn_label="",
     in_flag_scope=False,
+    orm_return_summaries=None,
+    functions_by_file=None,
 ):
     """Conservatively classify Django ORM manager chains and model instance save/delete calls."""
     local_orm_instances = local_orm_instances or {}
     local_querysets = local_querysets or {}
     local_active_user_models = set(local_active_user_models or ())
     local_drf_serializers = set(local_drf_serializers or ())
+    local_instance_types = local_instance_types or {}
     shadowed_set = set(shadowed or ())
+    orm_return_summaries = orm_return_summaries or {}
+    functions_by_file = functions_by_file or {}
 
     # Walk chained call expressions (e.g., Model.objects.filter(...).exclude(...).delete()).
     chain_calls = []
@@ -1789,9 +1802,131 @@ def classify_orm_call(
                     uncertainty_note=qs_uncertainty,
                 )
 
-    # Case 3: Direct instance `instance.save()` / `instance.delete()` (single call, not chained `.objects`)
-    if len(chain_calls) == 1 and last_op in {"save", "delete"}:
+    # Case 2c: Chained QuerySet operations on a statically resolved returned QuerySet call (`get_qs().delete()`)
+    if orm_return_summaries and functions_by_file and last_op in _ORM_ALL_MANAGER_METHODS:
+        qs_ret_slot = None
+        qs_prefix_calls = []
+        qs_ops = []
+        prefix_call = None
+        if isinstance(cur, ast.Call):
+            prefix_call = cur
+            qs_prefix_calls = chain_calls[:-1]
+            qs_ops = chain_ops
+        elif len(chain_calls) >= 2 and isinstance(cur, ast.Name):
+            prefix_call = chain_calls[0]
+            qs_prefix_calls = chain_calls[1:-1]
+            qs_ops = chain_ops[1:]
+        if prefix_call is not None and qs_ops and not _is_get_user_model_call(
+            prefix_call, bindings, shadowed=shadowed_set
+        ):
+            callee_id = _resolve_project_callable(
+                prefix_call.func,
+                current_file=file_name,
+                bindings=bindings,
+                functions_by_file=functions_by_file,
+                classes_by_file=classes_by_file,
+                current_class=current_class_ref[1] if current_class_ref else None,
+                receiver_name=receiver_name,
+                local_instance_types=local_instance_types,
+                shadowed=shadowed_set,
+            )
+            ret_sum = orm_return_summaries.get(callee_id) if callee_id else None
+            if ret_sum is not None and ret_sum.direct is not None and ret_sum.direct.kind == "queryset":
+                qs_ret_slot = ret_sum.direct
+        if qs_ret_slot is not None:
+            orm_symbol = qs_ret_slot.orm_symbol
+            consumed_calls = frozenset(id(c) for c in qs_prefix_calls)
+            is_write = any(op in _ORM_WRITE_METHODS for op in qs_ops)
+            mode = "WRITE" if is_write else "READ"
+            op_name = (
+                last_op
+                if last_op in _ORM_WRITE_METHODS
+                else next((op for op in reversed(qs_ops) if op in _ORM_WRITE_METHODS), last_op)
+            )
+            ret_inst_sym = orm_symbol if last_op in _ORM_INSTANCE_METHODS else None
+            ret_inst_cls = qs_ret_slot.class_ref if last_op in _ORM_INSTANCE_METHODS else None
+            ret_tuple_sym = orm_symbol if last_op in _ORM_TUPLE_RETURN_WRITES else None
+            ret_qs_sym = (
+                orm_symbol if (not is_write and last_op in _ORM_QUERYSET_CHAIN_METHODS) else None
+            )
+            qs_uncertainty = qs_ret_slot.uncertainty_note
+            if (
+                qs_uncertainty is None
+                and orm_symbol == orm_index.active_user_model_symbol
+                and not orm_index.active_user_model_certain
+            ):
+                qs_uncertainty = (
+                    f"{file_name}:{fn_label}:{call_node.lineno}: ORM QuerySet .{last_op}() via "
+                    f"get_user_model() depends on runtime AUTH_USER_MODEL; concrete user model "
+                    f"identity cannot be established statically."
+                )
+            prefix_desc = _dotted_name(prefix_call.func) or "<call>"
+            return OrmCallClassification(
+                kind="resolved",
+                orm_symbol=orm_symbol,
+                mode=mode,
+                operation=op_name,
+                description=f"{prefix_desc}().{'.'.join(qs_ops)}()",
+                consumed_call_ids=consumed_calls,
+                returns_instance_symbol=ret_inst_sym,
+                returns_instance_class=ret_inst_cls,
+                returns_tuple_symbol=ret_tuple_sym,
+                returns_queryset_symbol=ret_qs_sym,
+                uncertainty_note=qs_uncertainty,
+            )
+
+    # Case 3: Direct instance `instance.save()` / `instance.delete()` (single call, or direct call receiver `fn().save()`)
+    if last_op in {"save", "delete"} and (
+        len(chain_calls) == 1
+        or (
+            orm_return_summaries
+            and functions_by_file
+            and isinstance(call_node.func, ast.Attribute)
+            and isinstance(call_node.func.value, ast.Call)
+        )
+    ):
         recv = call_node.func.value
+        # 3a-ret: Returned ORM instance from statically resolved project callable (`get_order().save()`)
+        if orm_return_summaries and functions_by_file and isinstance(recv, ast.Call):
+            if not _is_get_user_model_call(recv, bindings, shadowed=shadowed_set):
+                callee_id = _resolve_project_callable(
+                    recv.func,
+                    current_file=file_name,
+                    bindings=bindings,
+                    functions_by_file=functions_by_file,
+                    classes_by_file=classes_by_file,
+                    current_class=current_class_ref[1] if current_class_ref else None,
+                    receiver_name=receiver_name,
+                    local_instance_types=local_instance_types,
+                    shadowed=shadowed_set,
+                )
+                ret_sum = orm_return_summaries.get(callee_id) if callee_id else None
+                if (
+                    ret_sum is not None
+                    and ret_sum.direct is not None
+                    and ret_sum.direct.kind == "instance"
+                ):
+                    inst_slot = ret_sum.direct
+                    inst_uncertainty = inst_slot.uncertainty_note
+                    if (
+                        inst_uncertainty is None
+                        and inst_slot.orm_symbol == orm_index.active_user_model_symbol
+                        and not orm_index.active_user_model_certain
+                    ):
+                        inst_uncertainty = (
+                            f"{file_name}:{fn_label}:{call_node.lineno}: ORM .{last_op}() via "
+                            f"get_user_model() depends on runtime AUTH_USER_MODEL; concrete user model "
+                            f"identity cannot be established statically."
+                        )
+                    recv_desc = _dotted_name(recv.func) or "<call>"
+                    return OrmCallClassification(
+                        kind="resolved",
+                        orm_symbol=inst_slot.orm_symbol,
+                        mode="WRITE",
+                        operation=last_op,
+                        description=f"{recv_desc}().{last_op}()",
+                        uncertainty_note=inst_uncertainty,
+                    )
         # 3a. Known `self.save()` / `self.delete()` inside a Django Model class
         if (
             isinstance(recv, ast.Name)
@@ -2037,11 +2172,39 @@ def _merge_orm_slots(slots):
     cls_refs = {s.class_ref for s in slots if s.class_ref is not None}
     cls_ref = next(iter(cls_refs)) if len(cls_refs) == 1 else None
     notes = [s.uncertainty_note for s in slots if s.uncertainty_note]
+    deepest = max(slots, key=lambda s: (s.hop_depth, len(s.provenance_chain)))
     return OrmReturnSlot(
         orm_symbol=first.orm_symbol,
         kind=first.kind,
         class_ref=cls_ref,
         uncertainty_note=notes[0] if notes else None,
+        hop_depth=deepest.hop_depth,
+        provenance_chain=deepest.provenance_chain,
+    )
+
+
+def _advance_return_slot(
+    slot: OrmReturnSlot,
+    current_fn_id: str | None,
+    callee_id: str,
+    max_hops: int,
+) -> OrmReturnSlot | None:
+    """Propagate a callee OrmReturnSlot into current_fn_id if acyclic and within max_hops."""
+    if current_fn_id and (
+        callee_id == current_fn_id or current_fn_id in slot.provenance_chain
+    ):
+        return None
+    new_depth = slot.hop_depth + 1
+    if new_depth > max_hops:
+        return None
+    new_chain = (current_fn_id, *slot.provenance_chain) if current_fn_id else slot.provenance_chain
+    return OrmReturnSlot(
+        orm_symbol=slot.orm_symbol,
+        kind=slot.kind,
+        class_ref=slot.class_ref,
+        uncertainty_note=slot.uncertainty_note,
+        hop_depth=new_depth,
+        provenance_chain=new_chain,
     )
 
 
@@ -2057,6 +2220,43 @@ def _reduce_slot_candidates(candidates):
     return _merge_orm_slots(slots)
 
 
+def _resolve_callee_summary_for_call(
+    call_node,
+    *,
+    env,
+    scoped,
+    functions_by_file,
+    classes_by_file,
+    current_class_ref,
+    receiver_name,
+    shadowed,
+    file_name,
+    prior_summaries,
+):
+    if not prior_summaries or not isinstance(call_node, ast.Call):
+        return None, None
+    local_inst_types = {}
+    for var_name, candidates in env.items():
+        if len(candidates) == 1:
+            only = next(iter(candidates))
+            if isinstance(only, OrmReturnSlot) and only.class_ref is not None:
+                local_inst_types[var_name] = only.class_ref
+    callee_id = _resolve_project_callable(
+        call_node.func,
+        current_file=file_name,
+        bindings=scoped,
+        functions_by_file=functions_by_file,
+        classes_by_file=classes_by_file,
+        current_class=current_class_ref[1] if current_class_ref else None,
+        receiver_name=receiver_name,
+        local_instance_types=local_inst_types,
+        shadowed=shadowed,
+    )
+    if not callee_id:
+        return None, None
+    return callee_id, prior_summaries.get(callee_id)
+
+
 def _eval_single_hop_orm_value(
     expr,
     *,
@@ -2070,11 +2270,21 @@ def _eval_single_hop_orm_value(
     shadowed,
     file_name,
     fn_label,
+    functions_by_file=None,
+    prior_summaries=None,
+    current_fn_id=None,
+    max_hops=MAX_ORM_RETURN_HOPS,
 ):
-    """Evaluate direct ORM identity of expr without inspecting callee function summaries."""
+    """Evaluate direct or bounded multi-hop ORM return identity of expr."""
     if expr is None or (isinstance(expr, ast.Constant) and expr.value is None):
         return {"NONE"}
     if isinstance(expr, ast.IfExp):
+        extra = {
+            "functions_by_file": functions_by_file,
+            "prior_summaries": prior_summaries,
+            "current_fn_id": current_fn_id,
+            "max_hops": max_hops,
+        }
         return _eval_single_hop_orm_value(
             expr.body,
             env=env,
@@ -2087,6 +2297,7 @@ def _eval_single_hop_orm_value(
             shadowed=shadowed,
             file_name=file_name,
             fn_label=fn_label,
+            **extra,
         ) | _eval_single_hop_orm_value(
             expr.orelse,
             env=env,
@@ -2099,6 +2310,7 @@ def _eval_single_hop_orm_value(
             shadowed=shadowed,
             file_name=file_name,
             fn_label=fn_label,
+            **extra,
         )
     if isinstance(expr, ast.Name):
         if expr.id in env:
@@ -2107,12 +2319,15 @@ def _eval_single_hop_orm_value(
     if isinstance(expr, (ast.Call, ast.Attribute)):
         inst_map = {}
         qs_map = {}
+        inst_types = {}
         for var_name, candidates in env.items():
             if len(candidates) == 1:
                 only = next(iter(candidates))
                 if isinstance(only, OrmReturnSlot):
                     if only.kind == "instance":
                         inst_map[var_name] = only.orm_symbol
+                        if only.class_ref is not None:
+                            inst_types[var_name] = only.class_ref
                     elif only.kind == "queryset":
                         qs_map[var_name] = only.orm_symbol
         if isinstance(expr, ast.Attribute):
@@ -2137,6 +2352,8 @@ def _eval_single_hop_orm_value(
                         kind=rel_res.kind,
                         class_ref=rel_res.class_ref,
                         uncertainty_note=rel_res.uncertainty_note,
+                        hop_depth=1,
+                        provenance_chain=(current_fn_id,) if current_fn_id else (),
                     )
                 }
             return {"UNKNOWN"}
@@ -2148,14 +2365,18 @@ def _eval_single_hop_orm_value(
             local_orm_instances=inst_map,
             local_querysets=qs_map,
             local_active_user_models=local_gum,
+            local_instance_types=inst_types,
             current_class_ref=current_class_ref,
             receiver_name=receiver_name,
             shadowed=shadowed,
             file_name=file_name,
             fn_label=fn_label,
             in_flag_scope=False,
+            orm_return_summaries=prior_summaries,
+            functions_by_file=functions_by_file,
         )
         if orm_res is not None and orm_res.kind == "resolved":
+            base_chain = (current_fn_id,) if current_fn_id else ()
             if orm_res.returns_instance_symbol:
                 return {
                     OrmReturnSlot(
@@ -2163,6 +2384,8 @@ def _eval_single_hop_orm_value(
                         kind="instance",
                         class_ref=orm_res.returns_instance_class,
                         uncertainty_note=orm_res.uncertainty_note,
+                        hop_depth=1,
+                        provenance_chain=base_chain,
                     )
                 }
             if orm_res.returns_queryset_symbol:
@@ -2172,6 +2395,8 @@ def _eval_single_hop_orm_value(
                         kind="queryset",
                         class_ref=orm_res.returns_instance_class,
                         uncertainty_note=orm_res.uncertainty_note,
+                        hop_depth=1,
+                        provenance_chain=base_chain,
                     )
                 }
         cls_ref = _infer_expr_class_ref(expr.func, scoped, classes_by_file, shadowed=shadowed)
@@ -2181,6 +2406,8 @@ def _eval_single_hop_orm_value(
                     orm_symbol=orm_index.model_symbols[cls_ref],
                     kind="instance",
                     class_ref=cls_ref,
+                    hop_depth=1,
+                    provenance_chain=(current_fn_id,) if current_fn_id else (),
                 )
             }
         if (
@@ -2194,8 +2421,36 @@ def _eval_single_hop_orm_value(
                     orm_symbol=scoped.external_models[expr.func.id],
                     kind="instance",
                     class_ref=None,
+                    hop_depth=1,
+                    provenance_chain=(current_fn_id,) if current_fn_id else (),
                 )
             }
+        if (
+            prior_summaries
+            and functions_by_file is not None
+            and not _is_get_user_model_call(expr, scoped, shadowed=shadowed)
+        ):
+            callee_id, callee_summary = _resolve_callee_summary_for_call(
+                expr,
+                env=env,
+                scoped=scoped,
+                functions_by_file=functions_by_file,
+                classes_by_file=classes_by_file,
+                current_class_ref=current_class_ref,
+                receiver_name=receiver_name,
+                shadowed=shadowed,
+                file_name=file_name,
+                prior_summaries=prior_summaries,
+            )
+            if callee_id and callee_summary is not None and callee_summary.direct is not None:
+                advanced = _advance_return_slot(
+                    callee_summary.direct,
+                    current_fn_id,
+                    callee_id,
+                    max_hops,
+                )
+                if advanced is not None:
+                    return {advanced}
     return {"UNKNOWN"}
 
 
@@ -2217,6 +2472,48 @@ def _record_orm_return_stmt(value, returns_out, eval_kwargs):
         _record_orm_return_stmt(value.body, returns_out, eval_kwargs)
         _record_orm_return_stmt(value.orelse, returns_out, eval_kwargs)
         return
+    prior_summaries = eval_kwargs.get("prior_summaries")
+    functions_by_file = eval_kwargs.get("functions_by_file")
+    if (
+        isinstance(value, ast.Call)
+        and prior_summaries
+        and functions_by_file is not None
+        and not _is_get_user_model_call(value, eval_kwargs["scoped"], shadowed=eval_kwargs["shadowed"])
+    ):
+        callee_id, callee_summary = _resolve_callee_summary_for_call(
+            value,
+            env=eval_kwargs["env"],
+            scoped=eval_kwargs["scoped"],
+            functions_by_file=functions_by_file,
+            classes_by_file=eval_kwargs["classes_by_file"],
+            current_class_ref=eval_kwargs["current_class_ref"],
+            receiver_name=eval_kwargs["receiver_name"],
+            shadowed=eval_kwargs["shadowed"],
+            file_name=eval_kwargs["file_name"],
+            prior_summaries=prior_summaries,
+        )
+        if (
+            callee_id
+            and callee_summary is not None
+            and callee_summary.direct is None
+            and callee_summary.tuple_slots
+        ):
+            max_idx = max(callee_summary.tuple_slots)
+            cols = []
+            for idx in range(max_idx + 1):
+                slot = callee_summary.tuple_slots.get(idx)
+                if slot is None:
+                    cols.append(frozenset({"UNKNOWN"}))
+                else:
+                    advanced = _advance_return_slot(
+                        slot,
+                        eval_kwargs.get("current_fn_id"),
+                        callee_id,
+                        eval_kwargs.get("max_hops", MAX_ORM_RETURN_HOPS),
+                    )
+                    cols.append(frozenset({advanced} if advanced is not None else {"UNKNOWN"}))
+            returns_out.append(("tuple", cols))
+            return
     returns_out.append(("scalar", frozenset(_eval_single_hop_orm_value(value, **eval_kwargs))))
 
 
@@ -2281,8 +2578,45 @@ def _walk_orm_return_block(stmts, env, local_gum, returns_out, *, static_ctx):
                                 orm_symbol=orm_res.returns_tuple_symbol,
                                 kind="instance",
                                 uncertainty_note=orm_res.uncertainty_note,
+                                hop_depth=1,
+                                provenance_chain=(
+                                    (static_ctx["current_fn_id"],)
+                                    if static_ctx.get("current_fn_id")
+                                    else ()
+                                ),
                             )
                         }
+                    elif (
+                        orm_res is None
+                        and not any(isinstance(el, ast.Starred) for el in stmt.targets[0].elts)
+                        and static_ctx.get("prior_summaries")
+                        and static_ctx.get("functions_by_file") is not None
+                    ):
+                        callee_id, callee_summary = _resolve_callee_summary_for_call(
+                            stmt.value,
+                            env=env,
+                            scoped=static_ctx["scoped"],
+                            functions_by_file=static_ctx["functions_by_file"],
+                            classes_by_file=static_ctx["classes_by_file"],
+                            current_class_ref=static_ctx["current_class_ref"],
+                            receiver_name=static_ctx["receiver_name"],
+                            shadowed=static_ctx["shadowed"],
+                            file_name=static_ctx["file_name"],
+                            prior_summaries=static_ctx["prior_summaries"],
+                        )
+                        if callee_id and callee_summary is not None and callee_summary.tuple_slots:
+                            for idx, elt in enumerate(stmt.targets[0].elts):
+                                if isinstance(elt, ast.Name):
+                                    slot = callee_summary.tuple_slots.get(idx)
+                                    if slot is not None:
+                                        advanced = _advance_return_slot(
+                                            slot,
+                                            static_ctx.get("current_fn_id"),
+                                            callee_id,
+                                            static_ctx.get("max_hops", MAX_ORM_RETURN_HOPS),
+                                        )
+                                        if advanced is not None:
+                                            env[elt.id] = {advanced}
             continue
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             tname = stmt.target.id
@@ -2427,9 +2761,10 @@ def _build_orm_return_summaries(
     classes_by_file,
     module_bindings_by_file,
     orm_index,
+    max_hops=MAX_ORM_RETURN_HOPS,
 ):
-    """Build single-hop FunctionOrmReturnSummary objects without cross-function recursion."""
-    summaries = {}
+    """Build bounded multi-hop FunctionOrmReturnSummary objects safely without infinite recursion."""
+    prepared_fns = []
     for file_name, tree in parsed_files:
         base_bindings = module_bindings_by_file[file_name]
         fn_entries = []
@@ -2446,6 +2781,7 @@ def _build_orm_return_summaries(
                         )
 
         for fn_label, fn_node, current_class_ref, receiver_name in fn_entries:
+            fn_id = _function_id(file_name, fn_label)
             all_args = (
                 list(fn_node.args.posonlyargs)
                 + list(fn_node.args.args)
@@ -2466,7 +2802,7 @@ def _build_orm_return_summaries(
                 shadowed_params=param_shadow,
             )
             shadowed = param_shadow | set(scoped.assigned_non_imports)
-            env = {}
+            base_env = {}
             for arg in all_args:
                 if arg.arg != receiver_name and arg.annotation is not None:
                     orm_sym, cls_ref = _resolve_orm_model_expr(
@@ -2477,7 +2813,54 @@ def _build_orm_return_summaries(
                         shadowed=shadowed,
                     )
                     if orm_sym and (cls_ref is None or cls_ref in orm_index.model_symbols):
-                        env[arg.arg] = {OrmReturnSlot(orm_sym, "instance", cls_ref)}
+                        base_env[arg.arg] = {
+                            OrmReturnSlot(
+                                orm_symbol=orm_sym,
+                                kind="instance",
+                                class_ref=cls_ref,
+                                hop_depth=1,
+                                provenance_chain=(fn_id,),
+                            )
+                        }
+            has_calls = any(isinstance(sub, ast.Call) for sub in ast.walk(fn_node))
+            prepared_fns.append(
+                (
+                    fn_id,
+                    fn_node,
+                    file_name,
+                    fn_label,
+                    current_class_ref,
+                    receiver_name,
+                    scoped,
+                    shadowed,
+                    base_env,
+                    has_calls,
+                )
+            )
+
+    summaries = {}
+    hop_limit = max(1, int(max_hops))
+    pending = list(prepared_fns)
+
+    for hop_round in range(1, hop_limit + 1):
+        frozen_prior = dict(summaries) if hop_round > 1 else {}
+        next_pending = []
+        changed = False
+
+        for entry in pending:
+            (
+                fn_id,
+                fn_node,
+                file_name,
+                fn_label,
+                current_class_ref,
+                receiver_name,
+                scoped,
+                shadowed,
+                base_env,
+                has_calls,
+            ) = entry
+            env = _clone_orm_env(base_env)
             returns_out = []
             terminated = _walk_orm_return_block(
                 fn_node.body,
@@ -2493,6 +2876,10 @@ def _build_orm_return_summaries(
                     "shadowed": shadowed,
                     "file_name": file_name,
                     "fn_label": fn_label,
+                    "functions_by_file": functions_by_file,
+                    "prior_summaries": frozen_prior,
+                    "current_fn_id": fn_id,
+                    "max_hops": hop_limit,
                 },
             )
             if not returns_out:
@@ -2519,10 +2906,24 @@ def _build_orm_return_summaries(
                             tuple_slots[idx] = reduced
 
             if direct_slot is not None or tuple_slots:
-                summaries[_function_id(file_name, fn_label)] = FunctionOrmReturnSummary(
+                all_slots = [s for s in (direct_slot, *tuple_slots.values()) if s is not None]
+                deepest = max(all_slots, key=lambda s: (s.hop_depth, len(s.provenance_chain)))
+                new_summary = FunctionOrmReturnSummary(
                     direct=direct_slot,
                     tuple_slots=tuple_slots,
+                    hop_depth=deepest.hop_depth,
+                    provenance_chain=deepest.provenance_chain,
                 )
+                if summaries.get(fn_id) != new_summary:
+                    summaries[fn_id] = new_summary
+                    changed = True
+            elif has_calls:
+                next_pending.append(entry)
+
+        if not changed and hop_round >= 1:
+            break
+        pending = next_pending
+
     return summaries
 
 
@@ -3722,12 +4123,15 @@ class _NameUseCollector(ast.NodeVisitor):
             local_querysets=self.local_querysets,
             local_active_user_models=self.local_active_user_models,
             local_drf_serializers=self.local_drf_serializers,
+            local_instance_types=self.local_instance_types,
             current_class_ref=current_class_ref,
             receiver_name=self.receiver_name,
             shadowed=self._shadowed_params,
             file_name=self.file_name,
             fn_label=self.fn_label,
             in_flag_scope=self.in_flag_scope,
+            orm_return_summaries=self.orm_return_summaries,
+            functions_by_file=self.functions_by_file,
         )
         if orm_res is not None:
             self._consumed_orm_calls.update(orm_res.consumed_call_ids)

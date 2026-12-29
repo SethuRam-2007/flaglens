@@ -500,10 +500,10 @@ def check_single_hop_orm_return_propagation():
         assert ("flows.py", "run_qs") in order_fns
         assert ("flows.py", "run_instance") in order_fns
         assert ("flows.py", "run_local_via_module") in order_fns
-        # Ambiguous, shadowed, and 2-hop callers must NOT propagate orm:Order
+        # Bounded multi-hop resolves 2-hop wrapper cleanly while blocking ambiguous/shadowed calls
+        assert ("flows.py", "run_two_hop") in order_fns
         assert ("flows.py", "run_ambiguous") not in order_fns
         assert ("flows.py", "run_shadowed") not in order_fns
-        assert ("flows.py", "run_two_hop") not in order_fns
 
         build_fns = _shared_functions(graph, "orm:Build")
         assert build_fns is not None
@@ -511,15 +511,137 @@ def check_single_hop_orm_return_propagation():
         assert ("flows.py", "direct_build_write") in build_fns
 
         unsupported = collect_unsupported_constructs(src)
-        # Resolved 1-hop targets must NOT emit uncertain ORM warnings
-        for clean_fn in ("run_qs", "run_instance", "run_local_via_module", "run_tuple"):
+        # Resolved 1-hop & 2-hop targets must NOT emit uncertain ORM warnings
+        for clean_fn in ("run_qs", "run_instance", "run_local_via_module", "run_tuple", "run_two_hop"):
             assert not any(clean_fn in msg and "uncertain model identity" in msg for msg in unsupported), unsupported
-        # Ambiguous, shadowed, and 2-hop must remain uncertain
+        # Ambiguous and shadowed remain uncertain
         assert any("run_ambiguous" in msg and "'doc'" in msg for msg in unsupported), unsupported
         assert any("run_shadowed" in msg and "'sh'" in msg for msg in unsupported), unsupported
-        assert any("run_two_hop" in msg and "'nested'" in msg for msg in unsupported), unsupported
 
     print("single-hop ORM return propagation & negative bounds: PASSED.")
+    return True
+
+
+def check_bounded_multi_hop_return_propagation():
+    """Verify 1/2/3-hop ORM return propagation, cross-module chains, cycles/recursion, depth cap, and unconsumed returns."""
+    from app.dependencies.analyzer import collect_unsupported_constructs
+
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.db import models\n"
+            "class Order(models.Model):\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        (src / "layer1.py").write_text(
+            "from models import Order\n\n"
+            "def leaf_order():\n"
+            "    return Order.objects.get(id=1)\n\n"
+            "def pass_order(arg: Order):\n"
+            "    return arg\n\n"
+            "def recur_order(n):\n"
+            "    if n <= 0:\n"
+            "        return Order.objects.get(id=1)\n"
+            "    return recur_order(n - 1)\n\n"
+            "def cycle_a(flag):\n"
+            "    if flag:\n"
+            "        return Order.objects.get(id=1)\n"
+            "    return cycle_b(flag)\n\n"
+            "def cycle_b(flag):\n"
+            "    return cycle_a(flag)\n",
+            encoding="utf-8",
+        )
+        (src / "layer2.py").write_text(
+            "import layer1 as l1\n"
+            "from layer1 import pass_order\n\n"
+            "def two_hop_direct():\n"
+            "    return l1.leaf_order()\n\n"
+            "def two_hop_pass(arg):\n"
+            "    item = pass_order(arg)\n"
+            "    return item\n",
+            encoding="utf-8",
+        )
+        (src / "layer3.py").write_text(
+            "from layer2 import two_hop_direct, two_hop_pass\n\n"
+            "def three_hop_direct():\n"
+            "    return two_hop_direct()\n\n"
+            "def three_hop_indirect(arg):\n"
+            "    res = two_hop_pass(arg)\n"
+            "    return res\n\n"
+            "def four_hop_direct():\n"
+            "    return three_hop_direct()\n",
+            encoding="utf-8",
+        )
+        (src / "consumers.py").write_text(
+            "from models import Order\n"
+            "from layer1 import leaf_order, recur_order, cycle_a\n"
+            "import layer2 as l2\n"
+            "import layer3 as l3\n\n"
+            "def use_1hop():\n"
+            "    o1 = leaf_order()\n"
+            "    o1.save()\n\n"
+            "def use_2hop():\n"
+            "    o2 = l2.two_hop_direct()\n"
+            "    o2.save()\n\n"
+            "def use_3hop():\n"
+            "    o3 = l3.three_hop_direct()\n"
+            "    o3.save()\n\n"
+            "def use_3hop_indirect_consumed(arg):\n"
+            "    o3i = l3.three_hop_indirect(arg)\n"
+            "    o3i.save()\n\n"
+            "def use_3hop_indirect_unconsumed(arg):\n"
+            "    unused = l3.three_hop_indirect(arg)\n"
+            "    return unused\n\n"
+            "def use_4hop_over_limit():\n"
+            "    o4 = l3.four_hop_direct()\n"
+            "    o4.save()\n\n"
+            "def use_recur():\n"
+            "    r = recur_order(3)\n"
+            "    r.save()\n\n"
+            "def use_cycle(flag):\n"
+            "    c = cycle_a(flag)\n"
+            "    c.save()\n\n"
+            "def use_dynamic(cb):\n"
+            "    d = cb()\n"
+            "    d.save()\n\n"
+            "def baseline_write():\n"
+            "    Order.objects.filter(id=2).delete()\n",
+            encoding="utf-8",
+        )
+
+        graph = build_graph(src)
+        order_fns = _shared_functions(graph, "orm:Order")
+        assert order_fns is not None
+        assert ("consumers.py", "use_1hop") in order_fns
+        assert ("consumers.py", "use_2hop") in order_fns
+        assert ("consumers.py", "use_3hop") in order_fns
+        assert ("consumers.py", "use_3hop_indirect_consumed") in order_fns
+        # Negative: unconsumed return must not add orm:Order to consumer
+        assert ("consumers.py", "use_3hop_indirect_unconsumed") not in order_fns
+        # Negative bounds: >3 hops, recursive, cyclic, and dynamic stay unresolved
+        assert ("consumers.py", "use_4hop_over_limit") not in order_fns
+        assert ("consumers.py", "use_recur") not in order_fns
+        assert ("consumers.py", "use_cycle") not in order_fns
+        assert ("consumers.py", "use_dynamic") not in order_fns
+
+        unsupported = collect_unsupported_constructs(src)
+        for resolved_fn in ("use_1hop", "use_2hop", "use_3hop", "use_3hop_indirect_consumed"):
+            assert not any(
+                resolved_fn in msg and "uncertain model identity" in msg for msg in unsupported
+            ), unsupported
+        for uncertain_fn, var in (
+            ("use_4hop_over_limit", "'o4'"),
+            ("use_recur", "'r'"),
+            ("use_cycle", "'c'"),
+            ("use_dynamic", "'d'"),
+        ):
+            assert any(
+                uncertain_fn in msg and var in msg and "uncertain model identity" in msg
+                for msg in unsupported
+            ), unsupported
+
+    print("bounded multi-hop ORM return propagation regressions: PASSED.")
     return True
 
 
@@ -655,6 +777,7 @@ def main():
         and check_cross_module_and_orm_graph_resolution()
         and check_orm_precision_drf_and_get_user_model()
         and check_single_hop_orm_return_propagation()
+        and check_bounded_multi_hop_return_propagation()
         and check_django_reverse_relation_detection()
     ):
         return 0

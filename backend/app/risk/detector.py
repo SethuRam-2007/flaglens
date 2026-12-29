@@ -2856,12 +2856,15 @@ class _FunctionBodyAnalyzer:
             local_querysets=self.local_querysets,
             local_active_user_models=self.local_active_user_models,
             local_drf_serializers=self.local_drf_serializers,
+            local_instance_types=self.local_instance_types,
             current_class_ref=current_class_ref,
             receiver_name=self.receiver_name,
             shadowed=self._shadowed_names,
             file_name=self.file_name,
             fn_label=self.function_name,
             in_flag_scope=bool(branch_ctx),
+            orm_return_summaries=self.orm_return_summaries,
+            functions_by_file=self.functions_by_file,
         )
         if orm_res is None:
             return None
@@ -3378,6 +3381,8 @@ class _FunctionBodyAnalyzer:
 
     def _resolve_call_target(self, func: ast.expr) -> str | None:
         if isinstance(func, ast.Name):
+            if func.id in self._shadowed_names or func.id in self.bindings.ambiguous_names:
+                return None
             if func.id in self.function_aliases:
                 owner_file, fn_name = self.function_aliases[func.id]
                 return self._match_callee(owner_file, fn_name)
@@ -5008,8 +5013,11 @@ def _split_container_suffix(cid: str) -> tuple[str, str]:
     return cid[:idx], cid[idx:]
 
 
+MAX_RETURN_CONTAINER_DEPTH = 3
+
+
 class _DictContainerResolver:
-    """Resolve dictionary container provenance across caller->callee and return->caller boundaries."""
+    """Resolve dictionary container provenance across caller->callee and bounded multi-hop return chains."""
 
     def __init__(self, function_facts: dict[str, _FunctionFacts]) -> None:
         self.function_facts = function_facts
@@ -5045,8 +5053,11 @@ class _DictContainerResolver:
         cid: str,
         suffix: str,
         visiting: frozenset[tuple[str, str]],
+        *,
+        depth: int = 0,
+        max_depth: int = MAX_RETURN_CONTAINER_DEPTH,
     ) -> frozenset[tuple[str, str]]:
-        base_origins = self.resolve_origins(kind, cid, visiting)
+        base_origins = self.resolve_origins(kind, cid, visiting, depth=depth, max_depth=max_depth)
         if not suffix:
             return base_origins
         return frozenset((ok, f"{ocid}{suffix}") for ok, ocid in base_origins)
@@ -5056,11 +5067,14 @@ class _DictContainerResolver:
         kind: str,
         cid: str,
         visiting: frozenset[tuple[str, str]] = frozenset(),
+        *,
+        depth: int = 0,
+        max_depth: int = MAX_RETURN_CONTAINER_DEPTH,
     ) -> frozenset[tuple[str, str]]:
         if not kind:
             return frozenset()
         cache_key = (kind, cid)
-        if not visiting and cache_key in self._origin_cache:
+        if depth == 0 and not visiting and cache_key in self._origin_cache:
             return self._origin_cache[cache_key]
         if cache_key in visiting:
             return frozenset({cache_key})
@@ -5073,16 +5087,23 @@ class _DictContainerResolver:
         elif kind == "return_call":
             resolved: set[tuple[str, str]] = {("return_call", f"{base_cid}{suffix}")}
             parts = base_cid.split("|", 3)
-            if len(parts) == 4:
+            if depth < max_depth and len(parts) == 4:
                 _tag, caller_id, ln_str, callee_id = parts
                 callee_facts = self.function_facts.get(callee_id)
                 if callee_facts is not None:
                     for rk, rcid in callee_facts.returned_dict_containers:
                         rbase, rsuf = _split_container_suffix(rcid)
                         full_suf = f"{rsuf}{suffix}"
-                        if rk in {"mod_var", "self_attr"}:
+                        if rk in {"mod_var", "self_attr", "return_call", "return_val", "local_dict"}:
                             resolved.update(
-                                self._resolve_with_suffix(rk, rbase, full_suf, next_visiting)
+                                self._resolve_with_suffix(
+                                    rk,
+                                    rbase,
+                                    full_suf,
+                                    next_visiting,
+                                    depth=depth + 1,
+                                    max_depth=max_depth,
+                                )
                             )
                         elif rk == "param":
                             ret_parts = rbase.split("|", 3)
@@ -5102,13 +5123,18 @@ class _DictContainerResolver:
                                             if pos_idx == target_pos or kw_name == target_name:
                                                 resolved.update(
                                                     self._resolve_with_suffix(
-                                                        akind, acid, full_suf, next_visiting
+                                                        akind,
+                                                        acid,
+                                                        full_suf,
+                                                        next_visiting,
+                                                        depth=depth + 1,
+                                                        max_depth=max_depth,
                                                     )
                                                 )
             out = frozenset(resolved)
         elif kind == "param":
             parts = base_cid.split("|", 3)
-            if len(parts) == 4 and parts[2].lstrip("-").isdigit():
+            if depth < max_depth and len(parts) == 4 and parts[2].lstrip("-").isdigit():
                 fn_id = parts[1]
                 pos = int(parts[2])
                 pname = parts[3]
@@ -5117,7 +5143,14 @@ class _DictContainerResolver:
                     resolved = set()
                     for bkind, bcid in binders:
                         resolved.update(
-                            self._resolve_with_suffix(bkind, bcid, suffix, next_visiting)
+                            self._resolve_with_suffix(
+                                bkind,
+                                bcid,
+                                suffix,
+                                next_visiting,
+                                depth=depth + 1,
+                                max_depth=max_depth,
+                            )
                         )
                     out = frozenset(resolved) if resolved else frozenset({cache_key})
                 else:
@@ -5127,31 +5160,9 @@ class _DictContainerResolver:
         else:
             out = frozenset({cache_key})
 
-        if not visiting:
+        if depth == 0 and not visiting:
             self._origin_cache[cache_key] = out
         return out
-
-    def _matches_returned_container(
-        self,
-        caller_origins: frozenset[tuple[str, str]],
-        producer_origins: frozenset[tuple[str, str]],
-    ) -> bool:
-        for ok, ocid in caller_origins:
-            if ok != "return_call":
-                continue
-            base_cid, suffix = _split_container_suffix(ocid)
-            parts = base_cid.split("|", 3)
-            if len(parts) != 4:
-                continue
-            callee_id = parts[3]
-            callee_facts = self.function_facts.get(callee_id)
-            if callee_facts is None:
-                continue
-            for rk, rcid in callee_facts.returned_dict_containers:
-                ret_origins = self._resolve_with_suffix(rk, rcid, suffix, frozenset())
-                if ret_origins & producer_origins:
-                    return True
-        return False
 
     def events_compatible(
         self,
@@ -5165,8 +5176,6 @@ class _DictContainerResolver:
         oa = self.resolve_origins(ea.container_kind, ea.container_id)
         ob = self.resolve_origins(eb.container_kind, eb.container_id)
         if oa & ob:
-            return True
-        if self._matches_returned_container(oa, ob) or self._matches_returned_container(ob, oa):
             return True
         return False
 
