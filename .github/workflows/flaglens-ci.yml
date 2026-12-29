@@ -74,6 +74,7 @@ jobs:
           python backend/test_worker_milestone2.py
           python backend/test_auth_and_cloud_security.py
           python backend/test_external_evaluation.py
+          python backend/test_research_evaluation.py
 
       - name: Run static feature-flag analysis and quality gate
         id: flaglens_gate
