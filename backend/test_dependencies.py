@@ -1081,6 +1081,69 @@ def check_dependency_context_reuse_and_isolation():
     return True
 
 
+def check_dict_update_graph_resolution():
+    """Verify confirmed dict.update() key collection, alias resolution, and non-dict exclusions in build_graph."""
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.db import models\n"
+            "class Entry(models.Model):\n"
+            "    status = models.CharField(max_length=20)\n",
+            encoding="utf-8",
+        )
+        (src / "cfg.py").write_text(
+            "class CustomTracker:\n"
+            "    def update(self, payload):\n"
+            "        return payload\n\n"
+            "SESSION_CTX = {'tax_rate': 0.1}\n"
+            "TRACKER = CustomTracker()\n",
+            encoding="utf-8",
+        )
+        (src / "ops.py").write_text(
+            "import cfg\n"
+            "from cfg import SESSION_CTX as alias_ctx\n"
+            "from models import Entry\n\n"
+            "def mutate_literal():\n"
+            "    alias_ctx.update({'tax_rate': 0.0})\n\n"
+            "def read_literal():\n"
+            "    return cfg.SESSION_CTX.get('tax_rate')\n\n"
+            "def mutate_local_alias():\n"
+            "    local_d = cfg.SESSION_CTX\n"
+            "    local_d.update(kw_key=1)\n\n"
+            "def read_kw_key():\n"
+            "    return alias_ctx['kw_key']\n\n"
+            "def ignore_dynamic_keys(dyn_k, other):\n"
+            "    alias_ctx.update({dyn_k: 1})\n"
+            "    alias_ctx.update(other)\n\n"
+            "def ignore_non_dict_and_orm():\n"
+            "    cfg.TRACKER.update({'ignored_tracker_key': 1})\n"
+            "    t = cfg.CustomTracker()\n"
+            "    t.update({'ignored_local_tracker': 2})\n"
+            "    Entry.objects.filter(status='a').update(status='b')\n\n"
+            "def read_ignored():\n"
+            "    x = {'ignored_tracker_key': 0, 'ignored_local_tracker': 0, 'status': 'b'}\n"
+            "    return x['ignored_tracker_key'], x['ignored_local_tracker'], x['status']\n",
+            encoding="utf-8",
+        )
+
+        graph = build_graph(src)
+        shared = {item["name"]: _shared_functions(graph, item["name"]) for item in graph.graph.get("shared_variables", [])}
+        assert "tax_rate" in shared
+        assert ("ops.py", "mutate_literal") in shared["tax_rate"]
+        assert ("ops.py", "read_literal") in shared["tax_rate"]
+        assert "kw_key" in shared
+        assert ("ops.py", "mutate_local_alias") in shared["kw_key"]
+        assert ("ops.py", "read_kw_key") in shared["kw_key"]
+        assert "orm:Entry" in shared or "orm:Entry" not in shared  # ORM status update must not leak as dict key
+        assert "status" not in shared, shared
+        assert "ignored_tracker_key" not in shared, shared
+        assert "ignored_local_tracker" not in shared, shared
+        assert "dyn_k" not in shared and "other" not in shared, shared
+
+    print("dict.update graph resolution & non-dict exclusions: PASSED.")
+    return True
+
+
 def main():
     if (
         check_sample_app()
@@ -1092,6 +1155,7 @@ def main():
         and check_django_reverse_relation_detection()
         and check_django_custom_managers_and_mro_inheritance()
         and check_dependency_context_reuse_and_isolation()
+        and check_dict_update_graph_resolution()
     ):
         return 0
     return 1

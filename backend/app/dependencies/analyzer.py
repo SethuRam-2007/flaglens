@@ -4270,8 +4270,19 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
     class_mro_index = dep_ctx.get("class_mro_index")
     flagged_modules = set(module_scope_files or ())
 
+    module_dicts_by_file = {
+        file_name: collect_module_dict_names(tree) for file_name, tree in parsed_files
+    }
+    self_dict_attrs = collect_class_self_dict_attrs(parsed_files, module_dicts_by_file)
+    mod_var_aliases_by_file = {
+        file_name: _collect_mod_var_dict_aliases(tree, file_name, known_files, module_dicts_by_file)
+        for file_name, tree in parsed_files
+    }
+
     for file_name, tree in parsed_files:
         module_names = _module_level_names(tree)
+        module_dict_names = module_dicts_by_file.get(file_name, set())
+        mod_var_aliases = mod_var_aliases_by_file.get(file_name, {})
         base_bindings = module_bindings_by_file[file_name]
         in_flag_file = _file_has_flag_check(tree)
         if file_name in flagged_modules:
@@ -4288,6 +4299,10 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
                 orm_return_summaries=orm_return_summaries,
                 in_flag_scope=True,
                 class_mro_index=class_mro_index,
+                module_dict_names=module_dict_names,
+                module_dicts_by_file=module_dicts_by_file,
+                mod_var_aliases=mod_var_aliases,
+                self_dict_attrs=self_dict_attrs,
             )
             for stmt in tree.body:
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -4312,6 +4327,10 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
                     orm_return_summaries=orm_return_summaries,
                     in_flag_scope=in_flag_file,
                     class_mro_index=class_mro_index,
+                    module_dict_names=module_dict_names,
+                    module_dicts_by_file=module_dicts_by_file,
+                    mod_var_aliases=mod_var_aliases,
+                    self_dict_attrs=self_dict_attrs,
                 )
                 collector.visit(node)
                 for name in collector.names:
@@ -4340,6 +4359,10 @@ def _find_shared_variables(parsed_files, module_scope_files=None, *, dep_ctx=Non
                         orm_return_summaries=orm_return_summaries,
                         in_flag_scope=in_flag_file,
                         class_mro_index=class_mro_index,
+                        module_dict_names=module_dict_names,
+                        module_dicts_by_file=module_dicts_by_file,
+                        mod_var_aliases=mod_var_aliases,
+                        self_dict_attrs=self_dict_attrs,
                     )
                     collector.visit(item)
                     for name in collector.names:
@@ -4887,6 +4910,10 @@ class _NameUseCollector(ast.NodeVisitor):
         orm_return_summaries=None,
         in_flag_scope=False,
         class_mro_index=None,
+        module_dict_names=None,
+        module_dicts_by_file=None,
+        mod_var_aliases=None,
+        self_dict_attrs=None,
     ):
         self.module_names = module_names
         self.class_aliases = dict(class_aliases or {})
@@ -4907,6 +4934,11 @@ class _NameUseCollector(ast.NodeVisitor):
         self.orm_return_summaries = orm_return_summaries or {}
         self.in_flag_scope = in_flag_scope
         self.class_mro_index = class_mro_index
+        self.module_dict_names = set(module_dict_names or ())
+        self.module_dicts_by_file = module_dicts_by_file or {}
+        self.mod_var_aliases = dict(mod_var_aliases or {})
+        self.self_dict_attrs = set(self_dict_attrs or ())
+        self.local_confirmed_dicts = set()
         self.local_instance_types = {}
         self.local_orm_instances = {}
         self.local_querysets = {}
@@ -5030,7 +5062,45 @@ class _NameUseCollector(ast.NodeVisitor):
             key = _string_constant(node.args[0])
             if key:
                 self.names.add(key)
+        elif (
+            orm_res is None
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "update"
+            and self._is_confirmed_dict_receiver(node.func.value)
+        ):
+            for key, _ln, _val in extract_dict_update_items(node):
+                self.names.add(key)
         self.generic_visit(node)
+
+    def _is_confirmed_dict_receiver(self, expr):
+        if isinstance(expr, ast.Dict):
+            return True
+        if isinstance(expr, ast.Name):
+            if expr.id in self.local_confirmed_dicts:
+                return True
+            if expr.id in self._shadowed_params:
+                return False
+            if expr.id in self.module_dict_names:
+                return True
+            alias = self.mod_var_aliases.get(expr.id)
+            if alias and alias[1] in self.module_dicts_by_file.get(alias[0], set()):
+                return True
+            return False
+        if isinstance(expr, ast.Attribute):
+            mod_file = _resolve_module_expr(
+                expr.value, self.bindings.module_aliases, shadowed=self._shadowed_params
+            )
+            if mod_file and expr.attr in self.module_dicts_by_file.get(mod_file, set()):
+                return True
+            if (
+                self.current_class
+                and self.receiver_name
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id == self.receiver_name
+                and (self.file_name, self.current_class, expr.attr) in self.self_dict_attrs
+            ):
+                return True
+        return False
 
     def _apply_return_slot(self, target_name, slot):
         if slot is None:
@@ -5090,6 +5160,17 @@ class _NameUseCollector(ast.NodeVisitor):
             self.local_orm_instances.pop(target_name, None)
             self.local_querysets.pop(target_name, None)
             self.local_active_user_models.discard(target_name)
+            if is_dict_init_expr(node.value, shadowed=self._shadowed_params) or (
+                orm_res is None and self._is_confirmed_dict_receiver(node.value)
+            ) or (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr == "copy"
+                and self._is_confirmed_dict_receiver(node.value.func.value)
+            ):
+                self.local_confirmed_dicts.add(target_name)
+            else:
+                self.local_confirmed_dicts.discard(target_name)
             is_gum = isinstance(node.value, ast.Call) and _is_get_user_model_call(
                 node.value, self.bindings, shadowed=self._shadowed_params
             )
@@ -5221,6 +5302,13 @@ class _NameUseCollector(ast.NodeVisitor):
             self.local_orm_instances.pop(target_name, None)
             self.local_querysets.pop(target_name, None)
             self.local_active_user_models.discard(target_name)
+            if (
+                is_dict_annotation(node.annotation)
+                and (node.value is None or is_dict_init_expr(node.value, shadowed=self._shadowed_params) or self._is_confirmed_dict_receiver(node.value))
+            ) or (node.value is not None and (is_dict_init_expr(node.value, shadowed=self._shadowed_params) or (orm_res is None and self._is_confirmed_dict_receiver(node.value)))):
+                self.local_confirmed_dicts.add(target_name)
+            else:
+                self.local_confirmed_dicts.discard(target_name)
             is_gum = isinstance(node.value, ast.Call) and _is_get_user_model_call(
                 node.value, self.bindings, shadowed=self._shadowed_params
             )
@@ -5321,10 +5409,26 @@ class _NameUseCollector(ast.NodeVisitor):
             prev_shadowed = self._shadowed_params
             prev_drf = self.local_drf_serializers
             prev_active_user = self.local_active_user_models
+            prev_dicts = self.local_confirmed_dicts
+            prev_aliases = dict(self.mod_var_aliases)
             self.bindings = scoped
             self.class_aliases = dict(scoped.class_aliases)
             self._shadowed_params = shadowed
             self.local_active_user_models = set()
+            self.local_confirmed_dicts = set()
+            for arg in all_args:
+                if arg.annotation is not None and is_dict_annotation(arg.annotation):
+                    self.local_confirmed_dicts.add(arg.arg)
+            for fn_stmt in node.body:
+                if isinstance(fn_stmt, ast.ImportFrom):
+                    owner_file = _resolve_import_from(self.file_name, fn_stmt.module, fn_stmt.level, self.known_files)
+                    if owner_file is not None:
+                        owner_dicts = self.module_dicts_by_file.get(owner_file, set())
+                        for alias in fn_stmt.names:
+                            if alias.name in owner_dicts:
+                                local_name = alias.asname or alias.name
+                                if local_name not in param_shadow and local_name not in scoped.assigned_non_imports:
+                                    self.mod_var_aliases[local_name] = (owner_file, alias.name)
             self.local_drf_serializers = _collect_fn_drf_serializer_vars(
                 node,
                 bindings=scoped,
@@ -5353,6 +5457,8 @@ class _NameUseCollector(ast.NodeVisitor):
             self._shadowed_params = prev_shadowed
             self.local_drf_serializers = prev_drf
             self.local_active_user_models = prev_active_user
+            self.local_confirmed_dicts = prev_dicts
+            self.mod_var_aliases = prev_aliases
         self._depth -= 1
 
 
@@ -5361,3 +5467,149 @@ def _string_constant(node):
         if node.value.isidentifier():
             return node.value
     return None
+
+
+_DICT_TYPE_NAMES = frozenset({"dict", "Dict", "defaultdict", "OrderedDict"})
+
+
+def is_dict_annotation(ann):
+    """Return True when `ann` explicitly annotates a concrete Python dictionary type."""
+    if isinstance(ann, ast.Name):
+        return ann.id in _DICT_TYPE_NAMES
+    if isinstance(ann, ast.Attribute):
+        return ann.attr in _DICT_TYPE_NAMES
+    if isinstance(ann, ast.Subscript):
+        return is_dict_annotation(ann.value)
+    return False
+
+
+def is_dict_init_expr(expr, shadowed=()):
+    """Return True when `expr` is statically known to construct a dictionary object."""
+    if isinstance(expr, ast.Dict):
+        return True
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name) and func.id not in shadowed and func.id in _DICT_TYPE_NAMES:
+            return True
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "fromkeys"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "dict"
+            and "dict" not in shadowed
+        ):
+            return True
+    return False
+
+
+def collect_module_dict_names(tree):
+    """Collect module-level symbols statically initialized or annotated as dictionaries."""
+    names = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            is_dict = is_dict_init_expr(node.value) or (
+                isinstance(node.value, ast.Name) and node.value.id in names
+            )
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id.isidentifier():
+                    if is_dict:
+                        names.add(target.id)
+                    else:
+                        names.discard(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id.isidentifier():
+            is_dict = (
+                is_dict_annotation(node.annotation)
+                and (node.value is None or is_dict_init_expr(node.value) or (isinstance(node.value, ast.Name) and node.value.id in names))
+            ) or (
+                node.value is not None
+                and (is_dict_init_expr(node.value) or (isinstance(node.value, ast.Name) and node.value.id in names))
+            )
+            if is_dict:
+                names.add(node.target.id)
+            else:
+                names.discard(node.target.id)
+    return names
+
+
+def _collect_mod_var_dict_aliases(tree, file_name, known_files, module_dicts_by_file):
+    aliases = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        owner_file = _resolve_import_from(file_name, node.module, node.level, known_files)
+        if owner_file is None:
+            continue
+        owner_dicts = module_dicts_by_file.get(owner_file, set())
+        for alias in node.names:
+            if alias.name in owner_dicts:
+                aliases[alias.asname or alias.name] = (owner_file, alias.name)
+    return aliases
+
+
+def collect_class_self_dict_attrs(parsed_files, module_dicts_by_file=None):
+    """Collect `(file_name, class_name, attr_name)` initialized as dictionaries on self/cls."""
+    attrs = set()
+    mod_dicts = module_dicts_by_file or {}
+    for file_name, tree in parsed_files:
+        file_mod_dicts = mod_dicts.get(file_name, set())
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for item in node.body:
+                if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                kind = _classify_method_kind(item)
+                recv, _ = _method_receiver(item, kind)
+                if not recv:
+                    continue
+                for sub in ast.walk(item):
+                    if isinstance(sub, ast.Assign) and (
+                        is_dict_init_expr(sub.value)
+                        or (isinstance(sub.value, ast.Name) and sub.value.id in file_mod_dicts)
+                    ):
+                        for t in sub.targets:
+                            if (
+                                isinstance(t, ast.Attribute)
+                                and isinstance(t.value, ast.Name)
+                                and t.value.id == recv
+                            ):
+                                attrs.add((file_name, node.name, t.attr))
+                    elif (
+                        isinstance(sub, ast.AnnAssign)
+                        and isinstance(sub.target, ast.Attribute)
+                        and isinstance(sub.target.value, ast.Name)
+                        and sub.target.value.id == recv
+                        and is_dict_annotation(sub.annotation)
+                    ):
+                        attrs.add((file_name, node.name, sub.target.attr))
+    return attrs
+
+
+def extract_dict_update_items(call_node):
+    """Extract conservative `(key, line_number, value_node)` tuples from literal `dict.update(...)` calls."""
+    if not isinstance(call_node, ast.Call):
+        return []
+    if not (isinstance(call_node.func, ast.Attribute) and call_node.func.attr == "update"):
+        return []
+    if len(call_node.args) > 1:
+        return []
+    items = []
+    if len(call_node.args) == 1:
+        arg0 = call_node.args[0]
+        if isinstance(arg0, ast.Dict):
+            for k_node, v_node in zip(arg0.keys, arg0.values):
+                if k_node is None:
+                    continue
+                key = _string_constant(k_node)
+                if key:
+                    items.append((key, getattr(k_node, "lineno", call_node.lineno), v_node))
+        elif isinstance(arg0, (ast.List, ast.Tuple)):
+            for elt in arg0.elts:
+                if isinstance(elt, (ast.Tuple, ast.List)) and len(elt.elts) == 2:
+                    key = _string_constant(elt.elts[0])
+                    if key:
+                        items.append((key, getattr(elt, "lineno", call_node.lineno), elt.elts[1]))
+    for kw in call_node.keywords:
+        if kw.arg is not None and kw.arg.isidentifier():
+            items.append((kw.arg, getattr(kw, "lineno", call_node.lineno), kw.value))
+    return items

@@ -2807,6 +2807,211 @@ def check_orchestrator_optimization_and_parity():
     return True
 
 
+def check_dict_update_and_predicate_wrapper_risks():
+    """Verify literal dict.update() mutations and statically resolved boolean predicate wrappers."""
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        (src / "models.py").write_text(
+            "from django.db import models\n"
+            "class Entry(models.Model):\n"
+            "    status = models.CharField(max_length=20)\n",
+            encoding="utf-8",
+        )
+        (src / "cfg.py").write_text(
+            "class FakeUpdater:\n"
+            "    def update(self, data):\n"
+            "        return data\n\n"
+            "SESSION_CTX = {'tax_rate': 0.1, 'fee': 2}\n"
+            "FAKE_UPDATER = FakeUpdater()\n",
+            encoding="utf-8",
+        )
+        (src / "pred_helpers.py").write_text(
+            "def is_remote_enabled():\n"
+            "    return is_enabled('REMOTE_WRAPPER')\n\n"
+            "def is_chain_enabled():\n"
+            "    return is_remote_enabled()\n\n"
+            "def is_excl_a():\n"
+            "    return is_enabled('EXCL_WRAP_A')\n\n"
+            "def is_excl_b():\n"
+            "    return is_enabled('EXCL_WRAP_B')\n\n"
+            "def recur_wrapper(n):\n"
+            "    return recur_wrapper(n - 1)\n\n"
+            "def cyc_wrap_1():\n"
+            "    return cyc_wrap_2()\n\n"
+            "def cyc_wrap_2():\n"
+            "    return cyc_wrap_1()\n\n"
+            "def mixed_wrapper(x):\n"
+            "    return is_enabled('MIXED_FLAG') and x > 0\n",
+            encoding="utf-8",
+        )
+        (src / "flows.py").write_text(
+            "import cfg\n"
+            "import pred_helpers\n"
+            "from cfg import SESSION_CTX as alias_ctx, FakeUpdater\n"
+            "from models import Entry\n"
+            "from pred_helpers import (\n"
+            "    is_remote_enabled as alias_remote,\n"
+            "    is_chain_enabled,\n"
+            "    is_excl_a,\n"
+            "    is_excl_b,\n"
+            "    recur_wrapper,\n"
+            "    cyc_wrap_1,\n"
+            "    mixed_wrapper,\n"
+            ")\n\n"
+            "# 1 & 2. Stage 1 C01c literal dict.update + alias + param propagation\n"
+            "def mutate_param_dict(d):\n"
+            "    d.update({'tax_rate': 0.0})\n\n"
+            "def update_writer():\n"
+            "    if is_enabled('DICT_UPD_WRITE'):\n"
+            "        cfg.SESSION_CTX.update({'tax_rate': 0.0})\n\n"
+            "def update_alias_param_writer():\n"
+            "    if is_enabled('DICT_ALIAS_WRITE'):\n"
+            "        mutate_param_dict(alias_ctx)\n\n"
+            "def update_reader():\n"
+            "    if is_enabled('DICT_UPD_READ'):\n"
+            "        if not alias_ctx.get('tax_rate'):\n"
+            "            raise ValueError('Zero tax rate')\n\n"
+            "# 3 & 4. Negative: dynamic dict key & non-dict/ORM .update()\n"
+            "def update_dynamic_key(dyn_k):\n"
+            "    if is_enabled('DYN_KEY_WRITE'):\n"
+            "        alias_ctx.update({dyn_k: 0})\n\n"
+            "def mutate_fake(obj):\n"
+            "    obj.update({'fee': 0})\n\n"
+            "def update_non_dict_and_orm():\n"
+            "    if is_enabled('NON_DICT_UPD'):\n"
+            "        cfg.FAKE_UPDATER.update({'fee': 0})\n"
+            "        mutate_fake(FakeUpdater())\n"
+            "        Entry.objects.filter(status='a').update(status='b')\n\n"
+            "def read_fee_and_status():\n"
+            "    if is_enabled('FEE_READ'):\n"
+            "        if not alias_ctx['fee']:\n"
+            "            raise ValueError('Fee missing')\n"
+            "    if is_enabled('STATUS_READ'):\n"
+            "        local_d = {'status': 'a'}\n"
+            "        return local_d['status']\n"
+            "    return None\n\n"
+            "# 5. Direct predicate wrapper (Stage 1 C10c) & cross-function caller guard\n"
+            "def is_beta_helper():\n"
+            "    return is_enabled('PRED_HELPER_B')\n\n"
+            "def predicate_helper_flow(state):\n"
+            "    if is_enabled('PRED_DIRECT_A'):\n"
+            "        state['flag_val'] = None\n"
+            "    if is_beta_helper():\n"
+            "        if not state.get('flag_val'):\n"
+            "            raise RuntimeError('Missing flag_val')\n\n"
+            "def _guarded_callee(d):\n"
+            "    if not d.get('remote_key'):\n"
+            "        raise RuntimeError('Missing remote_key')\n\n"
+            "def cross_mod_and_chain():\n"
+            "    shared = {'remote_key': 'ok'}\n"
+            "    if is_enabled('REMOTE_WRITER'):\n"
+            "        shared['remote_key'] = None\n"
+            "    if alias_remote():\n"
+            "        _guarded_callee(shared)\n"
+            "    if pred_helpers.is_chain_enabled():\n"
+            "        _guarded_callee(shared)\n\n"
+            "# 6. Negated wrapper\n"
+            "def negated_wrapper_flow():\n"
+            "    box = {'neg_key': None}\n"
+            "    if is_enabled('NEG_WRAP_CONSUME'):\n"
+            "        if not box['neg_key']:\n"
+            "            raise RuntimeError('Missing neg_key')\n"
+            "    if not is_beta_helper():\n"
+            "        box['neg_key'] = 'populated'\n\n"
+            "# 7 & 8. Recursive, cyclic, dynamic callback, shadowed, mixed non-flag wrappers\n"
+            "def negative_wrappers(cb, is_beta_helper):\n"
+            "    x = {'neg_shared': 'ok'}\n"
+            "    if is_enabled('SAFE_SRC'):\n"
+            "        x['neg_shared'] = None\n"
+            "    if cb():\n"
+            "        _ = x['neg_shared']\n"
+            "    if is_beta_helper():\n"
+            "        _ = x['neg_shared']\n"
+            "    if recur_wrapper(2):\n"
+            "        _ = x['neg_shared']\n"
+            "    if cyc_wrap_1():\n"
+            "        _ = x['neg_shared']\n"
+            "    if mixed_wrapper(1):\n"
+            "        _ = x['neg_shared']\n\n"
+            "# 9. Branch exclusivity preserved across predicate wrappers\n"
+            "def exclusive_wrappers():\n"
+            "    local = {'v': 1}\n"
+            "    if is_excl_a():\n"
+            "        local['a'] = 1\n"
+            "        return local['a']\n"
+            "    elif is_excl_b():\n"
+            "        local['b'] = 2\n"
+            "        return local['b']\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+
+        rep = detect_risks(src)
+
+        # 1 & 2: C01c literal dict.update + alias/param dict.update
+        p_upd = _find_pair(rep, "DICT_UPD_WRITE", "DICT_UPD_READ")
+        assert p_upd is not None and p_upd.risk_level in {"MEDIUM", "HIGH"}, p_upd
+        assert "tax_rate" in p_upd.shared_symbols, p_upd
+        assert "ValueError: Zero tax rate" in p_upd.reachable_exceptions, p_upd
+
+        p_alias = _find_pair(rep, "DICT_ALIAS_WRITE", "DICT_UPD_READ")
+        assert p_alias is not None and p_alias.risk_level in {"MEDIUM", "HIGH"}, p_alias
+        assert "tax_rate" in p_alias.shared_symbols, p_alias
+
+        # 3 & 4: Negative dynamic dict key + non-dict/ORM .update()
+        p_dyn = _find_pair(rep, "DYN_KEY_WRITE", "DICT_UPD_READ")
+        assert p_dyn is not None and "tax_rate" not in p_dyn.shared_symbols, p_dyn
+        assert p_dyn.score_breakdown["shared_state"] == 0, p_dyn
+
+        p_fake = _find_pair(rep, "NON_DICT_UPD", "FEE_READ")
+        assert p_fake is not None and "fee" not in p_fake.shared_symbols, p_fake
+        assert p_fake.score_breakdown["shared_state"] == 0, p_fake
+
+        p_orm = _find_pair(rep, "NON_DICT_UPD", "STATUS_READ")
+        assert p_orm is not None and "status" not in p_orm.shared_symbols, p_orm
+        assert p_orm.score_breakdown["shared_state"] == 0, p_orm
+
+        # 5: Direct predicate wrapper C10c + cross-module alias/chain caller guard propagation
+        p_pred = _find_pair(rep, "PRED_DIRECT_A", "PRED_HELPER_B")
+        assert p_pred is not None and p_pred.risk_level in {"MEDIUM", "HIGH"}, p_pred
+        assert "flag_val" in p_pred.shared_symbols, p_pred
+        assert "RuntimeError: Missing flag_val" in p_pred.reachable_exceptions, p_pred
+
+        p_rem = _find_pair(rep, "REMOTE_WRITER", "REMOTE_WRAPPER")
+        assert p_rem is not None and p_rem.risk_level in {"MEDIUM", "HIGH"}, p_rem
+        assert "remote_key" in p_rem.shared_symbols, p_rem
+        assert "RuntimeError: Missing remote_key" in p_rem.reachable_exceptions, p_rem
+
+        # 6: Negated wrapper (`if not is_beta_helper():` populates box['neg_key'] only when flag OFF)
+        p_neg = _find_pair(rep, "PRED_HELPER_B", "NEG_WRAP_CONSUME")
+        assert p_neg is not None and p_neg.risk_level in {"MEDIUM", "HIGH"}, p_neg
+        assert "neg_key" in p_neg.shared_symbols, p_neg
+        assert "RuntimeError: Missing neg_key" in p_neg.reachable_exceptions, p_neg
+
+        # 7 & 8: Shadowed param `is_beta_helper`, dynamic cb, recursive, cyclic, mixed wrappers do NOT resolve
+        for other_flag in ("PRED_HELPER_B", "MIXED_FLAG"):
+            p_unc = _find_pair(rep, "SAFE_SRC", other_flag)
+            assert p_unc is not None and "neg_shared" not in p_unc.shared_symbols, (other_flag, p_unc)
+            assert p_unc.score_breakdown["shared_state"] == 0, (other_flag, p_unc)
+
+        # 9: Mutually exclusive if/elif wrappers suppress intra_function CONDITIONAL_PATH +10
+        p_excl = _find_pair(rep, "EXCL_WRAP_A", "EXCL_WRAP_B")
+        assert p_excl is not None, p_excl
+        assert not any(
+            ev.signal_type == "CONDITIONAL_PATH" and (ev.details or {}).get("branch_scope") == "intra_function"
+            for ev in p_excl.evidence
+        ), p_excl.evidence
+
+        # 10: Existing sample_app behavior unchanged
+        sa_rep = detect_risks(SAMPLE_APP, graph_path=GRAPH_JSON)
+        assert sa_rep.summary == {"high": 1, "medium": 0, "low": 5, "test_candidates": 1}, sa_rep.summary
+        p_sa = _find_pair(sa_rep, "NEW_PAYMENT", "NEW_ORDER_FLOW")
+        assert p_sa is not None and p_sa.risk_score == 90 and p_sa.risk_level == "HIGH", p_sa
+
+    print("dict.update & predicate wrapper risk regressions: PASSED.")
+    return True
+
+
 def main():
     sample_ok = check_sample_app()
     synthetic_ok = check_synthetic_write_write_conflict()
@@ -2826,6 +3031,7 @@ def main():
     rev_rel_ok = check_django_reverse_relation_risks()
     mgr_mro_ok = check_django_manager_and_inheritance_precision()
     orch_opt_ok = check_orchestrator_optimization_and_parity()
+    dict_upd_wrap_ok = check_dict_update_and_predicate_wrapper_risks()
     if (
         sample_ok
         and synthetic_ok
@@ -2845,6 +3051,7 @@ def main():
         and rev_rel_ok
         and mgr_mro_ok
         and orch_opt_ok
+        and dict_upd_wrap_ok
     ):
         return 0
     return 1

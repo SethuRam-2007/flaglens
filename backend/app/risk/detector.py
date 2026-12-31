@@ -38,6 +38,11 @@ from app.dependencies.analyzer import (
     build_dependency_context,
     build_graph,
     classify_orm_call,
+    collect_class_self_dict_attrs,
+    collect_module_dict_names,
+    extract_dict_update_items,
+    is_dict_annotation,
+    is_dict_init_expr,
     merge_function_scope_bindings,
 )
 from app.discovery.scanner import (
@@ -144,6 +149,7 @@ class _SymbolEvent:
     is_dict_key: bool = False
     container_kind: str = ""
     container_id: str = ""
+    requires_dict_provenance: bool = False
 
 
 @dataclass(frozen=True)
@@ -216,6 +222,7 @@ class _FunctionFacts:
     flag_branch_clauses: tuple[BranchContext, ...] = ()
     is_pure_candidate: bool = False
     pure_callee_deps: tuple[str, ...] = ()
+    wrapper_checked_flags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.call_events is None:
@@ -315,6 +322,10 @@ def detect_risks(
         discovery_bundle=discovery_bundle,
     )
     flag_aliases_by_file = _collect_flag_aliases(parsed_files, known_flags)
+    module_dicts_by_file = {
+        file_name: collect_module_dict_names(tree) for file_name, tree in parsed_files
+    }
+    self_dict_attrs = collect_class_self_dict_attrs(parsed_files, module_dicts_by_file)
     function_facts = _analyze_functions(
         parsed_files,
         graph,
@@ -322,6 +333,15 @@ def detect_risks(
         flag_aliases_by_file,
         discovery_bundle=discovery_bundle,
         dependency_context=dependency_context,
+        module_dicts_by_file=module_dicts_by_file,
+        self_dict_attrs=self_dict_attrs,
+    )
+    dict_container_resolver = _DictContainerResolver(function_facts)
+    _prune_unverified_dict_update_events(
+        function_facts,
+        dict_container_resolver,
+        module_dicts_by_file,
+        self_dict_attrs,
     )
 
     infra_fn_ids = _index_infrastructure_functions(graph)
@@ -366,7 +386,6 @@ def detect_risks(
         infra_fn_ids=infra_fn_ids,
     )
     pos_guard_flag_map, neg_guard_flag_map = _index_symbol_flag_guards(function_facts)
-    dict_container_resolver = _DictContainerResolver(function_facts)
     # Scoped strictly to this read-only graph traversal inside detect_risks.
     descendants_cache: dict[str, frozenset[str]] = {}
     orchestrator_index = _build_orchestrator_index(
@@ -700,6 +719,12 @@ def _compute_flag_reachability(
         flag_label = graph.nodes[source].get("label")
         if flag_label in direct:
             direct[flag_label].add(target)
+
+    if function_facts:
+        for fn_id, facts in function_facts.items():
+            for flag_label in facts.wrapper_checked_flags:
+                if flag_label in direct:
+                    direct[flag_label].add(fn_id)
 
     all_direct_fns = {fn_id for fns in direct.values() for fn_id in fns}
 
@@ -1111,6 +1136,336 @@ def _index_graph_shared_variables(graph: nx.DiGraph) -> dict[str, set[str]]:
     return index
 
 
+MAX_PREDICATE_WRAPPER_HOPS = 3
+
+
+def _extract_direct_flag_condition(
+    test: ast.expr,
+    *,
+    known_flags: set[str],
+    flag_aliases: dict[str, str],
+    param_shadow: set[str] | frozenset[str],
+    all_shadowed: set[str] | frozenset[str],
+    waffle_bindings: WaffleBindings | None,
+    feature_bindings: FileFeatureBindings | None,
+    feature_registry: FeatureRegistry | None,
+    current_file: str,
+    current_class: str | None,
+) -> tuple[str, bool] | None:
+    if not isinstance(test, ast.Call):
+        return None
+    req_flag = extract_request_feature_flag(test)
+    if req_flag is not None:
+        return (req_flag, True) if req_flag in known_flags else None
+    waffle_flag = extract_waffle_flag(test, waffle_bindings, shadowed=all_shadowed)
+    if waffle_flag is not None:
+        return (waffle_flag, True) if waffle_flag in known_flags else None
+    has_feat_flag = extract_project_has_feature_flag(
+        test,
+        feature_bindings,
+        current_file=current_file,
+        current_class=current_class,
+        registry=feature_registry,
+        shadowed=all_shadowed,
+    )
+    if has_feat_flag is not None:
+        return (has_feat_flag, True) if has_feat_flag in known_flags else None
+    if _call_name(test.func) != "is_enabled":
+        return None
+    arg = test.args[0] if test.args else None
+    if arg is None:
+        for kw in test.keywords:
+            if kw.arg == "flag":
+                arg = kw.value
+                break
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        if arg.value in known_flags:
+            return arg.value, True
+    if isinstance(arg, ast.Attribute) and arg.attr in known_flags:
+        return arg.attr, True
+    if isinstance(arg, ast.Name):
+        if arg.id in param_shadow:
+            return None
+        resolved = flag_aliases.get(arg.id) or (
+            arg.id if arg.id in known_flags else None
+        )
+        if resolved:
+            return resolved, True
+    return None
+
+
+def _build_predicate_wrapper_summaries(
+    parsed_files: list[tuple[str, ast.Module]] | tuple[tuple[str, ast.Module], ...],
+    *,
+    known_flags: set[str],
+    flag_aliases_by_file: dict[str, dict[str, str]],
+    functions_by_file: dict[str, set[str]],
+    classes_by_file: dict[str, set[str]],
+    module_bindings_by_file: dict[str, ScopeBindings],
+    class_mro_index: ClassMroIndex | None,
+    orm_index: DjangoModelIndex,
+    waffle_bindings_by_file: dict[str, WaffleBindings],
+    feature_bindings_by_file: dict[str, FileFeatureBindings],
+    feature_registry: FeatureRegistry,
+) -> dict[str, tuple[BranchContext, ...]]:
+    """Build cycle-safe static summaries for pure boolean flag predicate wrappers."""
+    known_files = {file_name for file_name, _ in parsed_files}
+    fn_specs: dict[str, tuple[str, str, ast.FunctionDef | ast.AsyncFunctionDef, str | None, str | None]] = {}
+    for file_name, tree in parsed_files:
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_id = f"function:{file_name}:{node.name}"
+                fn_specs[fn_id] = (file_name, node.name, node, None, None)
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        qual_name = f"{node.name}.{item.name}"
+                        mkind = _classify_method_kind(item)
+                        recv_info = _method_receiver(item, mkind)
+                        recv = recv_info[0] if isinstance(recv_info, tuple) else recv_info
+                        fn_id = f"function:{file_name}:{qual_name}"
+                        fn_specs[fn_id] = (file_name, qual_name, item, node.name, recv)
+
+    memo: dict[str, tuple[BranchContext, ...] | None] = {}
+
+    def _resolve_wrapper_callee(
+        func: ast.expr,
+        *,
+        file_name: str,
+        class_name: str | None,
+        receiver_name: str | None,
+        scoped: ScopeBindings,
+        shadowed: set[str],
+        local_cls_types: dict[str, tuple[str, str]],
+    ) -> str | None:
+        if isinstance(func, ast.Name):
+            if func.id in shadowed or func.id in scoped.ambiguous_names:
+                return None
+            target = scoped.function_aliases.get(func.id)
+            if target is not None:
+                cand = f"function:{target[0]}:{target[1]}"
+                return cand if cand in fn_specs else None
+            return None
+        if not isinstance(func, ast.Attribute):
+            return None
+        obj = func.value
+        if isinstance(obj, ast.Name):
+            if class_name and receiver_name and obj.id == receiver_name:
+                res = _resolve_class_method(
+                    (file_name, class_name),
+                    func.attr,
+                    classes_by_file,
+                    class_mro_index=class_mro_index,
+                )
+                if res is not None:
+                    cand = f"function:{res[0]}:{res[1]}.{res[2]}"
+                    return cand if cand in fn_specs else None
+                cand = f"function:{file_name}:{class_name}.{func.attr}"
+                return cand if cand in fn_specs else None
+            if obj.id in local_cls_types:
+                res = _resolve_class_method(
+                    local_cls_types[obj.id],
+                    func.attr,
+                    classes_by_file,
+                    class_mro_index=class_mro_index,
+                )
+                if res is not None:
+                    cand = f"function:{res[0]}:{res[1]}.{res[2]}"
+                    return cand if cand in fn_specs else None
+        mod_file = _resolve_module_expr(obj, scoped.module_aliases, shadowed=shadowed)
+        if mod_file is not None:
+            cand = f"function:{mod_file}:{func.attr}"
+            return cand if cand in fn_specs else None
+        return None
+
+    def _solve(
+        fn_id: str,
+        visiting: frozenset[str],
+        depth: int,
+    ) -> tuple[tuple[BranchContext, ...] | None, bool]:
+        if fn_id in memo:
+            return memo[fn_id], False
+        if fn_id in visiting or depth > MAX_PREDICATE_WRAPPER_HOPS:
+            return None, True
+        spec = fn_specs.get(fn_id)
+        if spec is None:
+            return None, False
+        file_name, _label, fn_node, class_name, receiver_name = spec
+        stmts = list(fn_node.body)
+        if (
+            stmts
+            and isinstance(stmts[0], ast.Expr)
+            and isinstance(stmts[0].value, ast.Constant)
+            and isinstance(stmts[0].value.value, str)
+        ):
+            stmts = stmts[1:]
+        if not stmts or not isinstance(stmts[-1], ast.Return) or stmts[-1].value is None:
+            memo[fn_id] = None
+            return None, False
+        for prior in stmts[:-1]:
+            if not (
+                isinstance(prior, ast.Assign)
+                and len(prior.targets) == 1
+                and isinstance(prior.targets[0], ast.Name)
+            ):
+                memo[fn_id] = None
+                return None, False
+
+        pos_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
+        all_args = pos_args + list(fn_node.args.kwonlyargs)
+        if fn_node.args.vararg is not None:
+            all_args.append(fn_node.args.vararg)
+        if fn_node.args.kwarg is not None:
+            all_args.append(fn_node.args.kwarg)
+        param_shadow = {arg.arg for arg in all_args}
+        base_bindings = module_bindings_by_file[file_name]
+        scoped = merge_function_scope_bindings(
+            base_bindings,
+            fn_node.body,
+            file_name,
+            known_files,
+            functions_by_file,
+            classes_by_file,
+            shadowed_params=param_shadow,
+        )
+        all_shadowed = param_shadow | set(scoped.assigned_non_imports)
+        local_cls_types: dict[str, tuple[str, str]] = {}
+        for arg in all_args:
+            if arg.annotation is not None:
+                _osm, cls_ref = _resolve_orm_model_expr(
+                    arg.annotation, scoped, classes_by_file, orm_index
+                )
+                if cls_ref is not None:
+                    local_cls_types[arg.arg] = cls_ref
+        flag_aliases = flag_aliases_by_file.get(file_name, {})
+        waffle_bindings = waffle_bindings_by_file.get(file_name)
+        feature_bindings = feature_bindings_by_file.get(file_name)
+
+        next_visiting = visiting | {fn_id}
+        saw_cycle = False
+
+        def _eval_pure_flag_expr(
+            expr: ast.expr, local_env: dict[str, tuple[BranchContext, ...]]
+        ) -> tuple[BranchContext, ...] | None:
+            nonlocal saw_cycle
+            if isinstance(expr, ast.Name):
+                return local_env.get(expr.id)
+            if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+                sub = _eval_pure_flag_expr(expr.operand, local_env)
+                if not sub:
+                    return None
+                neg = _negate_dnf(sub)
+                return neg if neg else None
+            if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+                acc: tuple[BranchContext, ...] = ((),)
+                for v in expr.values:
+                    sub = _eval_pure_flag_expr(v, local_env)
+                    if not sub:
+                        return None
+                    acc = _and_dnf(acc, sub)
+                return acc if acc else None
+            if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+                merged: list[BranchContext] = []
+                for v in expr.values:
+                    sub = _eval_pure_flag_expr(v, local_env)
+                    if not sub:
+                        return None
+                    for cl in sub:
+                        if cl not in merged:
+                            merged.append(cl)
+                return tuple(merged) if merged else None
+            if isinstance(expr, ast.Call):
+                direct_cond = _extract_direct_flag_condition(
+                    expr,
+                    known_flags=known_flags,
+                    flag_aliases=flag_aliases,
+                    param_shadow=param_shadow,
+                    all_shadowed=all_shadowed,
+                    waffle_bindings=waffle_bindings,
+                    feature_bindings=feature_bindings,
+                    feature_registry=feature_registry,
+                    current_file=file_name,
+                    current_class=class_name,
+                )
+                if direct_cond is not None:
+                    return ((direct_cond,),)
+                callee_id = _resolve_wrapper_callee(
+                    expr.func,
+                    file_name=file_name,
+                    class_name=class_name,
+                    receiver_name=receiver_name,
+                    scoped=scoped,
+                    shadowed=all_shadowed,
+                    local_cls_types=local_cls_types,
+                )
+                if callee_id is None:
+                    return None
+                sub_clauses, sub_cyc = _solve(callee_id, next_visiting, depth + 1)
+                if sub_cyc:
+                    saw_cycle = True
+                return sub_clauses
+            return None
+
+        local_env: dict[str, tuple[BranchContext, ...]] = {}
+        for prior in stmts[:-1]:
+            assert isinstance(prior, ast.Assign)
+            val_clauses = _eval_pure_flag_expr(prior.value, local_env)
+            if not val_clauses:
+                if not saw_cycle:
+                    memo[fn_id] = None
+                return None, saw_cycle
+            target = prior.targets[0]
+            assert isinstance(target, ast.Name)
+            local_env[target.id] = val_clauses
+
+        ret_clauses = _eval_pure_flag_expr(stmts[-1].value, local_env)
+        if not ret_clauses:
+            if not saw_cycle:
+                memo[fn_id] = None
+            return None, saw_cycle
+        if not saw_cycle:
+            memo[fn_id] = ret_clauses
+        return ret_clauses, saw_cycle
+
+    summaries: dict[str, tuple[BranchContext, ...]] = {}
+    for fn_id in fn_specs:
+        clauses, _cyc = _solve(fn_id, frozenset(), 0)
+        if clauses:
+            summaries[fn_id] = clauses
+    return summaries
+
+
+def _prune_unverified_dict_update_events(
+    function_facts: dict[str, _FunctionFacts],
+    resolver: "_DictContainerResolver",
+    module_dicts_by_file: dict[str, set[str]],
+    self_dict_attrs: set[tuple[str, str, str]],
+) -> None:
+    """Drop deferred `.update()` candidate writes whose container does not resolve to a confirmed dictionary."""
+    def _is_confirmed_origin(kind: str, cid: str) -> bool:
+        base_cid, _suf = _split_container_suffix(cid)
+        if kind in {"local_dict", "return_val"}:
+            return True
+        if kind == "mod_var":
+            parts = base_cid.split("|", 2)
+            return len(parts) == 3 and parts[2] in module_dicts_by_file.get(parts[1], set())
+        if kind == "self_attr":
+            parts = base_cid.split("|", 3)
+            return len(parts) == 4 and (parts[1], parts[2], parts[3]) in self_dict_attrs
+        return False
+
+    for facts in function_facts.values():
+        kept: list[_SymbolEvent] = []
+        for ev in facts.symbol_events:
+            if not ev.requires_dict_provenance:
+                kept.append(ev)
+                continue
+            origins = resolver.resolve_origins(ev.container_kind, ev.container_id)
+            if any(_is_confirmed_origin(ok, ocid) for ok, ocid in origins):
+                kept.append(ev)
+        facts.symbol_events = kept
+
+
 def _analyze_functions(
     parsed_files: list[tuple[str, ast.Module]] | tuple[tuple[str, ast.Module], ...],
     graph: nx.DiGraph,
@@ -1119,6 +1474,8 @@ def _analyze_functions(
     *,
     discovery_bundle: DiscoveryBundle | None = None,
     dependency_context: dict[str, Any] | None = None,
+    module_dicts_by_file: dict[str, set[str]] | None = None,
+    self_dict_attrs: set[tuple[str, str, str]] | None = None,
 ) -> dict[str, _FunctionFacts]:
     module_names_by_file = {
         file_name: _module_level_names(tree) for file_name, tree in parsed_files
@@ -1158,21 +1515,52 @@ def _analyze_functions(
         )
         for file_name, tree in parsed_files
     }
-    facts: dict[str, _FunctionFacts] = {}
-    for file_name, tree in parsed_files:
-        aliases = flag_aliases_by_file.get(file_name, {})
-        waffle_bindings = (
+    resolved_module_dicts = (
+        module_dicts_by_file
+        if module_dicts_by_file is not None
+        else {file_name: collect_module_dict_names(tree) for file_name, tree in parsed_files}
+    )
+    resolved_self_dict_attrs = (
+        self_dict_attrs
+        if self_dict_attrs is not None
+        else collect_class_self_dict_attrs(parsed_files, resolved_module_dicts)
+    )
+    waffle_bindings_by_file = {
+        file_name: (
             discovery_bundle.waffle_bindings_by_file[file_name]
             if discovery_bundle is not None
             and file_name in discovery_bundle.waffle_bindings_by_file
             else collect_waffle_bindings(tree)
         )
-        feature_bindings = (
+        for file_name, tree in parsed_files
+    }
+    feature_bindings_by_file = {
+        file_name: (
             discovery_bundle.feature_bindings_by_file[file_name]
             if discovery_bundle is not None
             and file_name in discovery_bundle.feature_bindings_by_file
             else collect_file_feature_bindings(file_name, tree, feature_registry)
         )
+        for file_name, tree in parsed_files
+    }
+    predicate_wrapper_summaries = _build_predicate_wrapper_summaries(
+        parsed_files,
+        known_flags=known_flags,
+        flag_aliases_by_file=flag_aliases_by_file,
+        functions_by_file=functions_by_file,
+        classes_by_file=classes_by_file,
+        module_bindings_by_file=module_bindings_by_file,
+        class_mro_index=class_mro_index,
+        orm_index=orm_index,
+        waffle_bindings_by_file=waffle_bindings_by_file,
+        feature_bindings_by_file=feature_bindings_by_file,
+        feature_registry=feature_registry,
+    )
+    facts: dict[str, _FunctionFacts] = {}
+    for file_name, tree in parsed_files:
+        aliases = flag_aliases_by_file.get(file_name, {})
+        waffle_bindings = waffle_bindings_by_file[file_name]
+        feature_bindings = feature_bindings_by_file[file_name]
         module_names = module_names_by_file.get(file_name, set())
         mod_var_aliases = mod_var_aliases_by_file.get(file_name, {})
         base_bindings = module_bindings_by_file[file_name]
@@ -1243,6 +1631,9 @@ def _analyze_functions(
                 class_mro_index=class_mro_index,
                 module_names_by_file=module_names_by_file,
                 mod_var_aliases=mod_var_aliases,
+                module_dicts_by_file=resolved_module_dicts,
+                self_dict_attrs=resolved_self_dict_attrs,
+                predicate_wrapper_summaries=predicate_wrapper_summaries,
             )
             analyzer.analyze(fn_node)
             facts[fn_id] = analyzer.result()
@@ -1276,6 +1667,9 @@ def _analyze_functions(
                 class_mro_index=class_mro_index,
                 module_names_by_file=module_names_by_file,
                 mod_var_aliases=mod_var_aliases,
+                module_dicts_by_file=resolved_module_dicts,
+                self_dict_attrs=resolved_self_dict_attrs,
+                predicate_wrapper_summaries=predicate_wrapper_summaries,
             )
             mod_analyzer.analyze_statements(tree.body)
             facts[module_fn_id] = mod_analyzer.result()
@@ -1374,6 +1768,9 @@ class _FunctionBodyAnalyzer:
         class_mro_index: ClassMroIndex | None = None,
         module_names_by_file: dict[str, set[str]] | None = None,
         mod_var_aliases: dict[str, tuple[str, str]] | None = None,
+        module_dicts_by_file: dict[str, set[str]] | None = None,
+        self_dict_attrs: set[tuple[str, str, str]] | None = None,
+        predicate_wrapper_summaries: dict[str, tuple[BranchContext, ...]] | None = None,
     ) -> None:
         self.function_id = function_id
         self.file_name = file_name
@@ -1406,7 +1803,13 @@ class _FunctionBodyAnalyzer:
         self.class_mro_index = class_mro_index
         self.module_names_by_file = module_names_by_file or {}
         self.mod_var_aliases: dict[str, tuple[str, str]] = dict(mod_var_aliases or {})
+        self.module_dicts_by_file = module_dicts_by_file or {}
+        self.self_dict_attrs = set(self_dict_attrs or ())
+        self.predicate_wrapper_summaries = predicate_wrapper_summaries or {}
         self._shadowed_names: set[str] = set()
+        self._param_shadow_names: set[str] = set()
+        self._wrapper_checked_flags: set[str] = set()
+        self.local_confirmed_dicts: set[str] = set()
 
         self.local_symbol_aliases: dict[str, str] = {}
         self.local_instance_types: dict[str, tuple[str, str]] = {}
@@ -1480,6 +1883,12 @@ class _FunctionBodyAnalyzer:
         self.class_aliases = dict(scoped.class_aliases)
         self.module_aliases = dict(scoped.module_aliases)
         self._shadowed_names = param_shadow | set(scoped.assigned_non_imports)
+        self._param_shadow_names = set(param_shadow)
+        self.local_confirmed_dicts = {
+            arg.arg
+            for arg in all_args
+            if arg.annotation is not None and is_dict_annotation(arg.annotation)
+        }
         for node in fn_node.body:
             if isinstance(node, ast.ImportFrom):
                 owner_file = _resolve_import_from_file(
@@ -1548,6 +1957,7 @@ class _FunctionBodyAnalyzer:
             flag_branch_clauses=tuple(dict.fromkeys(self.flag_branch_clauses)),
             is_pure_candidate=self._is_pure_candidate,
             pure_callee_deps=self._pure_callee_deps,
+            wrapper_checked_flags=tuple(sorted(self._wrapper_checked_flags)),
         )
 
     def _compute_pure_candidate(
@@ -2340,6 +2750,10 @@ class _FunctionBodyAnalyzer:
                         self.local_dict_containers[target.id] = rhs_dict_container
                     else:
                         self.local_dict_containers.pop(target.id, None)
+                    if self._is_confirmed_dict_assignment(stmt, value, rhs_dict_container):
+                        self.local_confirmed_dicts.add(target.id)
+                    else:
+                        self.local_confirmed_dicts.discard(target.id)
                     if isinstance(value, ast.Call) and _is_get_user_model_call(
                         value, self.bindings, shadowed=self._shadowed_names
                     ):
@@ -2661,6 +3075,7 @@ class _FunctionBodyAnalyzer:
                         shadowed=self._shadowed_names,
                     )
                     is not None
+                    or self._resolve_predicate_wrapper_call(sub) is not None
                 ):
                     continue
                 target_id = self._resolve_call_target(sub.func)
@@ -2721,6 +3136,31 @@ class _FunctionBodyAnalyzer:
                             container_kind=ckind,
                             container_id=cid,
                         )
+                elif (
+                    id(sub) not in self._processed_orm_calls
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "update"
+                ):
+                    ckind, cid = self._resolve_dict_container(
+                        sub.func.value, stmt_lineno=sub.lineno
+                    )
+                    confirmed, deferred = self._classify_dict_update_receiver(
+                        sub.func.value, ckind, cid
+                    )
+                    if confirmed or deferred:
+                        for key, line_no, val_node in extract_dict_update_items(sub):
+                            self._emit_symbol_event(
+                                symbol=key,
+                                mode="WRITE",
+                                line_number=line_no,
+                                branch_ctx=branch_ctx,
+                                value_kind=_classify_value_kind(val_node),
+                                branch_path=branch_path,
+                                is_dict_key=True,
+                                container_kind=ckind,
+                                container_id=cid,
+                                requires_dict_provenance=deferred,
+                            )
             elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
                 if id(sub) in call_func_ids or id(sub) in self._consumed_orm_attrs:
                     continue
@@ -2769,6 +3209,7 @@ class _FunctionBodyAnalyzer:
         is_dict_key: bool = False,
         container_kind: str = "",
         container_id: str = "",
+        requires_dict_provenance: bool = False,
     ) -> None:
         is_defensive = symbol in defensive_syms
         guarded_by = (symbol,) if symbol in pos_guards else ()
@@ -2983,6 +3424,7 @@ class _FunctionBodyAnalyzer:
         is_dict_key: bool = False,
         container_kind: str = "",
         container_id: str = "",
+        requires_dict_provenance: bool = False,
     ) -> None:
         self._event_seq += 1
         physical_event_id = f"{self.function_id}#{self._event_seq}"
@@ -3023,8 +3465,68 @@ class _FunctionBodyAnalyzer:
                     is_dict_key=is_dict_key,
                     container_kind=container_kind,
                     container_id=container_id,
+                    requires_dict_provenance=requires_dict_provenance,
                 )
             )
+
+    def _is_confirmed_dict_assignment(
+        self,
+        stmt: ast.Assign | ast.AnnAssign | ast.AugAssign,
+        value: ast.expr | None,
+        rhs_dict_container: tuple[str, str] | None,
+    ) -> bool:
+        if isinstance(stmt, ast.AnnAssign) and is_dict_annotation(stmt.annotation):
+            if value is None or is_dict_init_expr(value, shadowed=self._shadowed_names):
+                return True
+        if value is None:
+            return False
+        if is_dict_init_expr(value, shadowed=self._shadowed_names):
+            return True
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "copy":
+            ckind, cid = self._resolve_dict_container(value.func.value, stmt_lineno=stmt.lineno)
+            confirmed, _def = self._classify_dict_update_receiver(value.func.value, ckind, cid)
+            return confirmed
+        if rhs_dict_container is None:
+            return False
+        rk, rcid = rhs_dict_container
+        if rk == "return_val":
+            return True
+        if rk == "local_dict" and isinstance(value, ast.Name) and value.id in self.local_confirmed_dicts:
+            return True
+        confirmed, _def = self._classify_dict_update_receiver(value, rk, rcid)
+        return confirmed
+
+    def _classify_dict_update_receiver(
+        self, expr: ast.expr, ckind: str, cid: str
+    ) -> tuple[bool, bool]:
+        """Return `(confirmed_dict, requires_post_provenance)` for `.update()` receiver."""
+        if not ckind or ckind == "unknown":
+            return False, False
+        if isinstance(expr, ast.Dict) or ckind == "return_val":
+            return True, False
+        if ckind == "local_dict":
+            if isinstance(expr, ast.Name):
+                return (expr.id in self.local_confirmed_dicts), False
+            return True, False
+        if ckind == "mod_var":
+            base_cid, _suf = _split_container_suffix(cid)
+            parts = base_cid.split("|", 2)
+            if len(parts) == 3 and parts[2] in self.module_dicts_by_file.get(parts[1], set()):
+                return True, False
+            return False, False
+        if ckind == "self_attr":
+            base_cid, _suf = _split_container_suffix(cid)
+            parts = base_cid.split("|", 3)
+            if len(parts) == 4 and (parts[1], parts[2], parts[3]) in self.self_dict_attrs:
+                return True, False
+            return False, False
+        if ckind == "param":
+            if isinstance(expr, ast.Name) and expr.id in self.local_confirmed_dicts:
+                return True, False
+            return False, True
+        if ckind == "return_call":
+            return False, True
+        return False, False
 
     def _collect_call_arg_containers(
         self, call_node: ast.Call
@@ -3238,9 +3740,46 @@ class _FunctionBodyAnalyzer:
                 return True
         return False
 
+    def _resolve_predicate_wrapper_call(
+        self, call_node: ast.Call
+    ) -> tuple[BranchContext, ...] | None:
+        if not self.predicate_wrapper_summaries or not isinstance(call_node, ast.Call):
+            return None
+        func = call_node.func
+        target_id = self._resolve_call_target(func)
+        if target_id is None:
+            if isinstance(func, ast.Name):
+                if func.id not in self._shadowed_names and func.id not in self.bindings.ambiguous_names:
+                    alias = self.function_aliases.get(func.id)
+                    if alias is not None:
+                        cand = f"function:{alias[0]}:{alias[1]}"
+                        if cand in self.predicate_wrapper_summaries:
+                            target_id = cand
+            elif isinstance(func, ast.Attribute):
+                mod_file = _resolve_module_expr(
+                    func.value, self.module_aliases, shadowed=self._shadowed_names
+                )
+                if mod_file is not None:
+                    cand = f"function:{mod_file}:{func.attr}"
+                    if cand in self.predicate_wrapper_summaries:
+                        target_id = cand
+        if not target_id:
+            return None
+        return self.predicate_wrapper_summaries.get(target_id)
+
+    def _record_wrapper_flags_from_clauses(self, clauses: tuple[BranchContext, ...]) -> None:
+        for clause in clauses:
+            for fl, _st in clause:
+                self._wrapper_checked_flags.add(fl)
+
     def _parse_bool_flag_expr(
         self, test: ast.expr
     ) -> tuple[tuple[BranchContext, ...] | None, bool]:
+        if isinstance(test, ast.Call):
+            wrapper_clauses = self._resolve_predicate_wrapper_call(test)
+            if wrapper_clauses is not None:
+                self._record_wrapper_flags_from_clauses(wrapper_clauses)
+                return wrapper_clauses, False
         single = self._extract_flag_condition(test)
         if single is not None:
             return ((single,),), False
@@ -3293,12 +3832,23 @@ class _FunctionBodyAnalyzer:
         return None, False
 
     def _extract_flag_conditions(self, test: ast.expr) -> list[tuple[str, bool]]:
+        if isinstance(test, ast.Call):
+            wrapper_clauses = self._resolve_predicate_wrapper_call(test)
+            if wrapper_clauses is not None and len(wrapper_clauses) == 1:
+                self._record_wrapper_flags_from_clauses(wrapper_clauses)
+                return list(wrapper_clauses[0])
         single = self._extract_flag_condition(test)
         if single is not None:
             return [single]
         if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
             conds: list[tuple[str, bool]] = []
             for value in test.values:
+                if isinstance(value, ast.Call):
+                    w_clauses = self._resolve_predicate_wrapper_call(value)
+                    if w_clauses is not None and len(w_clauses) == 1:
+                        self._record_wrapper_flags_from_clauses(w_clauses)
+                        conds.extend(w_clauses[0])
+                        continue
                 cond = self._extract_flag_condition(value)
                 if cond is not None:
                     conds.append(cond)
@@ -3314,50 +3864,24 @@ class _FunctionBodyAnalyzer:
 
         if not isinstance(test, ast.Call):
             return None
-        req_flag = extract_request_feature_flag(test)
-        if req_flag is not None:
-            if req_flag in self.known_flags:
-                return req_flag, True
-            return None
-        waffle_flag = extract_waffle_flag(
-            test, self.waffle_bindings, shadowed=self._shadowed_names
-        )
-        if waffle_flag is not None:
-            if waffle_flag in self.known_flags:
-                return waffle_flag, True
-            return None
-        has_feat_flag = extract_project_has_feature_flag(
+        direct = _extract_direct_flag_condition(
             test,
-            self.feature_bindings,
+            known_flags=self.known_flags,
+            flag_aliases=self.flag_aliases,
+            param_shadow=self._param_shadow_names,
+            all_shadowed=self._shadowed_names,
+            waffle_bindings=self.waffle_bindings,
+            feature_bindings=self.feature_bindings,
+            feature_registry=self.feature_registry,
             current_file=self.file_name,
             current_class=self.class_name,
-            registry=self.feature_registry,
-            shadowed=self._shadowed_names,
         )
-        if has_feat_flag is not None:
-            if has_feat_flag in self.known_flags:
-                return has_feat_flag, True
-            return None
-        func_name = _call_name(test.func)
-        if func_name != "is_enabled":
-            return None
-        arg = test.args[0] if test.args else None
-        if arg is None:
-            for kw in test.keywords:
-                if kw.arg == "flag":
-                    arg = kw.value
-                    break
-        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-            if arg.value in self.known_flags:
-                return arg.value, True
-        if isinstance(arg, ast.Attribute) and arg.attr in self.known_flags:
-            return arg.attr, True
-        if isinstance(arg, ast.Name):
-            resolved = self.flag_aliases.get(arg.id) or (
-                arg.id if arg.id in self.known_flags else None
-            )
-            if resolved:
-                return resolved, True
+        if direct is not None:
+            return direct
+        wrapper_clauses = self._resolve_predicate_wrapper_call(test)
+        if wrapper_clauses is not None and len(wrapper_clauses) == 1 and len(wrapper_clauses[0]) == 1:
+            self._record_wrapper_flags_from_clauses(wrapper_clauses)
+            return wrapper_clauses[0][0]
         return None
 
     def _walk_expr(self, root: ast.AST, skip_flag_calls: bool = False):
@@ -3365,7 +3889,10 @@ class _FunctionBodyAnalyzer:
         queue = deque([root])
         while queue:
             cur = queue.popleft()
-            if skip_flag_calls and isinstance(cur, ast.expr) and self._extract_flag_condition(cur) is not None:
+            if skip_flag_calls and isinstance(cur, ast.expr) and (
+                self._extract_flag_condition(cur) is not None
+                or (isinstance(cur, ast.Call) and self._resolve_predicate_wrapper_call(cur) is not None)
+            ):
                 continue
             yield cur
             queue.extend(ast.iter_child_nodes(cur))
